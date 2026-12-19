@@ -8960,7 +8960,7 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)
 {
-    return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+    return JS_ThrowRangeError(ctx, "too much recursion");
 }
 
 static JSValue JS_ThrowTypeErrorNotAConstructor(JSContext *ctx,
@@ -14361,7 +14361,7 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
     case JS_TAG_SHORT_BIG_INT:
         if (flag != TON_FLAG_NUMERIC) {
             JS_FreeValue(ctx, val);
-            return JS_ThrowTypeError(ctx, "cannot convert BigInt to number");
+            return JS_ThrowTypeError(ctx, "can't convert BigInt to number");
         }
         ret = val;
         break;
@@ -14413,7 +14413,7 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
         break;
     case JS_TAG_SYMBOL:
         JS_FreeValue(ctx, val);
-        return JS_ThrowTypeError(ctx, "cannot convert symbol to number");
+        return JS_ThrowTypeError(ctx, "can't convert symbol to number");
     default:
         JS_FreeValue(ctx, val);
         ret = JS_NAN;
@@ -15038,7 +15038,7 @@ static JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val,
         if (flags & JS_TO_STRING_IS_PROPERTY_KEY) {
             return js_dup(val);
         } else {
-            return JS_ThrowTypeError(ctx, "cannot convert symbol to string");
+            return JS_ThrowTypeError(ctx, "can't convert symbol to string");
         }
     case JS_TAG_FLOAT64:
         return js_dtoa2(ctx, JS_VALUE_GET_FLOAT64(val), 10, 0,
@@ -23513,6 +23513,15 @@ static void __attribute((unused)) dump_token(JSParseState *s,
     }
 }
 
+/* Raccoon: "<file> line N > eval" or "... > Function" (see
+   js_eval_source_name) */
+static bool js_is_eval_source_name(const char *name)
+{
+    size_t n = strlen(name);
+    return (n > 7 && !strcmp(name + n - 7, " > eval")) ||
+           (n > 11 && !strcmp(name + n - 11, " > Function"));
+}
+
 int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT const char *fmt, ...)
 {
     JSContext *ctx = s->ctx;
@@ -23530,6 +23539,32 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
     int err_col_num = s->token.col_num;
     if (s->token.ptr && s->token.ptr >= s->token.line_start)
         err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
+    /* Raccoon: as in Firefox, a syntax error in code given to eval or
+       Function is reported in the code that called it: the stack is the
+       caller's, fileName is the caller's file, and the line and column
+       are those within the parsed code. */
+    if (!backtrace_flags && s->filename && js_is_eval_source_name(s->filename)) {
+        JSValue exc = js_dup(ctx->rt->current_exception);
+        const char *cut = strrchr(s->filename, '>');
+        const char *end = cut;
+        /* drop the trailing " line N > eval" */
+        while (end > s->filename && end[-1] == ' ')
+            end--;
+        while (end > s->filename && memcmp(end, " line ", 6) != 0)
+            end--;
+        build_backtrace(ctx, exc, JS_UNDEFINED, NULL, 0, 0, 0);
+        if (JS_IsObject(exc)) {
+            JS_DefinePropertyValue(ctx, exc, JS_ATOM_fileName,
+                                   JS_NewStringLen(ctx, s->filename, end - s->filename),
+                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+            JS_DefinePropertyValue(ctx, exc, JS_ATOM_lineNumber, js_int32(s->token.line_num),
+                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+            JS_DefinePropertyValue(ctx, exc, JS_ATOM_columnNumber, js_int32(err_col_num),
+                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        }
+        JS_FreeValue(ctx, exc);
+        return -1;
+    }
     build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED, s->filename,
                     s->token.line_num, err_col_num, backtrace_flags);
     return -1;
@@ -23653,7 +23688,7 @@ static __exception int js_parse_template_part(JSParseState *s,
     return 0;
 
  unexpected_eof:
-    js_parse_error(s, "unexpected end of string");
+    js_parse_error(s, "`` literal not terminated before end of script");
  fail:
     string_buffer_free(b);
     return -1;
@@ -23791,8 +23826,17 @@ static __exception int js_parse_string(JSParseState *s, int sep,
         js_parse_error(s, "invalid UTF-8 sequence");
     goto fail;
  invalid_char:
-    if (do_throw)
-        js_parse_error(s, "unexpected end of string");
+    /* Raccoon: Firefox's wording, at the place the literal broke off */
+    if (do_throw) {
+        if (token == &s->token) {
+            s->token.ptr = p;
+            s->token.line_start = s->line_start;
+        }
+        if (p >= s->buf_end)
+            js_parse_error(s, "%c%c literal not terminated before end of script", sep, sep);
+        else
+            js_parse_error(s, "%c%c string literal contains an unescaped line break", sep, sep);
+    }
  fail:
     string_buffer_free(b);
     return -1;
@@ -28359,8 +28403,12 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 
             /* function call */
         parse_func_call:
-            /* a plain call f(x) is reported at its "(" */
-            if (!callee_member && call_type != FUNC_CALL_NEW) {
+            /* a plain call f(x) is reported at its "(", but a direct
+               eval(x) at "eval" */
+            if (!callee_member && call_type != FUNC_CALL_NEW &&
+                !(fd->last_opcode_pos >= 0 &&
+                  fd->byte_code.buf[fd->last_opcode_pos] == OP_scope_get_var &&
+                  get_u32(fd->byte_code.buf + fd->last_opcode_pos + 1) == JS_ATOM_eval)) {
                 callee_line = s->token.line_num;
                 callee_col = s->token.col_num;
             }
@@ -30394,7 +30442,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         break;
     case TOK_RETURN:
         if (s->cur_func->is_eval) {
-            js_parse_error(s, "return not in a function");
+            js_parse_error(s, "return not in function");
             goto fail;
         }
         if (s->cur_func->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT) {
@@ -38634,7 +38682,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         } else {
             if (func_type != JS_PARSE_FUNC_EXPR &&
                 export_flag != JS_PARSE_EXPORT_DEFAULT) {
-                return js_parse_error(s, "function name expected");
+                return js_parse_error(s, "function statement requires a name");
             }
         }
     } else if (func_type != JS_PARSE_FUNC_ARROW) {
@@ -39295,8 +39343,10 @@ static void js_parse_init(JSContext *ctx, JSParseState *s,
     s->buf_start = s->buf_ptr = (const uint8_t *)input;
     s->buf_end = s->buf_ptr + input_len;
     s->line_start = s->buf_ptr;
-    s->mark = s->buf_ptr + min_int(1, input_len);
-    s->eol = s->buf_ptr;
+    /* Raccoon: columns on the first line were 0-based (eol pointed at the
+       first character); start as if a line break preceded the input */
+    s->mark = s->buf_ptr;
+    s->eol = s->buf_ptr - 1;
     s->token.val = ' ';
     s->token.line_num = 1;
     s->token.col_num = 1;
@@ -42340,7 +42390,7 @@ JSValue JS_ToObject(JSContext *ctx, JSValueConst val)
     default:
     case JS_TAG_NULL:
     case JS_TAG_UNDEFINED:
-        return JS_ThrowTypeError(ctx, "Cannot convert undefined or null to object");
+        return JS_ThrowTypeError(ctx, "can't convert undefined or null to object");
     case JS_TAG_OBJECT:
     case JS_TAG_EXCEPTION:
         return js_dup(val);
@@ -45005,7 +45055,7 @@ static JSValue js_array_reduce(JSContext *ctx, JSValueConst this_val,
             if (js_poll_interrupts(ctx))
                 goto exception;
             if (k >= len) {
-                JS_ThrowTypeError(ctx, "empty array");
+                JS_ThrowTypeError(ctx, "reduce of empty array with no initial value");
                 goto exception;
             }
             k1 = (special & special_reduceRight) ? len - k - 1 : k;
@@ -47892,7 +47942,7 @@ static int js_get_radix(JSContext *ctx, JSValueConst val)
     if (JS_ToInt32Sat(ctx, &radix, val))
         return -1;
     if (radix < 2 || radix > 36) {
-        JS_ThrowRangeError(ctx, "toString() radix argument must be between 2 and 36");
+        JS_ThrowRangeError(ctx, "radix must be an integer at least 2 and no greater than 36");
         return -1;
     }
     return radix;
@@ -47947,7 +47997,7 @@ static JSValue js_number_toFixed(JSContext *ctx, JSValueConst this_val,
     if (JS_ToInt32Sat(ctx, &f, argv[0]))
         return JS_EXCEPTION;
     if (f < 0 || f > 100)
-        return JS_ThrowRangeError(ctx, "invalid number of digits");
+        return JS_ThrowRangeError(ctx, "precision %d out of range", f);
     if (fabs(d) >= 1e21)
         flags = JS_DTOA_FORMAT_FREE;
     else
@@ -47977,7 +48027,7 @@ static JSValue js_number_toExponential(JSContext *ctx, JSValueConst this_val,
         f = 0;
     } else {
         if (f < 0 || f > 100)
-            return JS_ThrowRangeError(ctx, "invalid number of digits");
+            return JS_ThrowRangeError(ctx, "precision %d out of range", f);
         f++;
         flags = JS_DTOA_FORMAT_FIXED;
     }
@@ -48005,7 +48055,7 @@ static JSValue js_number_toPrecision(JSContext *ctx, JSValueConst this_val,
         return JS_ToStringFree(ctx,  __JS_NewFloat64(d));
     }
     if (p < 1 || p > 100)
-        return JS_ThrowRangeError(ctx, "invalid number of digits");
+        return JS_ThrowRangeError(ctx, "precision %d out of range", p);
     return js_dtoa2(ctx, d, 10, p, JS_DTOA_FORMAT_FIXED);
 }
 
@@ -49385,7 +49435,8 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
     // only a negative or infinite count is out of range; a large finite
     // count is not, it merely risks exceeding the maximum string length
     if (val < 0 || val == INFINITY) {
-        JS_ThrowRangeError(ctx, "invalid repeat count");
+        JS_ThrowRangeError(ctx, val < 0 ? "repeat count must be non-negative" :
+                           "repeat count must be less than infinity and not overflow maximum string size");
         goto fail;
     }
     p = JS_VALUE_GET_STRING(str);
@@ -58932,7 +58983,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     if (!res) {
         if (fmt == 2)
-            return JS_ThrowRangeError(ctx, "Date value is NaN");
+            return JS_ThrowRangeError(ctx, "invalid date");
         else
             return js_new_string8(ctx, "Invalid Date");
     }

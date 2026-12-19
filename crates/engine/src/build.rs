@@ -1161,11 +1161,7 @@ impl<'a> Builder<'a> {
                 }
                 Item::Br => {
                     // Drop a collapsible space right before a forced break.
-                    if let Some(pos) = ifc.atoms.iter().rposition(|a| !matches!(a, Atom::SpanStart(_) | Atom::SpanEnd(_))) {
-                        if matches!(ifc.atoms[pos], Atom::Space { .. }) {
-                            ifc.atoms.remove(pos);
-                        }
-                    }
+                    drop_trailing_space(&mut ifc.atoms);
                     ifc.atoms.push(Atom::Break);
                     last_space = true;
                 }
@@ -1175,6 +1171,11 @@ impl<'a> Builder<'a> {
                     ifc.atoms.push(Atom::Box((children.len() - 1) as u32));
                 }
             }
+        }
+        // A collapsible space that ends the block (out-of-flow boxes
+        // after it take no room) hangs: drop it.
+        if root.white_space.collapses_spaces() {
+            drop_trailing_space(&mut ifc.atoms);
         }
         while let Some(id) = span_stack.pop() {
             ifc.atoms.push(Atom::SpanEnd(id));
@@ -1365,5 +1366,15 @@ fn date_hint(ty: &str) -> &'static str {
         "datetime-local" => "mm / dd / yyyy, --:-- --",
         "month" => "-------- ----",
         _ => "Week --, ----",
+    }
+}
+
+/// Remove the last collapsible space when only span ends and out-of-flow
+/// boxes follow it.
+fn drop_trailing_space(atoms: &mut Vec<Atom>) {
+    if let Some(pos) = atoms.iter().rposition(|a| !matches!(a, Atom::SpanStart(_) | Atom::SpanEnd(_) | Atom::Abs(_) | Atom::Float(_))) {
+        if matches!(atoms[pos], Atom::Space { .. }) {
+            atoms.remove(pos);
+        }
     }
 }

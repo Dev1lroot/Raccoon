@@ -214,6 +214,10 @@ pub struct FontContext {
     /// Fallback faces by FALLBACK index, resolved one at a time.
     fallbacks: Vec<Option<Option<FaceId>>>,
     advance_cache: HashMap<(FaceId, u16, u32), f32>,
+    /// Pair kerning in ems (GPOS `kern`, else the legacy table).
+    kern_cache: HashMap<(FaceId, u16, u16), f32>,
+    /// Whether a face has GPOS kerning (looked up once per face).
+    gpos_kern: HashMap<FaceId, bool>,
     char_cache: HashMap<(FaceId, char), Option<(FaceId, u16)>>,
     /// Raw font bytes for faces used with the OpenType shaper.
     blobs: HashMap<FaceId, Option<Arc<Vec<u8>>>>,
@@ -345,6 +349,8 @@ impl FontContext {
             resolved: HashMap::new(),
             fallbacks: Vec::new(),
             advance_cache: HashMap::new(),
+            kern_cache: HashMap::new(),
+            gpos_kern: HashMap::new(),
             char_cache: HashMap::new(),
             blobs: HashMap::new(),
             web: Vec::new(),
@@ -744,9 +750,7 @@ impl FontContext {
             let (f, gid) = self.glyph_for(face, c);
             if let Some((pf, pg)) = prev {
                 if pf == f {
-                    if let Some(k) = self.face(f).font.horizontal_kern_indexed(pg, gid, size) {
-                        x += k;
-                    }
+                    x += self.kern(f, pg, gid, size);
                 }
             }
             out.push(ShapedGlyph { face: f, gid, x, y: 0.0 });
@@ -756,19 +760,96 @@ impl FontContext {
         x
     }
 
+    /// Kerning between two glyphs of a face, in pixels at `size`.
+    pub fn kern(&mut self, f: FaceId, a: u16, b: u16, size: f32) -> f32 {
+        if let Some(&k) = self.kern_cache.get(&(f, a, b)) {
+            return k * size;
+        }
+        let em = self.gpos_pair_kern(f, a, b).unwrap_or_else(|| {
+            let fnt = &self.face(f).font;
+            fnt.horizontal_kern_indexed(a, b, 1000.0).map_or(0.0, |k| k / 1000.0)
+        });
+        self.kern_cache.insert((f, a, b), em);
+        em * size
+    }
+
+    /// GPOS pair adjustment (`kern` feature) of glyphs a, b in ems.
+    fn gpos_pair_kern(&mut self, f: FaceId, a: u16, b: u16) -> Option<f32> {
+        use rustybuzz::ttf_parser::{gpos::{PairAdjustment, PositioningSubtable}, GlyphId, Tag};
+        if self.gpos_kern.get(&f) == Some(&false) {
+            return None;
+        }
+        // Huge fonts (CJK collections) are not read just for kerning.
+        if !self.blobs.contains_key(&f) {
+            let path = self.face(f).path.clone();
+            let web = registry().lock().unwrap_or_else(|e| e.into_inner()).web_data.contains_key(&path);
+            if !web && std::fs::metadata(&path).map_or(true, |m| m.len() > 4 << 20) {
+                self.gpos_kern.insert(f, false);
+                return None;
+            }
+        }
+        let blob = self.blob(f)?;
+        let face = rustybuzz::ttf_parser::Face::parse(&blob, 0).ok()?;
+        let Some(gpos) = face.tables().gpos else {
+            self.gpos_kern.insert(f, false);
+            return None;
+        };
+        let kern_tag = Tag::from_bytes(b"kern");
+        let mut any = false;
+        let upem = face.units_per_em().max(1) as f32;
+        let (ga, gb) = (GlyphId(a), GlyphId(b));
+        let mut seen: Vec<u16> = Vec::new();
+        for feat in gpos.features {
+            if feat.tag != kern_tag {
+                continue;
+            }
+            any = true;
+            for li in feat.lookup_indices {
+                if seen.contains(&li) {
+                    continue;
+                }
+                seen.push(li);
+                let Some(lookup) = gpos.lookups.get(li) else { continue };
+                for si in 0..lookup.subtables.len() {
+                    let Some(PositioningSubtable::Pair(p)) = lookup.subtables.get::<PositioningSubtable>(si) else { continue };
+                    let hit = match p {
+                        PairAdjustment::Format1 { coverage, sets } => coverage.get(ga).and_then(|ci| sets.get(ci)).and_then(|set| set.get(gb)).map(|(v, _)| v.x_advance),
+                        PairAdjustment::Format2 { coverage, classes, matrix } => {
+                            if coverage.contains(ga) { matrix.get((classes.0.get(ga), classes.1.get(gb))).map(|(v, _)| v.x_advance) } else { None }
+                        }
+                    };
+                    if let Some(v) = hit {
+                        // The first subtable covering the pair decides.
+                        self.gpos_kern.insert(f, true);
+                        return Some(v as f32 / upem);
+                    }
+                }
+            }
+        }
+        self.gpos_kern.insert(f, any);
+        if any { Some(0.0) } else { None }
+    }
+
     pub fn measure(&mut self, face: FaceId, size: f32, text: &str) -> f32 {
         if text.chars().any(needs_shaping) {
             let mut tmp = Vec::new();
             return self.shape_complex(face, size, text, &mut tmp);
         }
         let mut x = 0.0;
+        let mut prev: Option<(FaceId, u16)> = None;
         for c in text.chars() {
             let c = if c == '\u{a0}' { ' ' } else { c };
             if c == '\u{ad}' || c == '\u{200b}' {
                 continue;
             }
             let (f, gid) = self.glyph_for(face, c);
+            if let Some((pf, pg)) = prev {
+                if pf == f {
+                    x += self.kern(f, pg, gid, size);
+                }
+            }
             x += self.advance(f, gid, size);
+            prev = Some((f, gid));
         }
         x
     }
@@ -777,6 +858,9 @@ impl FontContext {
     pub fn trim_caches(&mut self) {
         if self.advance_cache.len() > 200_000 {
             self.advance_cache.clear();
+        }
+        if self.kern_cache.len() > 200_000 {
+            self.kern_cache.clear();
         }
         if self.char_cache.len() > 100_000 {
             self.char_cache.clear();

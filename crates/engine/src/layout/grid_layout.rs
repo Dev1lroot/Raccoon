@@ -626,7 +626,9 @@ impl LayoutBox {
             let bb = ch.border_box();
             let mb = ch.margin_box();
             if stretch_h {
-                let target = (area_h - ch.margin.v()).max(0.0);
+                // Stretched, but still within min/max-height.
+                let edges = ch.padding.v() + ch.border.v();
+                let target = ch.clamp_height((area_h - ch.margin.v() - edges).max(0.0), Some(area_h)) + edges;
                 if (target - bb.h).abs() > 0.01 || pct_h {
                     let mode = WidthMode::Exact(bb.w);
                     ch.layout(ctx, Constraint { x: mb.x, y: area_y, cb_w: area_w, cb_h: Some(area_h), width: mode, height: Some(target) }, None, abs);

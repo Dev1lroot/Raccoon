@@ -202,7 +202,9 @@ pub struct TextDecoration {
 pub enum BackgroundImage {
     None,
     Url(String),
-    LinearGradient { angle_deg: f32, stops: Vec<(Color, Option<f32>)> },
+    /// Stop positions are lengths along the gradient line (percentages of
+    /// its length); missing ones are spread out when painting.
+    LinearGradient { angle_deg: f32, stops: Vec<(Color, Option<Len>)>, repeating: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1871,7 +1873,7 @@ fn url_of(c: &Cv) -> Option<String> {
     }
 }
 
-fn parse_gradient(name: &str, args: &[Cv], current: Color) -> Option<BackgroundImage> {
+fn parse_gradient(name: &str, args: &[Cv], current: Color, lctx: &LenCtx) -> Option<BackgroundImage> {
     if !name.contains("linear-gradient") && !name.contains("radial-gradient") {
         return None;
     }
@@ -1915,12 +1917,30 @@ fn parse_gradient(name: &str, args: &[Cv], current: Color) -> Option<BackgroundI
                 _ => {}
             }
         }
-        if let Some(c) = parse_color(w[0]) {
-            let pos = w.get(1).and_then(|c| match c {
-                Cv::T(Token::Percentage(p)) => Some(p / 100.0),
-                _ => None,
-            });
-            stops.push((c.unwrap_or(current), pos));
+        // <color> <length-percentage>{0,2}, in either order. A lone
+        // position is an interpolation hint (approximated as midway).
+        let mut color = None;
+        let mut pos = Vec::new();
+        for c in &w {
+            if color.is_none() {
+                if let Some(col) = parse_color(c) {
+                    color = Some(col.unwrap_or(current));
+                    continue;
+                }
+            }
+            if let Some(l) = crate::values::parse_len(c, lctx) {
+                pos.push(l);
+            }
+        }
+        if let Some(c) = color {
+            match pos.len() {
+                0 => stops.push((c, None)),
+                1 => stops.push((c, Some(pos[0]))),
+                _ => {
+                    stops.push((c, Some(pos[0])));
+                    stops.push((c, Some(pos[1])));
+                }
+            }
         }
     }
     if stops.is_empty() {
@@ -1931,12 +1951,12 @@ fn parse_gradient(name: &str, args: &[Cv], current: Color) -> Option<BackgroundI
         let n = stops.len() as u32;
         let sum = stops.iter().fold([0u32; 4], |a, (c, _)| [a[0] + c.r as u32, a[1] + c.g as u32, a[2] + c.b as u32, a[3] + c.a as u32]);
         let avg = Color::rgba((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, (sum[3] / n) as u8);
-        return Some(BackgroundImage::LinearGradient { angle_deg: 180.0, stops: vec![(avg, None), (avg, None)] });
+        return Some(BackgroundImage::LinearGradient { angle_deg: 180.0, stops: vec![(avg, None), (avg, None)], repeating: false });
     }
     if stops.len() == 1 {
         stops.push(stops[0]);
     }
-    Some(BackgroundImage::LinearGradient { angle_deg: angle, stops })
+    Some(BackgroundImage::LinearGradient { angle_deg: angle, stops, repeating: name.contains("repeating") })
 }
 
 struct Applier<'a> {
@@ -2305,7 +2325,7 @@ impl<'a> Applier<'a> {
                             if let Some(u) = url_of(c) {
                                 BackgroundImage::Url(u)
                             } else if let Cv::Func(f, args) = c {
-                                parse_gradient(f, args, s.color).unwrap_or(BackgroundImage::None)
+                                parse_gradient(f, args, s.color, &self.lctx(s)).unwrap_or(BackgroundImage::None)
                             } else {
                                 BackgroundImage::None
                             }

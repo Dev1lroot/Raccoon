@@ -318,6 +318,13 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
             DisplayItem::PopClip => w.u8(7),
             DisplayItem::BeginFixed => w.u8(8),
             DisplayItem::EndFixed => w.u8(9),
+            DisplayItem::BeginSticky(st) => {
+                w.u8(13);
+                for v in [st.y, st.h, st.top.unwrap_or(f32::NAN), st.bottom.unwrap_or(f32::NAN), st.lo, st.hi] {
+                    w.f32(v);
+                }
+            }
+            DisplayItem::EndSticky => w.u8(14),
             DisplayItem::PushRotate { deg, cx, cy } => {
                 w.u8(10);
                 w.f32(*deg);
@@ -378,6 +385,12 @@ pub fn decode_frame(data: &[u8]) -> Option<(DisplayList, f32)> {
             12 => DisplayItem::MaskImage { rect: r.rect()?, url: Arc::from(r.str()?.as_str()), color: r.color()? },
             8 => DisplayItem::BeginFixed,
             9 => DisplayItem::EndFixed,
+            13 => {
+                let v = [r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+                let opt = |x: f32| if x.is_nan() { None } else { Some(x) };
+                DisplayItem::BeginSticky(raccoon_engine::layout::Sticky { y: v[0], h: v[1], top: opt(v[2]), bottom: opt(v[3]), lo: v[4], hi: v[5] })
+            }
+            14 => DisplayItem::EndSticky,
             _ => return None,
         };
         items.push(item);

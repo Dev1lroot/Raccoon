@@ -206,6 +206,38 @@ pub enum Widget {
     Edit { caret: (usize, f32), sel: Vec<(usize, f32, f32)>, single_line: bool },
 }
 
+/// A `position: sticky` box (vertical stickiness): where it sits in flow
+/// and how far it may move. Positions are in page coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sticky {
+    /// Border box top and height, unshifted.
+    pub y: f32,
+    pub h: f32,
+    pub top: Option<f32>,
+    pub bottom: Option<f32>,
+    /// Shift limits that keep the margin box inside its containing block.
+    pub lo: f32,
+    pub hi: f32,
+}
+
+impl Sticky {
+    /// The shift for a scrollport at `port_top` (page scroll position, or a
+    /// scroll container's padding box top) of height `port_h`.
+    pub fn shift(&self, port_top: f32, port_h: f32) -> f32 {
+        let mut s: f32 = 0.0;
+        if let Some(t) = self.top {
+            s = s.max(port_top + t - self.y);
+        }
+        if let Some(b) = self.bottom {
+            let up = port_top + port_h - b - (self.y + self.h);
+            if up < 0.0 && s == 0.0 {
+                s = up;
+            }
+        }
+        s.min(self.hi.max(0.0)).max(self.lo.min(0.0))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutBox {
     pub kind: BoxKind,
@@ -239,6 +271,12 @@ pub struct LayoutBox {
     /// Scroll offset the content of this scroll container has been moved
     /// by (see `scroll::apply`).
     pub scroll_applied: (f32, f32),
+    /// position: sticky inside a scroll container: how far `scroll::apply`
+    /// has moved this box.
+    pub sticky_applied: f32,
+    /// position: sticky against the viewport: the renderer, hit testing
+    /// and geometry shift the box by the page scroll.
+    pub vsticky: Option<Sticky>,
     /// Scroll overflow extent, for `content_height`.
     pub fixed: bool,
     /// Set by the parent's block layout: this box sits in normal block flow,
@@ -285,6 +323,8 @@ impl LayoutBox {
             last_baseline: None,
             intrinsic_cache: None,
             scroll_applied: (0.0, 0.0),
+            sticky_applied: 0.0,
+            vsticky: None,
             fixed: false,
             in_block_flow: false,
             collapse_top: false,
@@ -1576,7 +1616,8 @@ impl LayoutBox {
                     let align = if cs.align_self == Align::Auto { s.align_items } else { cs.align_self };
                     // Stretch
                     if align == Align::Stretch && cs.height.is_none() && cs.margin[0].is_some() && cs.margin[2].is_some() {
-                        let target = cross - ch.margin.v();
+                        let edges = ch.padding.v() + ch.border.v();
+                        let target = ch.clamp_height((cross - ch.margin.v() - edges).max(0.0), Some(cross)) + edges;
                         if target > ch.border_box().h + 0.01 {
                             let bw = ch.border_box().w;
                             ch.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cw, cb_h: Some(target), width: WidthMode::Exact(bw), height: Some(target) }, None, abs);

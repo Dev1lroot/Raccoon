@@ -27,6 +27,10 @@ pub enum DisplayItem {
     /// Items until `EndFixed` do not scroll.
     BeginFixed,
     EndFixed,
+    /// Items until `EndSticky` move by the sticky shift for the current
+    /// page scroll (position: sticky against the viewport).
+    BeginSticky(crate::layout::Sticky),
+    EndSticky,
     /// Items until `PopRotate` are turned `deg` clockwise about (cx, cy).
     PushRotate { deg: f32, cx: f32, cy: f32 },
     PopRotate,
@@ -47,6 +51,9 @@ struct Painter<'a> {
     images: &'a dyn ImageSizes,
     fonts: &'a crate::font::FontContext,
     viewport: (f32, f32),
+    /// The element whose background is painted as the canvas (root, or
+    /// body): it does not paint it again on its own box.
+    canvas_src: Option<crate::dom::NodeId>,
 }
 
 struct Deferred<'a> {
@@ -71,6 +78,119 @@ fn forms_stacking_context(b: &LayoutBox) -> bool {
     (s.is_positioned() && s.z_index.is_some()) || matches!(s.position, Position::Fixed | Position::Sticky) || s.opacity < 1.0 || b.fixed || s.rotation() != 0.0 || s.scale().is_some()
 }
 
+/// Length of the gradient line of a `angle`-degree linear gradient over
+/// a w×h box (CSS Images: corners reach 0% and 100%).
+fn gradient_length(angle_deg: f32, w: f32, h: f32) -> f32 {
+    let a = angle_deg.to_radians();
+    (w * a.sin()).abs() + (h * a.cos()).abs()
+}
+
+/// Colour stops as fractions of the gradient line (CSS Images §3.5.3):
+/// missing positions are spread evenly between known ones, the first and
+/// last default to 0% and 100%, and no stop is before an earlier one.
+/// Repeating gradients are unrolled over 0..1.
+fn resolve_stops(stops: &[(Color, Option<crate::values::Len>)], len: f32, repeating: bool) -> Vec<(Color, f32)> {
+    let n = stops.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let len = len.max(1e-3);
+    let mut pos: Vec<Option<f32>> = stops.iter().map(|(_, p)| p.map(|l| l.px / len + l.pct / 100.0)).collect();
+    if pos[0].is_none() {
+        pos[0] = Some(0.0);
+    }
+    if pos[n - 1].is_none() {
+        pos[n - 1] = Some(1.0);
+    }
+    let mut max = f32::NEG_INFINITY;
+    for p in pos.iter_mut().flatten() {
+        max = max.max(*p);
+        *p = max;
+    }
+    let mut i = 0;
+    while i < n {
+        if pos[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i - 1;
+        let mut end = i;
+        while pos[end].is_none() {
+            end += 1;
+        }
+        let (a, b) = (pos[start].unwrap(), pos[end].unwrap());
+        for k in start + 1..end {
+            pos[k] = Some(a + (b - a) * (k - start) as f32 / (end - start) as f32);
+        }
+        i = end;
+    }
+    let out: Vec<(Color, f32)> = stops.iter().zip(&pos).map(|((c, _), p)| (*c, p.unwrap())).collect();
+    if !repeating {
+        return out;
+    }
+    let (first, last) = (out[0].1, out[n - 1].1);
+    let period = last - first;
+    if period <= 1e-4 {
+        // A zero-length repeat is the average colour.
+        let c = out[n - 1].0;
+        return vec![(c, 0.0), (c, 1.0)];
+    }
+    // Too many repeats to draw: the average colour.
+    let copies = (1.0 / period).ceil() as i32 + 2;
+    if copies > 128 {
+        let k = out.len() as u32;
+        let sum = out.iter().fold([0u32; 4], |a, (c, _)| [a[0] + c.r as u32, a[1] + c.g as u32, a[2] + c.b as u32, a[3] + c.a as u32]);
+        let avg = Color::rgba((sum[0] / k) as u8, (sum[1] / k) as u8, (sum[2] / k) as u8, (sum[3] / k) as u8);
+        return vec![(avg, 0.0), (avg, 1.0)];
+    }
+    let k0 = ((0.0 - first) / period).floor() as i32;
+    let mut rep = Vec::new();
+    for k in k0..k0 + copies {
+        let off = first + k as f32 * period - first;
+        for &(c, p) in &out {
+            rep.push((c, p + off));
+        }
+    }
+    rep
+}
+
+/// Gradients interpolate in premultiplied colour: a transparent stop has
+/// no colour of its own, so it takes its neighbours' (split in two when
+/// they differ). Without this, fading to `transparent` (transparent
+/// black) darkens the middle.
+fn premultiplied_stops(stops: Vec<(Color, f32)>) -> Vec<(Color, f32)> {
+    if !stops.iter().any(|(c, _)| c.a == 0) {
+        return stops;
+    }
+    let opaque = |i: usize, dir: isize| -> Option<Color> {
+        let mut j = i as isize + dir;
+        while j >= 0 && (j as usize) < stops.len() {
+            if stops[j as usize].0.a != 0 {
+                return Some(stops[j as usize].0);
+            }
+            j += dir;
+        }
+        None
+    };
+    let mut out = Vec::with_capacity(stops.len() + 2);
+    for (i, &(c, p)) in stops.iter().enumerate() {
+        if c.a != 0 {
+            out.push((c, p));
+            continue;
+        }
+        let clear = |n: Color| Color::rgba(n.r, n.g, n.b, 0);
+        match (opaque(i, -1), opaque(i, 1)) {
+            (Some(l), Some(r)) if (l.r, l.g, l.b) != (r.r, r.g, r.b) => {
+                out.push((clear(l), p));
+                out.push((clear(r), p));
+            }
+            (Some(n), _) | (None, Some(n)) => out.push((clear(n), p)),
+            (None, None) => out.push((c, p)),
+        }
+    }
+    out
+}
+
 /// `transform: scale()` (and the scale property): factors and origin.
 fn scale_of(b: &LayoutBox) -> Option<(f32, f32, f32, f32)> {
     let (sx, sy) = b.style.scale()?;
@@ -85,7 +205,7 @@ fn scale_items(items: &mut Vec<DisplayItem>, start: usize, (sx, sy, ox, oy): (f3
         // scale(0): nothing visible; keep the push/pop items balanced.
         let mut kept = Vec::new();
         for it in items.drain(start..) {
-            if matches!(it, DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::PushRotate { .. } | DisplayItem::PopRotate) {
+            if matches!(it, DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::BeginSticky(_) | DisplayItem::EndSticky | DisplayItem::PushRotate { .. } | DisplayItem::PopRotate) {
                 kept.push(it);
             }
         }
@@ -134,7 +254,7 @@ fn scale_items(items: &mut Vec<DisplayItem>, start: usize, (sx, sy, ox, oy): (f3
                 *cx = ox + (*cx - ox) * sx;
                 *cy = oy + (*cy - oy) * sy;
             }
-            DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::PopRotate => {}
+            DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::BeginSticky(_) | DisplayItem::EndSticky | DisplayItem::PopRotate => {}
         }
     }
 }
@@ -166,22 +286,25 @@ impl<'a> Painter<'a> {
         if s.visibility_hidden {
             return;
         }
+        if b.node.is_some() && b.node == self.canvas_src {
+            let bb = b.border_box();
+            self.paint_border(b, &bb, radii_of(b, &bb), opacity);
+            return;
+        }
         if s.masked {
             // A gradient mask over a plain colour is a gradient of that
             // colour's alpha; over anything else it is not applied.
-            if let Some(BackgroundImage::LinearGradient { angle_deg, stops }) = &s.mask_gradient {
+            if let Some(BackgroundImage::LinearGradient { angle_deg, stops, repeating }) = &s.mask_gradient {
                 let has_image = s.background_layers().next().is_some();
                 if !has_image && s.box_shadow.is_none() {
                     let base = s.background_color.with_alpha_mul(opacity);
                     if !base.is_transparent() {
-                        let n = stops.len();
-                        let stops: Arc<[(Color, f32)]> = stops
-                            .iter()
-                            .enumerate()
-                            .map(|(i, (c, p))| (base.with_alpha_mul(c.a as f32 / 255.0), p.unwrap_or(if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 })))
+                        let bb = b.border_box();
+                        let stops: Arc<[(Color, f32)]> = resolve_stops(stops, gradient_length(*angle_deg, bb.w, bb.h), *repeating)
+                            .into_iter()
+                            .map(|(c, p)| (base.with_alpha_mul(c.a as f32 / 255.0), p))
                             .collect::<Vec<_>>()
                             .into();
-                        let bb = b.border_box();
                         self.out.push(DisplayItem::Gradient { rect: bb, angle_deg: *angle_deg, stops, radii: radii_of(b, &bb) });
                     }
                     self.paint_border(b, &b.border_box(), radii_of(b, &b.border_box()), opacity);
@@ -224,26 +347,24 @@ impl<'a> Painter<'a> {
         for layer in s.background_layers() {
             match layer.image {
                 BackgroundImage::Url(u) => self.paint_bg_image(b, u, &layer, &bb, radii),
-                BackgroundImage::LinearGradient { angle_deg, stops } => {
-                    let n = stops.len();
-                    let resolved: Vec<(Color, f32)> = stops
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (c, p))| (c.with_alpha_mul(opacity), p.unwrap_or(if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 })))
-                        .collect();
-                    if resolved.iter().all(|(c, _)| c.a == 0) {
+                BackgroundImage::LinearGradient { angle_deg, stops, repeating } => {
+                    if stops.iter().all(|(c, _)| c.a == 0) {
                         continue;
                     }
-                    let stops: Arc<[(Color, f32)]> = resolved.into();
                     let angle = *angle_deg;
                     let pb = b.padding_box();
+                    let prep = |w: f32, h: f32| -> Arc<[(Color, f32)]> {
+                        let resolved = resolve_stops(stops, gradient_length(angle, w, h), *repeating).into_iter().map(|(c, p)| (c.with_alpha_mul(opacity), p)).collect();
+                        premultiplied_stops(resolved).into()
+                    };
                     match layer.size {
                         BackgroundSize::Explicit(w, h) => {
                             // A sized gradient behaves like an image with that natural size.
                             let (tw, th) = (w.map_or(pb.w, |l| l.resolve(pb.w)), h.map_or(pb.h, |l| l.resolve(pb.h)));
+                            let stops = prep(tw, th);
                             self.tile(b, &layer, &bb, tw, th, &mut |r| DisplayItem::Gradient { rect: r, angle_deg: angle, stops: stops.clone(), radii: [0.0; 4] });
                         }
-                        _ => self.out.push(DisplayItem::Gradient { rect: bb, angle_deg: angle, stops, radii }),
+                        _ => self.out.push(DisplayItem::Gradient { rect: bb, angle_deg: angle, stops: prep(bb.w, bb.h), radii }),
                     }
                 }
                 BackgroundImage::None => {}
@@ -1017,6 +1138,9 @@ impl<'a> Painter<'a> {
         for c in clips {
             self.out.push(DisplayItem::PushClip(*c));
         }
+        if let Some(st) = b.vsticky {
+            self.out.push(DisplayItem::BeginSticky(st));
+        }
         let scale_start = self.out.len();
         let rot = rotation_of(b);
         let rotated = rot.is_some();
@@ -1049,6 +1173,9 @@ impl<'a> Painter<'a> {
         }
         if let Some(sc) = scale_of(b) {
             scale_items(&mut self.out, scale_start, sc);
+        }
+        if b.vsticky.is_some() {
+            self.out.push(DisplayItem::EndSticky);
         }
         for _ in clips {
             self.out.push(DisplayItem::PopClip);
@@ -1100,27 +1227,46 @@ fn shade(c: Color, k: f32) -> Color {
 }
 
 /// The canvas background: `html`'s, or `body`'s if `html` has none.
-fn canvas_background(root: &LayoutBox) -> (Color, bool, bool) {
+/// The canvas background (CSS Backgrounds §2.11.2): the root element's,
+/// or if it has none, the body's. Returns the colour and the box.
+fn canvas_background(root: &LayoutBox) -> (Color, Option<&LayoutBox>) {
     if !root.style.background_color.is_transparent() || root.style.has_background_image() {
-        return (root.style.background_color, true, false);
+        return (root.style.background_color, Some(root));
     }
     for c in &root.children {
         if c.node.is_some() && c.kind == BoxKind::Block {
-            if !c.style.background_color.is_transparent() {
-                return (c.style.background_color, false, true);
+            if !c.style.background_color.is_transparent() || c.style.has_background_image() {
+                return (c.style.background_color, Some(c));
             }
             break;
         }
     }
-    (Color::WHITE, false, false)
+    (Color::WHITE, None)
 }
 
 pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, images: &dyn ImageSizes, viewport: (f32, f32), sel: &SelPaint) -> DisplayList {
-    let mut p = Painter { sel, out: Vec::new(), images, fonts, viewport };
-    let (bg, from_root, _from_body) = canvas_background(root);
-    let _ = p.viewport;
-    // The root's background is drawn as the canvas, so skip it on the element.
-    p.paint_context(root, 1.0, &[], from_root && !root.style.has_background_image());
+    let mut p = Painter { sel, out: Vec::new(), images, fonts, viewport, canvas_src: None };
+    let (bg, src) = canvas_background(root);
+    if let Some(src) = src.filter(|s| s.style.has_background_image()) {
+        // Background images cover the whole canvas: the page, and at
+        // least the viewport.
+        let mb = root.margin_box();
+        let w = viewport.0.max(mb.right());
+        let h = viewport.1.max(mb.bottom());
+        let mut st = (*src.style).clone();
+        st.border_width = Default::default();
+        st.border_radius = Default::default();
+        st.box_shadow = None;
+        st.background_color = Color::TRANSPARENT;
+        st.masked = false;
+        let mut canvas = LayoutBox::new(BoxKind::Block, None, Arc::new(st));
+        canvas.content = Rect::new(0.0, 0.0, w, h);
+        p.paint_background(&canvas, 1.0);
+    }
+    p.canvas_src = src.and_then(|s| s.node);
+    // The canvas background is drawn by the list's background colour and
+    // the items above, so skip it on the element.
+    p.paint_context(root, 1.0, &[], src.map_or(false, |s| s.node == root.node));
     let bg = if bg.is_transparent() { Color::WHITE } else { Color { a: 255, ..bg } };
     DisplayList { items: p.out, background: bg }
 }
@@ -1134,7 +1280,17 @@ pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, im
 struct HitEntry<'a> {
     b: &'a LayoutBox,
     fixed: bool,
+    /// Sticky shift of this box for the current page scroll.
+    sdy: f32,
+    /// In page coordinates as shown (sticky shifts included).
     clips: Vec<Rect>,
+}
+
+/// Page scroll and viewport height, for sticky shifts.
+#[derive(Clone, Copy)]
+struct HitPort {
+    scroll_y: f32,
+    h: f32,
 }
 
 struct HitDeferred<'a> {
@@ -1142,18 +1298,25 @@ struct HitDeferred<'a> {
     order: usize,
     b: &'a LayoutBox,
     fixed: bool,
+    sdy: f32,
     clips: Vec<Rect>,
     /// Entries of a `z-index: auto` positioned box, collected in place.
     collected: Option<Vec<HitEntry<'a>>>,
 }
 
 /// Boxes in the order `build_display_list` paints them (same stacking rules).
-fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, clips: &mut Vec<Rect>, out: &mut Vec<HitEntry<'a>>, deferred: &mut Vec<HitDeferred<'a>>) {
+fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &mut Vec<Rect>, out: &mut Vec<HitEntry<'a>>, deferred: &mut Vec<HitDeferred<'a>>) {
     let fixed = fixed || b.fixed;
-    out.push(HitEntry { b, fixed, clips: clips.clone() });
+    let sdy = match b.vsticky {
+        Some(st) if !fixed => sdy + st.shift(port.scroll_y, port.h),
+        _ => sdy,
+    };
+    out.push(HitEntry { b, fixed, sdy, clips: clips.clone() });
     let clip = b.style.overflow != Overflow::Visible && !matches!(b.kind, BoxKind::Image { .. });
     if clip {
-        clips.push(b.padding_box());
+        let mut pb = b.padding_box();
+        pb.y += sdy;
+        clips.push(pb);
     }
     let inline_children: Vec<usize> = match &b.ifc {
         Some(ifc) => ifc.atoms.iter().filter_map(|a| if let Atom::Box(i) = a { Some(*i as usize) } else { None }).collect(),
@@ -1164,37 +1327,37 @@ fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, clips: &mut Vec<Rect>, out: &mut 
         if c.style.is_positioned() {
             let order = deferred.len();
             let ctx = forms_stacking_context(c);
-            deferred.push(HitDeferred { z: if ctx { c.style.z_index.unwrap_or(0) } else { 0 }, order, b: c, fixed, clips: clips.clone(), collected: None });
+            deferred.push(HitDeferred { z: if ctx { c.style.z_index.unwrap_or(0) } else { 0 }, order, b: c, fixed, sdy, clips: clips.clone(), collected: None });
             if !ctx {
                 let mut inner_out = Vec::new();
                 let mut inner_clips = clips.clone();
-                hit_flow(c, fixed, &mut inner_clips, &mut inner_out, deferred);
+                hit_flow(c, fixed, sdy, port, &mut inner_clips, &mut inner_out, deferred);
                 deferred[order].collected = Some(inner_out);
             }
         } else if inline_children.contains(&i) {
             later.push(c);
         } else {
-            hit_flow(c, fixed, clips, out, deferred);
+            hit_flow(c, fixed, sdy, port, clips, out, deferred);
         }
     }
     for c in later {
-        hit_flow(c, fixed, clips, out, deferred);
+        hit_flow(c, fixed, sdy, port, clips, out, deferred);
     }
     if clip {
         clips.pop();
     }
 }
 
-fn hit_context<'a>(b: &'a LayoutBox, fixed: bool, clips: &[Rect], out: &mut Vec<HitEntry<'a>>) {
+fn hit_context<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &[Rect], out: &mut Vec<HitEntry<'a>>) {
     let mut deferred = Vec::new();
     let mut flow = Vec::new();
     let mut cl = clips.to_vec();
-    hit_flow(b, fixed, &mut cl, &mut flow, &mut deferred);
+    hit_flow(b, fixed, sdy, port, &mut cl, &mut flow, &mut deferred);
     deferred.sort_by(|a, b| a.z.cmp(&b.z).then(a.order.cmp(&b.order)));
     let (neg, pos): (Vec<_>, Vec<_>) = deferred.into_iter().partition(|d| d.z < 0);
     let emit = |d: HitDeferred<'a>, out: &mut Vec<HitEntry<'a>>| match d.collected {
         Some(mut items) => out.append(&mut items),
-        None => hit_context(d.b, d.fixed, &d.clips, out),
+        None => hit_context(d.b, d.fixed, d.sdy, port, &d.clips, out),
     };
     // The context box itself is the first flow entry: it paints below
     // negative z-index children.
@@ -1212,9 +1375,9 @@ fn hit_context<'a>(b: &'a LayoutBox, fixed: bool, clips: &[Rect], out: &mut Vec<
 }
 
 /// Find the deepest node under a document-space point.
-pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32) -> Option<crate::dom::NodeId> {
+pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32, viewport_h: f32) -> Option<crate::dom::NodeId> {
     let mut entries = Vec::new();
-    hit_context(root, false, &[], &mut entries);
+    hit_context(root, false, 0.0, HitPort { scroll_y, h: viewport_h }, &[], &mut entries);
     for e in entries.iter().rev() {
         let b = e.b;
         // Fixed boxes are laid out in viewport space.
@@ -1222,6 +1385,8 @@ pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32) -> Option<crate
         if !e.clips.iter().all(|c| c.contains(px, py)) {
             continue;
         }
+        // Sticky boxes are drawn shifted from where they were laid out.
+        let py = py - e.sdy;
         // Hidden and pointer-events: none boxes let the mouse through to what is below.
         if b.style.visibility_hidden || b.style.pointer_events_none {
             continue;

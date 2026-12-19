@@ -434,6 +434,25 @@
     m.set(type, { src, fn });
     return fn;
   }
+  // offsetLeft/offsetTop: from the offsetParent's padding edge, as laid
+  // out (scrolling of the containers in between does not count).
+  function offsetPos(el) {
+    const r = H.rect(el.__rc_id);
+    let x = r[0], y = r[1];
+    const op = el.offsetParent;
+    const stop = op ? op.parentElement : null;
+    for (let p = el.parentElement; p && p !== stop; p = p.parentElement) {
+      if (p === G.document.documentElement) break;
+      const i = H.scrollInfo(p.__rc_id);
+      if (i[0] || i[1]) { x += i[0]; y += i[1]; }
+    }
+    if (op && op !== G.document.body) {
+      const o = H.rect(op.__rc_id), cs = getComputedStyle(op);
+      x -= o[0] + (parseFloat(cs.borderLeftWidth) || 0);
+      y -= o[1] + (parseFloat(cs.borderTopWidth) || 0);
+    }
+    return [x, y];
+  }
   function reportError(err) {
     try { H.log(2, (err && err.stack) ? String(err) + "\n" + err.stack : String(err)); } catch (e) {}
   }
@@ -766,15 +785,32 @@
     getClientRects() { const r = this.getBoundingClientRect(); return r.width || r.height ? [r] : []; }
     get offsetWidth() { return Math.round(H.rect(this.__rc_id)[2]); }
     get offsetHeight() { return Math.round(H.rect(this.__rc_id)[3]); }
-    get offsetLeft() { return Math.round(H.rect(this.__rc_id)[0]); }
-    get offsetTop() { return Math.round(H.rect(this.__rc_id)[1]); }
-    get offsetParent() { return this.parentElement; }
+    get offsetLeft() { return Math.round(offsetPos(this)[0]); }
+    get offsetTop() { return Math.round(offsetPos(this)[1]); }
+    // CSSOM View: the nearest positioned ancestor (or table cell / table
+    // for static elements), else <body>; null when not rendered or fixed.
+    get offsetParent() {
+      const d = G.document;
+      if (!this.isConnected || this === d.body || this === d.documentElement) return null;
+      const cs = getComputedStyle(this);
+      if (cs.display === "none" || cs.position === "fixed") return null;
+      const isStatic = cs.position === "static";
+      let found = null;
+      for (let p = this.parentElement; p; p = p.parentElement) {
+        const ps = getComputedStyle(p);
+        if (ps.display === "none") return null;
+        if (found) continue;
+        if (p === d.body) { found = p; continue; }
+        if (ps.position !== "static" || (ps.transform && ps.transform !== "none") || (isStatic && /^(td|th|table)$/.test(p.localName))) found = p;
+      }
+      return found;
+    }
     // Scroll containers report their padding box and scrollable size;
     // other elements their border box.
     get clientWidth() { if (this === G.document.documentElement) return G.innerWidth; const i = H.scrollInfo(this.__rc_id); return i[4] ? Math.round(i[4]) : this.offsetWidth; }
     get clientHeight() { if (this === G.document.documentElement) return G.innerHeight; const i = H.scrollInfo(this.__rc_id); return i[5] ? Math.round(i[5]) : this.offsetHeight; }
-    get clientLeft() { return 0; }
-    get clientTop() { return 0; }
+    get clientLeft() { return Math.round(parseFloat(getComputedStyle(this).borderLeftWidth) || 0); }
+    get clientTop() { return Math.round(parseFloat(getComputedStyle(this).borderTopWidth) || 0); }
     get scrollWidth() { const i = H.scrollInfo(this.__rc_id); return i[2] ? Math.round(i[2]) : this.clientWidth; }
     get scrollHeight() { if (this === G.document.documentElement) return Math.max(Math.round(H.rect(this.__rc_id)[3]), Math.round(H.docHeight()), G.innerHeight); const i = H.scrollInfo(this.__rc_id); return i[3] ? Math.round(i[3]) : this.clientHeight; }
     // The root element scrolls the page (document.scrollingElement).

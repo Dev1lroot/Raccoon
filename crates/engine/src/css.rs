@@ -1342,6 +1342,11 @@ fn media_len(c: &Cv) -> Option<f32> {
             _ => *v,
         }),
         Cv::T(Token::Number(v)) => Some(*v),
+        // calc() and friends: em/rem are the initial font size (16px).
+        Cv::Func(..) => {
+            let ctx = crate::values::LenCtx { font_size: 16.0, root_font_size: 16.0, vw: 0.0, vh: 0.0 };
+            crate::values::parse_len(c, &ctx).filter(|l| l.pct == 0.0).map(|l| l.px).or_else(|| crate::values::parse_number(c, &ctx))
+        }
         _ => None,
     }
 }

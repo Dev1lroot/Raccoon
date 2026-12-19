@@ -1641,6 +1641,11 @@ impl Content {
 
     /// Run any script for which it is now its turn.
     fn run_scripts(&mut self) {
+        // Parser-inserted and deferred scripts wait for the page's
+        // stylesheets (they may read layout), as in other browsers.
+        if !self.styles_ready {
+            return;
+        }
         loop {
             let Some(front) = self.ordered.front() else { break };
             if front.text.is_none() && !front.failed {

@@ -47,6 +47,8 @@ pub struct Page {
     /// Elements inside fixed-position boxes, whose geometry is in
     /// viewport coordinates (filled with `geometry`).
     in_fixed: HashSet<NodeId>,
+    /// Elements inside a viewport-sticky box: its sticky parameters.
+    in_sticky: HashMap<NodeId, layout::Sticky>,
     /// Scroll containers whose content overflows, from the last layout.
     pub scroll_regions: Vec<crate::scroll::ScrollRegion>,
     pub url: Url,
@@ -269,6 +271,7 @@ impl Page {
             geometry: None,
             scroll_offsets: HashMap::new(),
             in_fixed: HashSet::new(),
+            in_sticky: HashMap::new(),
             scroll_regions: Vec::new(),
             sheet_extra: HashMap::new(),
             adopted_css: String::new(),
@@ -733,6 +736,8 @@ impl Page {
         let mut r = self.element_rect(node)?;
         if self.in_fixed.contains(&node) {
             r.y += scroll_y;
+        } else if let Some(st) = self.in_sticky.get(&node) {
+            r.y += st.shift(scroll_y, self.viewport.1);
         }
         Some(r)
     }
@@ -886,23 +891,34 @@ impl Page {
             // their text and span fragments: a fragment counts towards
             // its inline ancestors up to the first one that has a box.
             let mut map: HashMap<NodeId, Rect> = HashMap::new();
-            fn boxes(b: &LayoutBox, map: &mut HashMap<NodeId, Rect>, fixed: bool, in_fixed: &mut HashSet<NodeId>) {
+            fn boxes(b: &LayoutBox, map: &mut HashMap<NodeId, Rect>, fixed: bool, in_fixed: &mut HashSet<NodeId>, st: Option<layout::Sticky>, in_sticky: &mut HashMap<NodeId, layout::Sticky>) {
                 let fixed = fixed || b.fixed;
+                let st = b.vsticky.or(st);
                 if let Some(n) = b.node {
                     if b.kind != layout::BoxKind::Anonymous {
                         let r = b.border_box();
                         map.entry(n).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
                         if fixed {
                             in_fixed.insert(n);
+                        } else if let Some(s) = st {
+                            in_sticky.insert(n, s);
                         }
                     }
                 }
                 for c in &b.children {
-                    boxes(c, map, fixed, in_fixed);
+                    boxes(c, map, fixed, in_fixed, st, in_sticky);
                 }
             }
-            fn frags(b: &LayoutBox, boxed: &HashSet<NodeId>, map: &mut HashMap<NodeId, Rect>, doc: &Document, fixed: bool, in_fixed: &mut HashSet<NodeId>) {
+            fn frags(b: &LayoutBox, boxed: &HashSet<NodeId>, map: &mut HashMap<NodeId, Rect>, doc: &Document, fixed: bool, in_fixed: &mut HashSet<NodeId>, st: Option<layout::Sticky>, in_sticky: &mut HashMap<NodeId, layout::Sticky>) {
                 let fixed = fixed || b.fixed;
+                let st = b.vsticky.or(st);
+                let mut mark = |n: NodeId, in_fixed: &mut HashSet<NodeId>| {
+                    if fixed {
+                        in_fixed.insert(n);
+                    } else if let Some(s) = st {
+                        in_sticky.insert(n, s);
+                    }
+                };
                 for l in &b.lines {
                     for f in &l.frags {
                         match f {
@@ -914,9 +930,7 @@ impl Page {
                                         break;
                                     }
                                     map.entry(p).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
-                                    if fixed {
-                                        in_fixed.insert(p);
-                                    }
+                                    mark(p, in_fixed);
                                     n = doc.node(p).parent;
                                 }
                             }
@@ -925,9 +939,7 @@ impl Page {
                                     if let Some(Some(sn)) = ifc.spans.get(*span as usize).map(|sp| sp.node) {
                                         if !boxed.contains(&sn) {
                                             map.entry(sn).and_modify(|e: &mut Rect| *e = e.union(rect)).or_insert(*rect);
-                                            if fixed {
-                                                in_fixed.insert(sn);
-                                            }
+                                            mark(sn, in_fixed);
                                         }
                                     }
                                 }
@@ -936,16 +948,18 @@ impl Page {
                     }
                 }
                 for c in &b.children {
-                    frags(c, boxed, map, doc, fixed, in_fixed);
+                    frags(c, boxed, map, doc, fixed, in_fixed, st, in_sticky);
                 }
             }
             let mut in_fixed = HashSet::new();
+            let mut in_sticky = HashMap::new();
             if let Some(r) = &self.root {
-                boxes(r, &mut map, false, &mut in_fixed);
+                boxes(r, &mut map, false, &mut in_fixed, None, &mut in_sticky);
                 let boxed: HashSet<NodeId> = map.keys().copied().collect();
-                frags(r, &boxed, &mut map, &self.doc, false, &mut in_fixed);
+                frags(r, &boxed, &mut map, &self.doc, false, &mut in_fixed, None, &mut in_sticky);
             }
             self.in_fixed = in_fixed;
+            self.in_sticky = in_sticky;
             self.geometry = Some(map);
         }
         self.geometry.as_ref()?.get(&node).copied()
@@ -1090,7 +1104,7 @@ impl Page {
     }
 
     pub fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeId> {
-        paint::hit_test(self.root.as_ref()?, x, y, scroll_y)
+        paint::hit_test(self.root.as_ref()?, x, y, scroll_y, self.viewport.1)
     }
 
     /// The link (`a[href]`/`area[href]`) at a viewport point, if any.

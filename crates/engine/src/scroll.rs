@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 
 use crate::dom::NodeId;
-use crate::layout::{BoxKind, Frag, LayoutBox, Rect};
-use crate::style::Overflow;
+use crate::layout::{BoxKind, Frag, LayoutBox, Rect, Sticky};
+use crate::style::{Overflow, Position};
 
 /// A scroll container whose content overflows it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,10 +103,40 @@ pub(crate) fn shift_content(b: &mut LayoutBox, dx: f32, dy: f32) {
 /// containers that overflow. `fresh` is set right after layout, when no
 /// offset has been applied to the new boxes yet.
 pub fn apply(root: &mut LayoutBox, offsets: &mut HashMap<NodeId, (f32, f32)>, fresh: bool) -> Vec<ScrollRegion> {
-    fn walk(b: &mut LayoutBox, offsets: &mut HashMap<NodeId, (f32, f32)>, fresh: bool, fixed: bool, out: &mut Vec<ScrollRegion>) {
+    /// `port`: the nearest scroll container's padding box (None: the
+    /// viewport). `cb`: the parent's content box.
+    fn walk(b: &mut LayoutBox, offsets: &mut HashMap<NodeId, (f32, f32)>, fresh: bool, fixed: bool, port: Option<Rect>, cb: Rect, out: &mut Vec<ScrollRegion>) {
         let fixed = fixed || b.fixed;
         if fresh {
             b.scroll_applied = (0.0, 0.0);
+            b.sticky_applied = 0.0;
+            b.vsticky = None;
+        }
+        if b.style.position == Position::Sticky && !fixed {
+            if b.sticky_applied != 0.0 {
+                b.translate(0.0, -b.sticky_applied);
+                b.sticky_applied = 0.0;
+            }
+            let s = &b.style;
+            let ph = port.map_or(cb.h, |p| p.h);
+            let top = s.inset[0].map(|l| l.resolve(ph));
+            let bottom = s.inset[2].map(|l| l.resolve(ph));
+            b.vsticky = None;
+            if top.is_some() || bottom.is_some() {
+                let bb = b.border_box();
+                let mb = b.margin_box();
+                let st = Sticky { y: bb.y, h: bb.h, top, bottom, lo: cb.y - mb.y, hi: cb.bottom() - mb.bottom() };
+                match port {
+                    Some(p) => {
+                        let d = st.shift(p.y, p.h);
+                        if d != 0.0 {
+                            b.translate(0.0, d);
+                            b.sticky_applied = d;
+                        }
+                    }
+                    None => b.vsticky = Some(st),
+                }
+            }
         }
         if is_container(b) {
             let node = b.node.unwrap();
@@ -131,11 +161,14 @@ pub fn apply(root: &mut LayoutBox, offsets: &mut HashMap<NodeId, (f32, f32)>, fr
                 out.push(ScrollRegion { node, rect: pb, fixed, user: b.style.overflow == Overflow::Scroll, x, y, max_x, max_y });
             }
         }
+        let port = if is_container(b) { Some(b.padding_box()) } else { port };
+        let cb = b.content;
         for c in &mut b.children {
-            walk(c, offsets, fresh, fixed, out);
+            walk(c, offsets, fresh, fixed, port, cb, out);
         }
     }
     let mut out = Vec::new();
-    walk(root, offsets, fresh, false, &mut out);
+    let cb = root.content;
+    walk(root, offsets, fresh, false, None, cb, &mut out);
     out
 }

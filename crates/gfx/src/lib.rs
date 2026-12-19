@@ -625,13 +625,17 @@ impl SceneBuilder {
         self.push_clip([p.clip.x, p.clip.y, p.clip.w, p.clip.h]);
         let base_depth = self.clip_stack.len();
         let mut fixed = 0u32;
+        // Shifts of the position: sticky boxes being drawn.
+        let mut sticky: Vec<f32> = Vec::new();
+        let mut sticky_dy = 0.0f32;
+        let port_h = if s > 0.0 { p.clip.h / s } else { p.clip.h };
         // Active rotations: (degrees, pivot) in device pixels.
         let mut rots: Vec<(f32, f32, f32)> = Vec::new();
         let saved_rot = self.rot.take();
         let shadows = quality::shadows();
         let gradients = quality::gradients();
         for item in items {
-            let dy = if fixed > 0 { 0.0 } else { -p.scroll_y };
+            let dy = if fixed > 0 { 0.0 } else { sticky_dy - p.scroll_y };
             let tr = |r: &Rect| -> [f32; 4] { [p.origin.0 + r.x * s, p.origin.1 + (r.y + dy) * s, r.w * s, r.h * s] };
             match item {
                 DisplayItem::Rect { blur, .. } if *blur > 0.0 && !shadows => {}
@@ -789,6 +793,14 @@ impl SceneBuilder {
                 }
                 DisplayItem::BeginFixed => fixed += 1,
                 DisplayItem::EndFixed => fixed = fixed.saturating_sub(1),
+                DisplayItem::BeginSticky(st) => {
+                    let d = if fixed > 0 { 0.0 } else { st.shift(p.scroll_y, port_h) };
+                    sticky.push(d);
+                    sticky_dy += d;
+                }
+                DisplayItem::EndSticky => {
+                    sticky_dy -= sticky.pop().unwrap_or(0.0);
+                }
                 DisplayItem::PushRotate { deg, cx, cy } => {
                     // Nested rotations add up about the innermost pivot.
                     let total = rots.last().map_or(0.0, |r| r.0) + deg;

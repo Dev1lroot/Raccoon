@@ -431,13 +431,18 @@
   // Custom elements.
   const CE = new Map(), CE_BY_CTOR = new Map(), CE_WAIT = new Map();
   let UPGRADING = -1;
+  // The wrapper being upgraded: scripts may already hold it, so it keeps
+  // its identity (only its prototype changes), as in browsers.
+  let UPGRADE_OBJ = null;
   function upgrade(id, def) {
     UPGRADING = id;
+    UPGRADE_OBJ = WRAP.get(id) || null;
     let el;
     try { el = new def.C(); }
     catch (e) { reportError(e); el = null; }
     UPGRADING = -1;
-    if (!el || el._id !== id) { el = Object.create(def.C.prototype); el._id = id; }
+    UPGRADE_OBJ = null;
+    if (!el || el._id !== id) { el = WRAP.get(id) || Object.create(def.C.prototype); Object.setPrototypeOf(el, def.C.prototype); el._id = id; }
     WRAP.set(id, el);
     return el;
   }
@@ -457,6 +462,12 @@
   class HTMLElement extends Element {
     constructor() {
       super();
+      if (UPGRADING >= 0 && UPGRADE_OBJ) {
+        const old = UPGRADE_OBJ;
+        UPGRADE_OBJ = null; UPGRADING = -1;
+        Object.setPrototypeOf(old, new.target.prototype);
+        return old;
+      }
       if (UPGRADING >= 0) { this._id = UPGRADING; UPGRADING = -1; }
       else {
         const name = CE_BY_CTOR.get(new.target);
@@ -603,7 +614,7 @@
   reflect(HTMLInputElement, ["name", "placeholder", "autocomplete", "pattern", "min", "max", "step", "accept", "inputMode", "enterKeyHint"]);
   reflectBool(HTMLInputElement, ["disabled", "required", "readOnly", "multiple", "autofocus"]);
   class HTMLTextAreaElement extends HTMLInputElement { get type() { return "textarea"; } }
-  class HTMLButtonElement extends HTMLElement { get type() { return (this.getAttribute("type") || "submit").toLowerCase(); } get form() { return this.closest("form"); } get value() { return this.getAttribute("value") || ""; } }
+  class HTMLButtonElement extends HTMLElement { get type() { return (this.getAttribute("type") || "submit").toLowerCase(); } set type(v) { this.setAttribute("type", v); } get form() { return this.closest("form"); } get value() { return this.getAttribute("value") || ""; } set value(v) { this.setAttribute("value", v); } get disabled() { return this.hasAttribute("disabled"); } set disabled(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); } }
   reflect(HTMLButtonElement, ["name"]);
   reflectBool(HTMLButtonElement, ["disabled"]);
   class HTMLSelectElement extends HTMLElement {
@@ -716,7 +727,7 @@
   class HTMLDivElement extends HTMLElement {}
   class HTMLSpanElement extends HTMLElement {}
   class HTMLParagraphElement extends HTMLElement {}
-  class HTMLMetaElement extends HTMLElement { get content() { return this.getAttribute("content") || ""; } set content(v) { this.setAttribute("content", v); } get name() { return this.getAttribute("name") || ""; } }
+  class HTMLMetaElement extends HTMLElement { get content() { return this.getAttribute("content") || ""; } set content(v) { this.setAttribute("content", v); } get name() { return this.getAttribute("name") || ""; } set name(v) { this.setAttribute("name", v); } get httpEquiv() { return this.getAttribute("http-equiv") || ""; } set httpEquiv(v) { this.setAttribute("http-equiv", v); } }
   class HTMLLabelElement extends HTMLElement { get htmlFor() { return this.getAttribute("for") || ""; } set htmlFor(v) { this.setAttribute("for", v); } get control() { const f = this.htmlFor; return f ? G.document.getElementById(f) : this.querySelector("input,select,textarea"); } }
   class HTMLUListElement extends HTMLElement {}
   class HTMLOListElement extends HTMLElement {}
@@ -730,7 +741,7 @@
   class HTMLHRElement extends HTMLElement {}
   class HTMLUnknownElement extends HTMLElement {}
   class HTMLSlotElement extends HTMLElement { assignedNodes() { return []; } assignedElements() { return []; } }
-  class HTMLTimeElement extends HTMLElement { get dateTime() { return this.getAttribute("datetime") || ""; } }
+  class HTMLTimeElement extends HTMLElement { get dateTime() { return this.getAttribute("datetime") || ""; } set dateTime(v) { this.setAttribute("datetime", v); } }
   class HTMLVideoElement extends HTMLMediaElement {}
   lazyMembers(HTMLVideoElement, ["videoWidth", "videoHeight", "poster", "playsInline", "disablePictureInPicture"],
     ["getVideoPlaybackQuality", "requestVideoFrameCallback", "cancelVideoFrameCallback", "requestPictureInPicture"]);
@@ -1525,7 +1536,6 @@
       CE.set(name, def); CE_BY_CTOR.set(C, name);
       // Upgrade elements that already exist.
       for (const id of H.query(0, name, false) || []) {
-        WRAP.delete(id);
         const el = upgrade(id, def);
         for (const a of observed) { const v = H.getAttr(id, a); if (v !== null) ceCall(el, "attributeChangedCallback", a, null, v); }
         ceCall(el, "connectedCallback");

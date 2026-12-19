@@ -1131,6 +1131,23 @@ impl Content {
         let imports: ImportMap = Rc::new(RefCell::new(Vec::new()));
         rt.set_loader(UrlResolver { imports: imports.clone() }, UrlLoader { referrer: url.clone() });
         let guard = Rc::new(Guard { deadline: Cell::new(Instant::now() + Duration::from_secs(3600)), timed_out: Cell::new(false) });
+        if js_log_enabled() {
+            let tab = self.tab;
+            rt.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _p, reason, handled| {
+                if handled {
+                    return;
+                }
+                let msg = match reason.as_object() {
+                    Some(o) => {
+                        let m: String = o.get("message").unwrap_or_default();
+                        let st: String = o.get("stack").unwrap_or_default();
+                        format!("{m}\n{st}")
+                    }
+                    None => format!("{reason:?}"),
+                };
+                eprintln!("raccoon[js tab {tab}]: unhandled rejection: {}", msg.chars().take(600).collect::<String>());
+            })));
+        }
         {
             let g = guard.clone();
             let frozen = self.frozen.clone();
@@ -1331,6 +1348,17 @@ impl Content {
                     f.call::<_, Value>((-1, "pageshow", Object::new(ctx.clone())?))?;
                     Ok(())
                 });
+                // Debugging aid: RACCOON_DEBUG_EVAL=<js> runs in the page
+                // RACCOON_DEBUG_EVAL_MS (default 3000) after load and logs
+                // the result (with RACCOON_JS_LOG).
+                if let Ok(code) = std::env::var("RACCOON_DEBUG_EVAL") {
+                    let ms: u32 = std::env::var("RACCOON_DEBUG_EVAL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+                    self.call_js(move |ctx| {
+                        ctx.globals().set("__rcDebugCode", code)?;
+                        eval_classic(&ctx, format!("setTimeout(function(){{var c=globalThis.__rcDebugCode;try{{console.log('DEBUG: '+String((0,eval)(c)))}}catch(e){{console.log('DEBUG error: '+e+'\\n'+e.stack)}}}},{ms})"))?;
+                        Ok(())
+                    });
+                }
             }
         }
         let loading = !(self.styles_ready && self.pending_images == 0 && (self.load_fired || self.js.is_none()));

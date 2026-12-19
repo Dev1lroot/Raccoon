@@ -452,6 +452,7 @@ impl Page {
             fix_img_urls(r, &self.doc, &self.base);
             let mut ctx = LayoutCtx { fonts, images: &self.images, viewport: vp };
             layout::layout_root(r, &mut ctx);
+            r.apply_transforms();
             self.content_height = layout::document_height(r).max(vp.1);
         }
         self.styles = Some(styles);

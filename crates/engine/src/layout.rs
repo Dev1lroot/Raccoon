@@ -702,6 +702,22 @@ impl LayoutBox {
         self.translate(x - mb.x, y - mb.y);
     }
 
+    /// Apply `transform: translate(...)` after layout: the box and its
+    /// descendants move by the offset (percentages of its border box).
+    pub fn apply_transforms(&mut self) {
+        if let Some((x, y)) = self.style.translate {
+            let bb = self.border_box();
+            let dx = x.resolve(bb.w);
+            let dy = y.resolve(bb.h);
+            if dx != 0.0 || dy != 0.0 {
+                self.translate(dx, dy);
+            }
+        }
+        for c in &mut self.children {
+            c.apply_transforms();
+        }
+    }
+
     fn apply_relative(&mut self, cb_w: f32) {
         if self.style.position != Position::Relative && self.style.position != Position::Sticky {
             return;

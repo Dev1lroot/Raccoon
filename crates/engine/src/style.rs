@@ -305,6 +305,10 @@ pub struct ComputedStyle {
     pub text_overflow_ellipsis: bool,
     pub object_fit_cover: bool,
     pub object_fit_contain: bool,
+    /// The translation part of `transform` / `translate` (x, y); percentages
+    /// refer to the box's own border box. Other transform functions are
+    /// not applied.
+    pub translate: Option<(Len, Len)>,
     pub box_shadow: Option<(Color, f32, f32, f32)>,
     pub grid_columns: usize,
     /// `mask-image` is set; we cannot apply masks, so the box's own
@@ -382,6 +386,7 @@ impl Default for ComputedStyle {
             text_overflow_ellipsis: false,
             object_fit_cover: false,
             object_fit_contain: false,
+            translate: None,
             box_shadow: None,
             grid_columns: 0,
             masked: false,
@@ -1618,6 +1623,52 @@ impl<'a> Applier<'a> {
                     s.inset[side(name)] = l;
                 }
             }
+            "transform" | "translate" => {
+                let lens = |args: &[Cv]| -> Vec<Len> { args.iter().filter(|c| !c.is_ws() && !matches!(c, Cv::T(Token::Comma))).filter_map(|c| len(c)).collect() };
+                let mut acc = (Len::ZERO, Len::ZERO);
+                let mut any = false;
+                if name == "translate" {
+                    // `translate: x [y [z]]`
+                    if id == "none" {
+                        s.translate = None;
+                        return;
+                    }
+                    let l = lens(v);
+                    if let Some(x) = l.first() {
+                        acc = (*x, l.get(1).copied().unwrap_or(Len::ZERO));
+                        any = true;
+                    }
+                } else {
+                    for c in v {
+                        if let Cv::Func(f, args) = c {
+                            let v = lens(args);
+                            let add = |a: Len, b: Len| Len { px: a.px + b.px, pct: a.pct + b.pct };
+                            match f.to_ascii_lowercase().as_str() {
+                                "translate" | "translate3d" => {
+                                    if let Some(x) = v.first() {
+                                        acc = (add(acc.0, *x), add(acc.1, v.get(1).copied().unwrap_or(Len::ZERO)));
+                                        any = true;
+                                    }
+                                }
+                                "translatex" => {
+                                    if let Some(x) = v.first() {
+                                        acc.0 = add(acc.0, *x);
+                                        any = true;
+                                    }
+                                }
+                                "translatey" => {
+                                    if let Some(y) = v.first() {
+                                        acc.1 = add(acc.1, *y);
+                                        any = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                s.translate = any.then_some(acc);
+            }
             "z-index" => {
                 s.z_index = match first {
                     Cv::T(Token::Number(n)) => Some(*n as i32),
@@ -2189,6 +2240,7 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "list-style-type" => s.list_style = src.list_style,
         "visibility" => s.visibility_hidden = src.visibility_hidden,
         "opacity" => s.opacity = src.opacity,
+        "transform" | "translate" => s.translate = src.translate,
         "content" => s.content = src.content.clone(),
         "flex-grow" => s.flex_grow = src.flex_grow,
         "flex-shrink" => s.flex_shrink = src.flex_shrink,

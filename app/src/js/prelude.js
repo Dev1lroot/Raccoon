@@ -417,7 +417,7 @@
     get scrollHeight() { return this.offsetHeight; }
     get scrollTop() { return 0; } set scrollTop(v) {}
     get scrollLeft() { return 0; } set scrollLeft(v) {}
-    scrollIntoView() { H.scrollTo(H.rect(this._id)[1]); }
+    scrollIntoView() { H.scrollTo(H.rect(this._id)[1]); ioSchedule(0); }
     scrollTo() {} scrollBy() {} scroll() {}
     focus() { if (G.document._focus !== this) { H.setFocus(this._id); focusTo(this); } }
     blur() { if (G.document._focus === this) { H.setFocus(-1); focusTo(null); } }
@@ -916,9 +916,20 @@
   // ---------------------------------------------------------------------
   // Mutation observers
   // ---------------------------------------------------------------------
+  const IO_ACTIVE = new Set();
+  let ioPending = false;
+  function ioSchedule(delay) {
+    if (ioPending || !IO_ACTIVE.size) return;
+    ioPending = true;
+    setTimeout(() => {
+      ioPending = false;
+      for (const o of [...IO_ACTIVE]) o._check();
+    }, delay === undefined ? 100 : delay);
+  }
   const OBSERVERS = [];
   let mutationScheduled = false;
   function queueMutation(type, target, extra) {
+    if (IO_ACTIVE.size) ioSchedule();
     if (!OBSERVERS.length) return;
     for (const o of OBSERVERS) {
       for (const [node, opts] of o._targets) {
@@ -956,20 +967,97 @@
   }
 
   // Layout observers report everything as visible/sized once.
+  // IntersectionObserver: real intersections against the viewport (or a
+  // root element), rechecked after scrolling, resizing and DOM changes.
+  // Reporting everything as visible made infinite-scroll pages (YouTube
+  // comments) load forever.
+  function ioMargins(str) {
+    const parts = String(str || "0px").trim().split(/\s+/).map(p => {
+      const m = /^(-?[\d.]+)(px|%)?$/.exec(p);
+      if (!m || (m[2] === undefined && parseFloat(m[1]) !== 0)) throw new DOMException("rootMargin must be specified in pixels or percent", "SyntaxError");
+      return { v: parseFloat(m[1]), pct: m[2] === "%" };
+    });
+    if (parts.length > 4) throw new DOMException("rootMargin must be specified in pixels or percent", "SyntaxError");
+    const [t, r = t, b = t, l = r] = parts; // CSS margin shorthand
+    return [t, r, b, l];
+  }
+  class IntersectionObserverEntry {
+    constructor(init) { Object.assign(this, init); }
+  }
   class IntersectionObserver {
-    constructor(cb, opts) { this._cb = cb; this._els = new Set(); this.root = (opts && opts.root) || null; this.rootMargin = (opts && opts.rootMargin) || "0px"; this.thresholds = [0]; }
-    observe(el) {
-      if (this._els.has(el)) return;
-      this._els.add(el);
-      setTimeout(() => {
-        if (!this._els.has(el)) return;
-        const r = el.getBoundingClientRect();
-        try { this._cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: r, intersectionRect: r, rootBounds: new DOMRect(0, 0, G.innerWidth, G.innerHeight), time: H.now() }], this); } catch (e) { reportError(e); }
-      }, 0);
+    constructor(cb, opts) {
+      if (typeof cb !== "function") throw new TypeError("IntersectionObserver: callback must be a function");
+      opts = opts || {};
+      this._cb = cb;
+      this._els = new Map(); // element -> [thresholdIndex, isIntersecting]
+      this.root = opts.root || null;
+      this.rootMargin = opts.rootMargin === undefined ? "0px 0px 0px 0px" : String(opts.rootMargin);
+      this._margin = ioMargins(this.rootMargin);
+      let th = opts.threshold === undefined ? [0] : Array.isArray(opts.threshold) ? opts.threshold.map(Number) : [Number(opts.threshold)];
+      if (th.some(t => !(t >= 0 && t <= 1))) throw new RangeError("Threshold values must be numbers between 0 and 1");
+      this.thresholds = Object.freeze(th.sort((a, b) => a - b));
+      this._queue = [];
     }
-    unobserve(el) { this._els.delete(el); }
-    disconnect() { this._els.clear(); }
-    takeRecords() { return []; }
+    observe(el) {
+      if (!(el instanceof Element)) throw new TypeError("IntersectionObserver.observe: argument must be an Element");
+      if (this._els.has(el)) return;
+      this._els.set(el, [-1, false]);
+      IO_ACTIVE.add(this);
+      ioSchedule(0);
+    }
+    unobserve(el) {
+      this._els.delete(el);
+      if (!this._els.size) IO_ACTIVE.delete(this);
+    }
+    disconnect() { this._els.clear(); IO_ACTIVE.delete(this); }
+    takeRecords() { const q = this._queue; this._queue = []; return q; }
+    _rootBounds() {
+      let L, T, R, B;
+      if (this.root && this.root.getBoundingClientRect) {
+        const r = this.root.getBoundingClientRect();
+        L = r.left; T = r.top; R = r.right; B = r.bottom;
+      } else {
+        L = 0; T = 0; R = G.innerWidth; B = G.innerHeight;
+      }
+      const w = R - L, h = B - T, m = this._margin;
+      const px = (x, base) => x.pct ? x.v * base / 100 : x.v;
+      return new DOMRect(L - px(m[3], w), T - px(m[0], h), w + px(m[1], w) + px(m[3], w), h + px(m[0], h) + px(m[2], h));
+    }
+    _check() {
+      if (!this._els.size) return;
+      const rb = this._rootBounds();
+      const now = H.now();
+      for (const [el, prev] of this._els) {
+        let r = el.getBoundingClientRect();
+        // Not rendered (disconnected or display:none): never intersecting.
+        const rendered = el.isConnected && (r.width > 0 || r.height > 0 || H.rect(el._id).some(v => v !== 0));
+        let isect = false, ratio = 0, ir = new DOMRect(0, 0, 0, 0);
+        if (rendered) {
+          const x1 = Math.max(r.left, rb.left), y1 = Math.max(r.top, rb.top);
+          const x2 = Math.min(r.right, rb.right), y2 = Math.min(r.bottom, rb.bottom);
+          if (x2 >= x1 && y2 >= y1) {
+            isect = true;
+            ir = new DOMRect(x1, y1, x2 - x1, y2 - y1);
+            const area = r.width * r.height;
+            ratio = area > 0 ? (ir.width * ir.height) / area : 1;
+          }
+        }
+        let idx = 0;
+        while (idx < this.thresholds.length && this.thresholds[idx] <= ratio) idx++;
+        if (!isect) idx = 0;
+        if (idx !== prev[0] || isect !== prev[1]) {
+          prev[0] = idx; prev[1] = isect;
+          this._queue.push(new IntersectionObserverEntry({
+            target: el, time: now, rootBounds: rb,
+            boundingClientRect: r, intersectionRect: ir, isIntersecting: isect, intersectionRatio: ratio,
+          }));
+        }
+      }
+      if (this._queue.length) {
+        const q = this.takeRecords();
+        try { this._cb.call(this, q, this); } catch (e) { reportError(e); }
+      }
+    }
   }
   class ResizeObserver {
     constructor(cb) { this._cb = cb; this._els = new Set(); }
@@ -1169,6 +1257,7 @@
   };
   const USER_ACTIVATION = { has: false, at: -1e9 };
   G.__rcDispatch = function (target, type, init) {
+    if (type === "scroll" || type === "resize") ioSchedule(0);
     const t = target === -1 ? G : target === -2 ? (G.document._focus || G.document.body || G.document) : wrap(target);
     if (!t) return true;
     let ev;
@@ -1801,7 +1890,7 @@
     HTMLOListElement, HTMLLIElement, HTMLTableElement, HTMLTableRowElement, HTMLTableCellElement, HTMLHeadingElement, HTMLPreElement,
     HTMLBRElement, HTMLHRElement, HTMLUnknownElement, HTMLSlotElement, HTMLTimeElement, HTMLPictureElement, HTMLSourceElement, HTMLObjectElement, HTMLEmbedElement, HTMLTitleElement,
     Image, Option, Audio,
-    MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver,
+    MutationObserver, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, PerformanceObserver,
     setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame,
     requestIdleCallback, cancelIdleCallback, queueMicrotask,
     fetch, Headers, Request, Response, XMLHttpRequest, AbortController, AbortSignal, FormData, Blob, File,
@@ -1811,8 +1900,8 @@
     structuredClone: v => structuredClone(v), FileReader,
     reportError, alert() {}, confirm() { return false; }, prompt() { return null; }, print() {}, open() { return null; }, close() {}, stop() {}, focus() {}, blur() {},
     postMessage(data) { setTimeout(() => G.dispatchEvent(new MessageEvent("message", { data, origin: location.origin, source: G })), 0); },
-    scrollTo(x, y) { if (typeof x === "object" && x) y = x.top; if (y !== undefined) H.scrollTo(+y || 0); },
-    scroll(x, y) { G.scrollTo(x, y); }, scrollBy(x, y) { if (typeof x === "object" && x) y = x.top; H.scrollTo(H.scroll()[1] + (+y || 0)); },
+    scrollTo(x, y) { if (typeof x === "object" && x) y = x.top; if (y !== undefined) H.scrollTo(+y || 0); ioSchedule(0); },
+    scroll(x, y) { G.scrollTo(x, y); }, scrollBy(x, y) { if (typeof x === "object" && x) y = x.top; H.scrollTo(H.scroll()[1] + (+y || 0)); ioSchedule(0); },
     moveTo() {}, resizeTo() {},
   };
   for (const k of Object.keys(globals)) Object.defineProperty(G, k, { value: globals[k], writable: true, configurable: true, enumerable: false });

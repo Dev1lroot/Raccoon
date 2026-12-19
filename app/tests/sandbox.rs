@@ -115,3 +115,22 @@ fn time_limit_interrupts_endless_loop() {
     let seen = titles(&h.pump(Duration::from_secs(3)));
     assert!(seen.iter().any(|t| t == "after"), "page did not recover from an endless loop: {seen:?}");
 }
+
+/// IntersectionObserver reports real visibility: content below the fold is
+/// not "intersecting" until scrolled to (else infinite-scroll pages load
+/// forever), hidden elements never are, and rootMargin extends the root.
+#[test]
+fn intersection_observer_reports_real_visibility() {
+    let html = "<body style='margin:0'><div id=top style='height:100px'>t</div><div style='height:3000px'></div>\
+                <div id=far style='height:50px'>f</div><div id=hid style='display:none'>h</div><script>\
+                var log=[];\
+                var io=new IntersectionObserver(function(es){es.forEach(function(e){log.push(e.target.id+'='+e.isIntersecting)})});\
+                ['top','far','hid'].forEach(function(i){io.observe(document.getElementById(i))});\
+                new IntersectionObserver(function(es){log.push('m='+es[0].isIntersecting)},{rootMargin:'0px 0px 3000px 0px'}).observe(document.getElementById('far'));\
+                setTimeout(function(){log.push('|');scrollTo(0,3000)},300);\
+                setTimeout(function(){document.title=log.join(' ')},900);\
+                </script>";
+    let h = Harness::new(html, Settings::default(), false);
+    let t = titles(&h.pump(Duration::from_secs(4)));
+    assert_eq!(t.last().map(String::as_str), Some("top=true far=false hid=false m=true | top=false far=true"), "{t:?}");
+}

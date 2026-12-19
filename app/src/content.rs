@@ -2167,6 +2167,18 @@ impl Content {
             }
         };
         if changed {
+            if std::env::var_os("RACCOON_MEM_LOG").is_some() {
+                let u = self.js.as_ref().map(|j| j.rt.memory_usage());
+                if let Some(u) = u {
+                    eprintln!(
+                        "raccoon[mem]: js malloc {} KB (used {} KB), objects {} ({} KB), props {} ({} KB), shapes {} ({} KB), strings {} ({} KB), atoms {} ({} KB), functions {} ({} KB, code {} KB, pc2line {} KB), c funcs {}, arrays {} (fast {}, {} elems), binary {} ({} KB), dom nodes {}",
+                        u.malloc_size / 1024, u.memory_used_size / 1024, u.obj_count, u.obj_size / 1024, u.prop_count, u.prop_size / 1024,
+                        u.shape_count, u.shape_size / 1024, u.str_count, u.str_size / 1024, u.atom_count, u.atom_size / 1024,
+                        u.js_func_count, u.js_func_size / 1024, u.js_func_code_size / 1024, u.js_func_pc2line_size / 1024, u.c_func_count,
+                        u.array_count, u.fast_array_count, u.fast_array_elements, u.binary_object_count, u.binary_object_size / 1024, dom_nodes
+                    );
+                }
+            }
             self.last_stats = Some(stats.clone());
             self.last_stats_at = Instant::now();
             self.send(Update::Stats(stats));

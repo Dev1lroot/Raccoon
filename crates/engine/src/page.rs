@@ -1290,12 +1290,20 @@ impl Page {
     }
 
     /// Keyboard focus moved: restyle for `:focus` / `:focus-within`.
-    pub fn set_focus_state(&mut self, node: Option<NodeId>) {
+    pub fn set_focus_state(&mut self, node: Option<NodeId>, visible: bool) {
         let old = self.state.focus;
         if old == node {
+            if self.state.focus_visible != visible {
+                self.state.focus_visible = visible;
+                if let Some(n) = node {
+                    self.mark(n, style::RESTYLE_SUBTREE);
+                    self.layout_changed();
+                }
+            }
             return;
         }
         self.state.focus = node;
+        self.state.focus_visible = visible;
         // The focused elements and their ancestors (:focus-within), with
         // their subtrees for descendant selectors.
         for start in [old, node].into_iter().flatten() {

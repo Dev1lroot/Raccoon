@@ -2196,6 +2196,8 @@
   };
   // Keyboard focus moved by the browser (a click or Tab into a text field).
   H.hookFocus = function (id) { focusTo(id < 0 ? null : wrap(id)); };
+  // Keyboard activation (Enter/Space on a focused link or button).
+  H.hookActivate = function (id) { const e = wrap(id); if (e) e.click(); };
   H.hookScriptEvent = function (id, ok) {
     const el = wrap(id);
     if (el) el.dispatchEvent(new Event(ok ? "load" : "error"));

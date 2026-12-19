@@ -644,6 +644,9 @@ pub struct Cascade {
 pub struct ElementState {
     pub hover: Vec<NodeId>,
     pub focus: Option<NodeId>,
+    /// The focus is shown (:focus-visible): not after a mouse press on a
+    /// button or link.
+    pub focus_visible: bool,
     pub active: Option<NodeId>,
     pub fullscreen: Option<NodeId>,
     /// Open popovers and modal dialogs (top layer), oldest first.
@@ -1020,6 +1023,7 @@ impl<'a> Matcher<'a> {
             }
             PseudoClass::Active => self.state.active == Some(id),
             PseudoClass::Focus => self.state.focus == Some(id),
+            PseudoClass::FocusVisible => self.state.focus == Some(id) && self.state.focus_visible,
             PseudoClass::Root => self.doc.parent_element(id).is_none(),
             PseudoClass::Empty => self.doc.node(id).children.iter().all(|c| match &self.doc.node(*c).data {
                 NodeData::Comment(_) => true,

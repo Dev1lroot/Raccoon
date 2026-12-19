@@ -863,6 +863,8 @@ pub struct AttrSel {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PseudoClass {
+    /// Focused, and the focus should be shown (text fields, keyboard focus).
+    FocusVisible,
     /// The element shown fullscreen (Fullscreen API).
     Fullscreen,
     FocusWithin,
@@ -1160,7 +1162,8 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                                 "hover" => PseudoClass::Hover,
                                 "fullscreen" | "-webkit-full-screen" | "-moz-full-screen" | "-webkit-full-screen-ancestor" => PseudoClass::Fullscreen,
                                 "active" => PseudoClass::Active,
-                                "focus" | "focus-visible" | "-moz-focusring" => PseudoClass::Focus,
+                                "focus" => PseudoClass::Focus,
+                                "focus-visible" | "-moz-focusring" => PseudoClass::FocusVisible,
                                 "focus-within" => PseudoClass::FocusWithin,
                                 "placeholder-shown" | "-moz-placeholder-shown" => PseudoClass::PlaceholderShown,
                                 "read-only" | "-moz-read-only" => PseudoClass::ReadOnly,

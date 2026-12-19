@@ -50,6 +50,7 @@ struct Painter<'a> {
     out: Vec<DisplayItem>,
     images: &'a dyn ImageSizes,
     fonts: &'a crate::font::FontContext,
+    #[allow(dead_code)]
     viewport: (f32, f32),
     /// The element whose background is painted as the canvas (root, or
     /// body): it does not paint it again on its own box.

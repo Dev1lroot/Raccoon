@@ -100,6 +100,7 @@ meter { width: 5em; height: 1em; vertical-align: -0.2em; box-sizing: border-box;
 ::placeholder { color: #757575; }
 input:disabled, textarea:disabled, select:disabled { color: #8a8a8a; background-color: rgba(239,239,239,0.5); border-color: rgba(118,118,118,0.4); }
 button:disabled, input[type=submit]:disabled, input[type=button]:disabled, input[type=reset]:disabled { color: rgba(16,16,16,0.35); background-color: rgba(239,239,239,0.4); border-color: rgba(118,118,118,0.3); }
+:focus-visible { outline: auto 1px; }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline: auto 1px; outline-offset: 0; }
 
 details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; cursor: default; }

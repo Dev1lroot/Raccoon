@@ -66,6 +66,60 @@ pub struct Mods {
 }
 
 /// Clipboard / selection commands (Ctrl+A/C/X/V) sent to the page.
+/// The element a press on `target` focuses: the nearest focusable one.
+fn focusable_ancestor(d: &Doc, target: Option<NodeId>) -> Option<NodeId> {
+    let doc = &d.page.doc;
+    let mut n = target;
+    while let Some(x) = n {
+        if focus_index(d, x).is_some() {
+            return Some(x);
+        }
+        n = doc.composed_parent(x);
+    }
+    None
+}
+
+/// Whether element `n` can take focus, and its tab index (negative: not
+/// reached with Tab).
+fn focus_index(d: &Doc, n: NodeId) -> Option<i32> {
+    let e = d.page.doc.element(n)?;
+    let disabled = e.attr("disabled").is_some();
+    let tabindex = e.attr("tabindex").and_then(|t| t.trim().parse::<i32>().ok());
+    let natural = match e.name.as_str() {
+        "button" | "select" | "textarea" | "iframe" => !disabled,
+        "input" => !disabled && !e.attr("type").map_or(false, |t| t.eq_ignore_ascii_case("hidden")),
+        "a" | "area" => e.attr("href").is_some(),
+        "summary" => true,
+        "audio" | "video" => e.attr("controls").is_some(),
+        _ => e.attr("contenteditable").map_or(false, |v| !v.eq_ignore_ascii_case("false")),
+    };
+    match tabindex {
+        Some(t) if !(disabled && matches!(e.name.as_str(), "button" | "select" | "textarea" | "input")) => Some(t),
+        _ if natural => Some(0),
+        _ => None,
+    }
+}
+
+/// Elements in Tab order: positive tab indexes first, then document order.
+/// Only rendered, visible ones.
+fn tab_order(d: &mut Doc) -> Vec<NodeId> {
+    d.ensure_layout();
+    let all = d.page.doc.descendants(NodeId::ROOT);
+    let mut out: Vec<(i32, usize, NodeId)> = Vec::new();
+    for (i, n) in all.into_iter().enumerate() {
+        let Some(t) = focus_index(d, n) else { continue };
+        if t < 0 {
+            continue;
+        }
+        let shown = d.page.computed_style(n).map_or(false, |s| !s.visibility_hidden) && d.page.element_rect(n).map_or(false, |r| r.w > 0.0 || r.h > 0.0);
+        if shown {
+            out.push((if t > 0 { t } else { i32::MAX }, i, n));
+        }
+    }
+    out.sort();
+    out.into_iter().map(|(_, _, n)| n).collect()
+}
+
 /// The word (letters, digits, `_`) at char offset `off`, or the single
 /// other character there: what a double-click selects.
 fn word_at(v: &[char], off: usize) -> (usize, usize) {
@@ -322,6 +376,9 @@ enum Task {
 }
 
 struct Doc {
+    /// The last user input was a key press (not a mouse press): focus
+    /// moved by it is shown (:focus-visible).
+    keyboard_input: bool,
     tab: u64,
     nav: u64,
     page: Page,
@@ -1135,6 +1192,9 @@ impl Content {
                 self.set_hover(None, None);
             }
             Cmd::MouseDown { x, y, button, mods } => {
+                if let Some(d) = &self.doc {
+                    d.borrow_mut().keyboard_input = false;
+                }
                 let (t, px, py, n) = self.last_press;
                 let count = if button == 0 && t.elapsed() < Duration::from_millis(500) && (px - x).abs() < 5.0 && (py - y).abs() < 5.0 { n + 1 } else { 1 };
                 self.last_press = (Instant::now(), x, y, count);
@@ -1156,6 +1216,9 @@ impl Content {
                 }
             }
             Cmd::Key { key, code, mods, text } => {
+                if let Some(d) = &self.doc {
+                    d.borrow_mut().keyboard_input = true;
+                }
                 if self.js.is_some() {
                     self.tasks.push_back(Task::Key { key, code, mods, text });
                 } else {
@@ -1393,6 +1456,7 @@ impl Content {
             form_checked: HashMap::new(),
             focus: None,
             max_nodes: max_nodes(&self.settings),
+            keyboard_input: false,
             pending_sheets: 0,
             pending_scripts: 0,
             pending_fetches: HashSet::new(),
@@ -2316,10 +2380,11 @@ impl Content {
             }
             hit
         };
-        // Pressing outside the focused field takes focus from it.
-        if !on_control {
-            self.set_focus(None);
-        }
+        // Pressing focuses what is focusable there (buttons, links,
+        // [tabindex]…) and takes focus from anything else, as in Firefox
+        // and Chrome on Linux.
+        let focus_to = focusable_ancestor(&doc.borrow(), target);
+        self.set_page_focus(focus_to);
         let mut d = doc.borrow_mut();
         let p = (x, y + d.scroll_y);
         if on_control {
@@ -2515,7 +2580,8 @@ impl Content {
                         let size = e.attr("size").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(if multiple { 4 } else { 1 });
                         drop(d);
                         let mut d = doc.borrow_mut();
-                        d.page.set_focus_state(Some(n));
+                        let kb = d.keyboard_input;
+                        d.page.set_focus_state(Some(n), kb);
                         let sy = d.scroll_y;
                         d.ensure_layout();
                         let Some(r) = d.page.element_rect_page(n, sy) else { return };
@@ -2755,6 +2821,76 @@ impl Content {
     // ------------------------------------------------------------------
 
     /// Give a text field keyboard focus (or take it away).
+    /// Move keyboard focus to the next (or previous) element in Tab order,
+    /// scrolling it into view. Past the last one, focus leaves the page.
+    fn tab_focus(&mut self, back: bool) {
+        let Some(doc) = self.doc.clone() else { return };
+        let next = {
+            let mut d = doc.borrow_mut();
+            d.keyboard_input = true;
+            let order = tab_order(&mut d);
+            let cur = d.page.state.focus;
+            let i = cur.and_then(|c| order.iter().position(|&x| x == c));
+            let j = match (i, back) {
+                (Some(i), false) => Some(i + 1),
+                (Some(i), true) => i.checked_sub(1),
+                (None, false) => Some(0),
+                (None, true) => order.len().checked_sub(1),
+            };
+            j.and_then(|j| order.get(j).copied())
+        };
+        if let Some(nx) = next {
+            if is_editable(&doc.borrow(), nx) {
+                // Tabbing into a field selects its text.
+                let len = field_value(&doc.borrow(), nx).chars().count();
+                doc.borrow_mut().sel.insert(nx, (0, len));
+            }
+            let r = {
+                let mut d = doc.borrow_mut();
+                let sy = d.scroll_y;
+                d.page.element_rect_page(nx, sy)
+            };
+            if let Some(r) = r {
+                let vh = self.viewport.1;
+                if r.y < self.scroll_y || r.bottom() > self.scroll_y + vh {
+                    self.scroll_y = (r.y - vh / 3.0).max(0.0);
+                    self.send(Update::ScrollTo(self.scroll_y));
+                }
+            }
+        }
+        self.set_page_focus(next);
+        self.need_frame = true;
+    }
+
+    /// Focus any element (None: blur). Text fields also take typing.
+    fn set_page_focus(&mut self, n: Option<NodeId>) {
+        let Some(doc) = self.doc.clone() else { return };
+        if n.map_or(false, |x| is_editable(&doc.borrow(), x)) {
+            return self.set_focus(n);
+        }
+        {
+            let mut d = doc.borrow_mut();
+            let kb = d.keyboard_input;
+            d.page.set_focus_state(n, kb);
+            if d.focus.is_some() {
+                d.focus = None;
+                d.sync_edit();
+            }
+        }
+        if self.editing {
+            self.editing = false;
+            self.send(Update::Editing(false));
+        }
+        if self.js.is_some() {
+            let id = n.map_or(-1, |x| x.0 as i64);
+            self.call_js(move |ctx| {
+                let f: Function = hook(&ctx, "hookFocus")?;
+                f.call::<_, ()>((id,))?;
+                Ok(())
+            });
+        }
+    }
+
     fn set_focus(&mut self, n: Option<NodeId>) {
         let Some(doc) = self.doc.clone() else { return };
         let old = doc.borrow().focus;
@@ -2764,7 +2900,7 @@ impl Content {
         {
             let mut d = doc.borrow_mut();
             d.focus = n;
-            d.page.set_focus_state(n);
+            d.page.set_focus_state(n, true);
             d.sync_edit();
         }
         let editing = n.is_some();
@@ -2785,7 +2921,35 @@ impl Content {
     /// Edit the focused text field with a key press.
     fn native_edit(&mut self, key: &str, text: Option<&str>, mods: Mods) {
         let Some(doc) = self.doc.clone() else { return };
-        let Some(n) = doc.borrow().focus else { return };
+        let Some(n) = doc.borrow().focus else {
+            // Not in a text field: Tab moves focus, Enter/Space activate.
+            if key == "Tab" && !mods.ctrl && !mods.alt && !mods.meta {
+                return self.tab_focus(mods.shift);
+            }
+            let cur = doc.borrow().page.state.focus;
+            if let Some(c) = cur {
+                let d = doc.borrow();
+                let name = d.page.doc.tag_name(c).unwrap_or("").to_owned();
+                let ty = d.page.doc.element(c).and_then(|e| e.attr("type")).unwrap_or("").to_ascii_lowercase();
+                drop(d);
+                let button_like = name == "button" || name == "summary" || (name == "input" && matches!(ty.as_str(), "submit" | "button" | "reset" | "checkbox" | "radio" | "image"));
+                let activate = match key {
+                    "Enter" => button_like && !matches!(ty.as_str(), "checkbox" | "radio") || name == "a" || name == "area",
+                    " " => button_like,
+                    _ => false,
+                };
+                if activate && self.js.is_some() {
+                    let id = c.0 as i64;
+                    self.call_js(move |ctx| {
+                        let f: Function = hook(&ctx, "hookActivate")?;
+                        f.call::<_, ()>((id,))?;
+                        Ok(())
+                    });
+                    self.need_frame = true;
+                }
+            }
+            return;
+        };
         // History belongs to one document.
         let doc_key = Rc::as_ptr(&doc) as *const () as usize;
         if self.undo_doc != doc_key {
@@ -2893,21 +3057,7 @@ impl Content {
                 moved(&mut a, &mut f, to, mods.shift);
             }
             "Escape" => return self.set_focus(None),
-            "Tab" => {
-                let next = {
-                    let d = doc.borrow();
-                    let fields: Vec<NodeId> = d.page.doc.descendants(NodeId::ROOT).into_iter().filter(|&x| is_editable(&d, x)).collect();
-                    let i = fields.iter().position(|&x| x == n).unwrap_or(0);
-                    let j = if mods.shift { i.checked_sub(1) } else { Some(i + 1) };
-                    j.and_then(|j| fields.get(j).copied())
-                };
-                if let Some(nx) = next {
-                    // Tabbing into a field selects its text.
-                    let len = field_value(&doc.borrow(), nx).chars().count();
-                    doc.borrow_mut().sel.insert(nx, (0, len));
-                }
-                return self.set_focus(next);
-            }
+            "Tab" => return self.tab_focus(mods.shift),
             "Enter" if !is_textarea => {
                 // Implicit submission.
                 let form = {
@@ -4343,7 +4493,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("setFocus", |d, id: i64| -> () {
         // :focus follows any focused element; typing goes to text fields.
         let any = if id < 0 { None } else { d.valid(id) };
-        d.page.set_focus_state(any);
+        let visible = d.keyboard_input || any.map_or(false, |n| is_editable(&d, n));
+        d.page.set_focus_state(any, visible);
         let n = any.filter(|&n| is_editable(&d, n));
         if d.focus != n {
             d.focus = n;

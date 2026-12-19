@@ -134,6 +134,11 @@ pub fn fingerprint() -> Fingerprint {
 }
 
 pub fn user_agent() -> &'static str {
+    // Testing aid: RACCOON_UA overrides the user agent string.
+    static OVERRIDE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    if let Some(ua) = OVERRIDE.get_or_init(|| std::env::var("RACCOON_UA").ok().map(|s| &*Box::leak(s.into_boxed_str()))) {
+        return ua;
+    }
     fingerprint().user_agent
 }
 

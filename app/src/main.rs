@@ -35,7 +35,7 @@ fn main() {
     }
     let url = raccoon_net::fixup_input(url.as_deref().unwrap_or("about:home"));
     if let Some(out) = shot {
-        let opts = raccoon_app::headless::Options { width, height, timeout: Duration::from_secs(30) };
+        let opts = raccoon_app::headless::Options { width, height, timeout: Duration::from_secs(std::env::var("RACCOON_TIMEOUT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(30)) };
         if let Err(e) = raccoon_app::headless::screenshot(&url, std::path::Path::new(&out), &opts) {
             eprintln!("raccoon: {e}");
             std::process::exit(1);

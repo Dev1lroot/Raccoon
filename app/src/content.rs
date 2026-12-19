@@ -1188,6 +1188,12 @@ impl Content {
                 ctx.eval::<(), _>(INTL).map_err(|e| describe_error(&ctx, e))?;
                 let _ = ctx.globals().remove("__rcIntlHost");
             }
+            // Debugging aid: RACCOON_DEBUG_PRE=<file> runs before page scripts.
+            if let Some(code) = std::env::var_os("RACCOON_DEBUG_PRE").and_then(|p| std::fs::read_to_string(p).ok()) {
+                if let Err(e) = ctx.eval::<(), _>(code) {
+                    eprintln!("raccoon[js tab {}]: debug pre: {}", self.tab, describe_error(&ctx, e));
+                }
+            }
             // <script type=importmap>: parse with the engine's own JSON parser.
             let maps: Vec<String> = {
                 let d = doc.borrow();
@@ -1425,6 +1431,11 @@ impl Content {
                     }
                     // Text bodies are decoded with the response charset; anything
                     // else reaches the page as bytes (an ArrayBuffer).
+                    if let (Some(dir), Ok(r)) = (std::env::var_os("RACCOON_DUMP_FETCH"), &result) {
+                        if r.body.len() <= 1 << 20 {
+                            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{id:05}-response.bin")), &r.body);
+                        }
+                    }
                     if js_log_enabled() {
                         match &result {
                             Ok(r) => {
@@ -3002,6 +3013,11 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         if js_log_enabled() {
             let body = req.body.as_ref().map(|b| String::from_utf8_lossy(&b[..b.len().min(3000)]).into_owned()).unwrap_or_default();
             eprintln!("raccoon[js tab {}]: fetch {id} {} {} {}", d.tab, req.method, req.url, body.chars().filter(|c| !c.is_control()).take(300).collect::<String>());
+        }
+        // Debugging aid: RACCOON_DUMP_FETCH=DIR saves request bodies.
+        if let (Some(dir), Some(body)) = (std::env::var_os("RACCOON_DUMP_FETCH"), req.body.as_ref()) {
+            let name = req.url.path().rsplit('/').next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric()).take(30).collect::<String>();
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{id:05}-{name}.bin")), body);
         }
         d.pending_fetches.insert(id);
         d.loader.fetch(d.nav_id(), id, req);

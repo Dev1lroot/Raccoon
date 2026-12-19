@@ -720,6 +720,43 @@
   // first time a page uses one, so pages without media don't carry it.
   class HTMLMediaElement extends HTMLElement {}
   let MEDIA = null, mediaLoading = false;
+  const NATIVE = new WeakSet();
+  const realToString = Function.prototype.toString;
+  const nativeToString = function toString() {
+    if (NATIVE.has(this)) return "function " + (typeof this.name === "string" ? this.name : "") + "() {\n    [native code]\n}";
+    return realToString.call(this);
+  };
+  NATIVE.add(nativeToString);
+  Object.defineProperty(Function.prototype, "toString", { value: nativeToString, writable: true, configurable: true, enumerable: false });
+  function markNatives(root) {
+    const seen = new Set();
+    const visit = (o, depth) => {
+      if (o === null || (typeof o !== "object" && typeof o !== "function") || depth > 4 || seen.has(o)) return;
+      seen.add(o);
+      if (typeof o === "function") {
+        let src = "";
+        try { src = realToString.call(o); } catch (e) {}
+        if (src.indexOf("[native code]") < 0) {
+          NATIVE.add(o);
+          const p = o.prototype;
+          if (p && typeof p === "object" && /^[A-Z]/.test(o.name) && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag)) {
+            try { Object.defineProperty(p, Symbol.toStringTag, { value: o.name, configurable: true }); } catch (e) {}
+          }
+        }
+      }
+      let keys;
+      try { keys = Reflect.ownKeys(o); } catch (e) { return; }
+      for (const k of keys) {
+        let d;
+        try { d = Object.getOwnPropertyDescriptor(o, k); } catch (e) { continue; }
+        if (!d) continue;
+        if (d.get) visit(d.get, depth + 1);
+        if (d.set) visit(d.set, depth + 1);
+        if ("value" in d) visit(d.value, depth + 1);
+      }
+    };
+    visit(root, 0);
+  }
   function loadMedia() {
     if (MEDIA) return MEDIA;
     if (mediaLoading) throw new Error("media layer failed to load");
@@ -728,6 +765,7 @@
       G, wrap, Event, EventTarget, DOMException, BLOB_URLS, Blob, reportError, HTMLMediaElement,
       get HTMLVideoElement() { return HTMLVideoElement; }, requestAnimationFrame, cancelAnimationFrame,
     });
+    markNatives(MEDIA);
     return MEDIA;
   }
   const MEDIA_PROPS = ["src", "srcObject", "currentSrc", "currentTime", "duration", "paused", "ended", "seeking", "readyState",
@@ -1681,4 +1719,18 @@
     });
   }
   for (const ev of ["load", "error", "resize", "scroll", "message", "popstate", "hashchange", "beforeunload", "unload", "pagehide", "pageshow", "focus", "blur", "online", "offline", "storage", "click", "keydown", "keyup"]) G["on" + ev] = null;
+  // Built-ins look like built-ins: Function.prototype.toString reports
+  // native code for the platform's own functions (they happen to be written
+  // in JS here) and interface prototypes carry their names, so that
+  // Object.prototype.toString gives "[object Navigator]" as in browsers.
+  G.__rcSealNatives = function () {
+    delete G.__rcSealNatives;
+    markNatives(G);
+    for (const n of ["document", "navigator", "location", "history", "screen", "performance", "localStorage", "sessionStorage",
+      "crypto", "console", "CSS", "customElements", "visualViewport", "Intl", "indexedDB", "caches", "speechSynthesis", "trustedTypes"]) {
+      let o; try { o = G[n]; } catch (e) { continue; }
+      markNatives(o);
+    }
+    try { Object.defineProperty(G, Symbol.toStringTag, { value: "Window", configurable: true, writable: false, enumerable: false }); } catch (e) {}
+  };
 })();

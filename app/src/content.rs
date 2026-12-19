@@ -1203,6 +1203,7 @@ impl Content {
                 ctx.eval::<(), _>(INTL).map_err(|e| describe_error(&ctx, e))?;
                 let _ = ctx.globals().remove("__rcIntlHost");
             }
+            ctx.eval::<(), _>("__rcSealNatives()").map_err(|e| describe_error(&ctx, e))?;
             // Debugging aid: RACCOON_DEBUG_PRE=<file> runs before page scripts.
             if let Some(code) = std::env::var_os("RACCOON_DEBUG_PRE").and_then(|p| std::fs::read_to_string(p).ok()) {
                 if let Err(e) = ctx.eval::<(), _>(code) {
@@ -1376,7 +1377,7 @@ impl Content {
                     let ms: u32 = std::env::var("RACCOON_DEBUG_EVAL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
                     self.call_js(move |ctx| {
                         ctx.globals().set("__rcDebugCode", code)?;
-                        eval_classic(&ctx, format!("setTimeout(function(){{var c=globalThis.__rcDebugCode;try{{console.log('DEBUG: '+String((0,eval)(c)))}}catch(e){{console.log('DEBUG error: '+e+'\\n'+e.stack)}}}},{ms})"))?;
+                        eval_classic(&ctx, format!("setTimeout(function(){{var c=globalThis.__rcDebugCode;try{{console.log('DEBUG: '+String((0,eval)(c)))}}catch(e){{console.log('DEBUG error: '+e+'\\n'+e.stack)}}}},{ms})"), "debug")?;
                         Ok(())
                     });
                 }
@@ -1403,7 +1404,7 @@ impl Content {
         let text = job.text.unwrap();
         let name = job.src.as_ref().map(|u| u.to_string()).unwrap_or_else(|| {
             let d = doc.borrow();
-            format!("{}#inline-{}", d.page.url, node.0)
+            if job.module { format!("{}#inline-{}", d.page.url, node.0) } else { d.page.url.to_string() }
         });
         doc.borrow_mut().current_script = if job.module { None } else { Some(node) };
         let module = job.module;
@@ -1416,7 +1417,7 @@ impl Content {
                     Err(e) => return Err(e),
                 }
             } else {
-                eval_classic(ctx, text)?;
+                eval_classic(ctx, text, &name)?;
             }
             Ok(())
         });
@@ -1770,9 +1771,10 @@ impl Content {
                         if let Some(h) = e.attr("href") {
                             if let Some(code) = h.trim().strip_prefix("javascript:") {
                                 let code = percent_decode(code);
+                                let page_url = d.page.url.to_string();
                                 drop(d);
                                 self.call_js(move |ctx| {
-                                    eval_classic(&ctx, code)?;
+                                    eval_classic(&ctx, code, &page_url)?;
                                     Ok(())
                                 });
                                 return;
@@ -2073,7 +2075,7 @@ impl Content {
         for p in plugins.iter().filter(|p| p.applies_to(&url)) {
             let src = format!("(function () {{\n{}\n}})();\n//# sourceURL=plugin:{}", p.script, p.id);
             self.call_js(move |ctx| {
-                eval_classic(&ctx, src)?;
+                eval_classic(&ctx, src, &format!("plugin:{}", p.id))?;
                 Ok(())
             });
             if self.js.is_none() {
@@ -2160,17 +2162,29 @@ impl Content {
 }
 
 /// Run a classic script: global code, sloppy mode (like `<script>`).
-fn eval_classic<'js>(ctx: &Ctx<'js>, src: String) -> rquickjs::Result<Value<'js>> {
+/// Run a classic script. `name` is what stack traces and error reports
+/// show: the script URL, or the page URL for inline scripts.
+fn eval_classic<'js>(ctx: &Ctx<'js>, src: String, name: &str) -> rquickjs::Result<Value<'js>> {
     // Debugging aid: RACCOON_DUMP_SCRIPTS=DIR saves every script run.
     if let Some(dir) = std::env::var_os("RACCOON_DUMP_SCRIPTS") {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{n:04}.js")), &src);
     }
-    let mut opts = rquickjs::context::EvalOptions::default();
-    opts.strict = false;
-    opts.global = true;
-    ctx.eval_with_options(src, opts)
+    let src = std::ffi::CString::new(src)?;
+    let name = std::ffi::CString::new(name.replace('\0', "")).unwrap_or_default();
+    let len = src.as_bytes().len();
+    // SAFETY: `ctx` is a live context; `src` and `name` are NUL-terminated
+    // and outlive the call. JS_Eval returns an owned value, which
+    // `Value::from_raw` takes over; on an exception the error stays pending
+    // in the context, as rquickjs's own eval leaves it.
+    unsafe {
+        let v = rquickjs::qjs::JS_Eval(ctx.as_raw().as_ptr(), src.as_ptr(), len as _, name.as_ptr(), rquickjs::qjs::JS_EVAL_TYPE_GLOBAL as i32);
+        if rquickjs::qjs::JS_IsException(v) {
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(Value::from_raw(ctx.clone(), v))
+    }
 }
 
 fn mouse_init<'js>(ctx: &Ctx<'js>, (x, y, button, mods): (f32, f32, u8, Mods), buttons: u8) -> rquickjs::Result<Object<'js>> {
@@ -3103,7 +3117,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
                         let name = format!("{}#inline-{}", dd.borrow().page.url, n.0);
                         declare_module(&ctx, &name, text).and_then(|m| m.eval()).map(|_| ())
                     } else {
-                        eval_classic(&ctx, text).map(|_| ())
+                        let page_url = dd.borrow().page.url.to_string();
+                        eval_classic(&ctx, text, &page_url).map(|_| ())
                     };
                     dd.borrow_mut().current_script = prev;
                     // Report, but do not throw into the inserting script.

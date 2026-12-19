@@ -288,6 +288,12 @@ impl Document {
     /// Children in the flat tree: a host shows its shadow tree, a slot its
     /// assigned nodes (or its own children as fallback).
     pub fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
+        // A closed <details> shows only its summary (text included).
+        if let Some(e) = self.element(id) {
+            if e.name == "details" && e.attr("open").is_none() {
+                return self.nodes[id.idx()].children.iter().copied().find(|&c| self.tag_name(c) == Some("summary")).into_iter().collect();
+            }
+        }
         if !self.shadow.is_empty() {
             if let Some(&root) = self.shadow.get(&id) {
                 return self.nodes[root.idx()].children.clone();

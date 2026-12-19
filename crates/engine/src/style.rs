@@ -336,6 +336,10 @@ pub struct ComputedStyle {
     pub transform_rotate: f32,
     /// The `rotate` property, in degrees.
     pub rotate_prop: f32,
+    /// `transform` scale factors (x, y).
+    pub transform_scale: (f32, f32),
+    /// The `scale` property (x, y).
+    pub scale_prop: (f32, f32),
     /// `transform-origin` (x, y) against the border box.
     pub transform_origin: (Len, Len),
     pub box_shadow: Option<(Color, f32, f32, f32)>,
@@ -348,6 +352,12 @@ pub struct ComputedStyle {
     pub justify_self: Align,
     /// justify-content is `normal` or `stretch` (grid stretches auto tracks).
     pub justify_content_normal: bool,
+    /// width/height is fit-content (or min-/max-content): positioned boxes
+    /// shrink to fit instead of stretching between their insets.
+    pub width_fit: bool,
+    /// Which content keyword `width` was: 1 fit-content, 2 max-content, 3 min-content.
+    pub width_kw: u8,
+    pub height_fit: bool,
     /// `mask-image` is set; we cannot apply masks, so the box's own
     /// background (typically an icon colour) is not painted.
     pub masked: bool,
@@ -445,6 +455,8 @@ impl Default for ComputedStyle {
             accent_color: None,
             transform_rotate: 0.0,
             rotate_prop: 0.0,
+            transform_scale: (1.0, 1.0),
+            scale_prop: (1.0, 1.0),
             transform_origin: (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 }),
             translate: None,
             box_shadow: None,
@@ -453,6 +465,9 @@ impl Default for ComputedStyle {
             justify_items: Align::Auto,
             justify_self: Align::Auto,
             justify_content_normal: true,
+            width_fit: false,
+            width_kw: 0,
+            height_fit: false,
             masked: false,
             mask_image: None,
             mask_gradient: None,
@@ -592,6 +607,8 @@ pub struct Cascade {
     pub(crate) universal: Vec<usize>,
     pub has_hover_rules: bool,
     pub has_selection_rules: bool,
+    /// Some selector uses `:has()`: a change can restyle ancestors.
+    pub has_has_rules: bool,
     /// Some selector depends on siblings (`+`, `~`, `:nth-child`, `:empty`…),
     /// so a change can restyle elements next to it.
     pub has_sibling_rules: bool,
@@ -604,6 +621,9 @@ pub struct ElementState {
     pub focus: Option<NodeId>,
     pub active: Option<NodeId>,
     pub fullscreen: Option<NodeId>,
+    /// Open popovers and modal dialogs (top layer), oldest first.
+    pub popover_open: Vec<NodeId>,
+    pub modal: Vec<NodeId>,
     /// The text field being edited: (field, anchor, focus) in chars.
     pub edit: Option<(NodeId, usize, usize)>,
 }
@@ -619,6 +639,7 @@ impl Cascade {
             universal: Vec::new(),
             has_hover_rules: false,
             has_selection_rules: false,
+            has_has_rules: false,
             has_sibling_rules: false,
         };
         let mut order = 0u32;
@@ -638,6 +659,9 @@ impl Cascade {
                     }
                     if sel.compounds.iter().any(|cp| cp.pseudos.iter().any(|p| matches!(p, PseudoClass::Hover))) {
                         c.has_hover_rules = true;
+                    }
+                    if sel.source.contains(":has(") {
+                        c.has_has_rules = true;
                     }
                     if !c.has_sibling_rules {
                         let src = &sel.source;
@@ -871,6 +895,36 @@ impl<'a> Matcher<'a> {
         true
     }
 
+    /// One `:has()` argument relative to `id`.
+    fn has_match(&self, comb: Combinator, sel: &Selector, id: NodeId) -> bool {
+        let deep = sel.compounds.len() > 1;
+        match comb {
+            Combinator::NextSibling => self.doc.next_element_siblings(id).next().map_or(false, |s| self.matches(sel, s) || (deep && self.any_descendant(s, sel))),
+            Combinator::SubsequentSibling => self.doc.next_element_siblings(id).any(|s| self.matches(sel, s) || (deep && self.any_descendant(s, sel))),
+            Combinator::Child if !deep => self.doc.node(id).children.iter().any(|&c| self.doc.element(c).is_some() && self.matches(sel, c)),
+            _ => self.any_descendant(id, sel),
+        }
+    }
+
+    fn any_descendant(&self, id: NodeId, sel: &Selector) -> bool {
+        let mut stack: Vec<NodeId> = self.doc.node(id).children.clone();
+        let mut budget = 20_000;
+        while let Some(n) = stack.pop() {
+            budget -= 1;
+            if budget == 0 {
+                return false;
+            }
+            if self.doc.element(n).is_none() {
+                continue;
+            }
+            if self.matches(sel, n) {
+                return true;
+            }
+            stack.extend(self.doc.node(n).children.iter().copied());
+        }
+        false
+    }
+
     fn index_info(&self, id: NodeId, of_type: bool, from_end: bool) -> i32 {
         let name = self.doc.tag_name(id).unwrap_or("");
         let count = if from_end {
@@ -955,7 +1009,11 @@ impl<'a> Matcher<'a> {
             PseudoClass::Not(list) => !list.iter().any(|s| s.pseudo_element.is_none() && self.matches(s, id)),
             PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| self.matches(s, id)),
             PseudoClass::Host(_) | PseudoClass::HostContext(_) => false,
-            PseudoClass::Has | PseudoClass::Never => false,
+            PseudoClass::Never => false,
+            PseudoClass::PopoverOpen => self.state.popover_open.contains(&id),
+            PseudoClass::Modal => self.state.modal.contains(&id),
+            PseudoClass::Open => matches!(el.name.as_str(), "details" | "dialog") && el.attr("open").is_some(),
+            PseudoClass::Has(list) => list.iter().any(|(comb, sel)| self.has_match(*comb, sel, id)),
         }
     }
 }
@@ -980,6 +1038,8 @@ pub struct Styles {
     /// `::selection` colours (background, text) of elements a rule sets
     /// them on; descendants inherit them.
     pub selection: HashMap<NodeId, (Color, Option<Color>)>,
+    /// `::backdrop` of modal dialogs and open popovers.
+    pub backdrop: HashMap<NodeId, Arc<ComputedStyle>>,
 }
 
 impl Styles {
@@ -2009,6 +2069,10 @@ impl<'a> Applier<'a> {
             "rotate" => {
                 s.rotate_prop = if id == "none" { 0.0 } else { v.iter().find_map(angle_deg).unwrap_or(0.0) };
             }
+            "scale" => {
+                let n: Vec<f32> = v.iter().filter_map(scale_factor).collect();
+                s.scale_prop = if id == "none" || n.is_empty() { (1.0, 1.0) } else { (n[0], *n.get(1).unwrap_or(&n[0])) };
+            }
             "transform-origin" | "-webkit-transform-origin" => {
                 let parts: Vec<&Cv> = v.iter().filter(|c| !c.is_ws()).collect();
                 let mut o = (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 });
@@ -2036,14 +2100,32 @@ impl<'a> Applier<'a> {
             "transform" | "translate" => {
                 if name == "transform" {
                     s.transform_rotate = 0.0;
+                    s.transform_scale = (1.0, 1.0);
                     for c in v {
                         if let Cv::Func(f, args) = c {
+                            let nums = || -> Vec<f32> { args.iter().filter_map(scale_factor).collect() };
+                            let sc = &mut s.transform_scale;
                             match f.to_ascii_lowercase().as_str() {
                                 "rotate" | "rotatez" => s.transform_rotate += args.iter().find_map(angle_deg).unwrap_or(0.0),
+                                "scale" | "scale3d" => {
+                                    let n = nums();
+                                    if let Some(&x) = n.first() {
+                                        sc.0 *= x;
+                                        sc.1 *= if f.eq_ignore_ascii_case("scale") { *n.get(1).unwrap_or(&x) } else { *n.get(1).unwrap_or(&1.0) };
+                                    }
+                                }
+                                "scalex" => sc.0 *= nums().first().copied().unwrap_or(1.0),
+                                "scaley" => sc.1 *= nums().first().copied().unwrap_or(1.0),
                                 "matrix" => {
                                     let n: Vec<f32> = args.iter().filter_map(|a| match a { Cv::T(Token::Number(n)) => Some(*n), _ => None }).collect();
                                     if n.len() == 6 {
                                         s.transform_rotate += n[1].atan2(n[0]).to_degrees();
+                                        // Column lengths are the scale factors
+                                        // (the sign of the determinant flips x).
+                                        let (sx, sy) = ((n[0] * n[0] + n[1] * n[1]).sqrt(), (n[2] * n[2] + n[3] * n[3]).sqrt());
+                                        let det = n[0] * n[3] - n[1] * n[2];
+                                        sc.0 *= if det < 0.0 { -sx } else { sx };
+                                        sc.1 *= sy;
                                     }
                                 }
                                 _ => {}
@@ -2106,11 +2188,19 @@ impl<'a> Applier<'a> {
             "width" => {
                 if let Some(l) = len_auto(first) {
                     s.width = l;
+                    s.width_kw = match id {
+                        "fit-content" | "-moz-fit-content" => 1,
+                        "max-content" | "-moz-max-content" => 2,
+                        "min-content" | "-moz-min-content" => 3,
+                        _ => 0,
+                    };
+                    s.width_fit = s.width_kw != 0;
                 }
             }
             "height" => {
                 if let Some(l) = len_auto(first) {
                     s.height = l;
+                    s.height_fit = matches!(id, "fit-content" | "max-content" | "min-content" | "-moz-fit-content");
                 }
             }
             "min-width" => {
@@ -2757,8 +2847,15 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "position" => s.position = src.position,
         "float" => s.float = src.float,
         "top" | "right" | "bottom" | "left" => s.inset[side(name)] = src.inset[side(name)],
-        "width" => s.width = src.width,
-        "height" => s.height = src.height,
+        "width" => {
+            s.width = src.width;
+            s.width_fit = src.width_fit;
+            s.width_kw = src.width_kw;
+        }
+        "height" => {
+            s.height = src.height;
+            s.height_fit = src.height_fit;
+        }
         "min-width" => {
             s.min_width = src.min_width;
             s.min_width_auto = src.min_width_auto;
@@ -2800,8 +2897,10 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "transform" | "translate" => {
             s.translate = src.translate;
             s.transform_rotate = src.transform_rotate;
+            s.transform_scale = src.transform_scale;
         }
         "rotate" => s.rotate_prop = src.rotate_prop,
+        "scale" => s.scale_prop = src.scale_prop,
         "transform-origin" | "-webkit-transform-origin" => s.transform_origin = src.transform_origin,
         "content" => s.content = src.content.clone(),
         "flex-grow" => s.flex_grow = src.flex_grow,
@@ -2869,6 +2968,7 @@ impl<'a> StyleEngine<'a> {
             after: HashMap::new(),
             marker: HashMap::new(),
             placeholder: HashMap::new(),
+            backdrop: HashMap::new(),
             selection: HashMap::new(),
         };
         let root_parent = ComputedStyle::default();
@@ -2905,6 +3005,9 @@ impl<'a> StyleEngine<'a> {
                     }
                     if let Some(p) = o.selection.get(&id) {
                         styles.selection.insert(id, *p);
+                    }
+                    if let Some(p) = o.backdrop.get(&id) {
+                        styles.backdrop.insert(id, p.clone());
                     }
                     styles.nodes[id.idx()] = Some(prev.clone());
                     self.flat_element_children(id, scope, &mut kids);
@@ -2943,6 +3046,14 @@ impl<'a> StyleEngine<'a> {
                 if ps.content.as_ref().map_or(false, |c| !c.is_empty()) && ps.display != Display::None {
                     let map = if pe == PseudoElement::Before { &mut styles.before } else { &mut styles.after };
                     map.insert(id, Arc::new(ps));
+                }
+            }
+            if !self.state.modal.is_empty() || !self.state.popover_open.is_empty() {
+                if self.state.modal.contains(&id) || self.state.popover_open.contains(&id) {
+                    let ps = self.compute(id, el, &style, false, Some(PseudoElement::Backdrop), &mut cand, scope);
+                    if ps.display != Display::None {
+                        styles.backdrop.insert(id, Arc::new(ps));
+                    }
                 }
             }
             if matches!(el.name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some() {
@@ -3183,7 +3294,9 @@ impl<'a> StyleEngine<'a> {
         if s.is_out_of_flow() {
             s.float = Float::None;
         }
-        if pseudo.is_some() && s.content.is_none() {
+        // ::before/::after without `content` generate no box (::backdrop
+        // always does).
+        if pseudo.is_some() && pseudo != Some(PseudoElement::Backdrop) && s.content.is_none() {
             s.display = Display::None;
         }
         if s.flex_direction == FlexDirection::Row && el.name == "html" {
@@ -3194,6 +3307,15 @@ impl<'a> StyleEngine<'a> {
 }
 
 /// An angle token in degrees (0 may be unitless).
+/// A scale factor: a number or a percentage.
+fn scale_factor(c: &Cv) -> Option<f32> {
+    match c {
+        Cv::T(Token::Number(n)) => Some(*n),
+        Cv::T(Token::Percentage(p)) => Some(*p / 100.0),
+        _ => None,
+    }
+}
+
 fn angle_deg(c: &Cv) -> Option<f32> {
     match c {
         Cv::T(Token::Dimension(v, u)) => match u.to_ascii_lowercase().as_str() {
@@ -3213,6 +3335,12 @@ impl ComputedStyle {
     pub fn rotation(&self) -> f32 {
         let r = (self.transform_rotate + self.rotate_prop) % 360.0;
         if r.abs() < 0.01 { 0.0 } else { r }
+    }
+
+    /// Total scale (transform times the scale property), if not identity.
+    pub fn scale(&self) -> Option<(f32, f32)> {
+        let (x, y) = (self.transform_scale.0 * self.scale_prop.0, self.transform_scale.1 * self.scale_prop.1);
+        if (x - 1.0).abs() < 1e-4 && (y - 1.0).abs() < 1e-4 { None } else { Some((x, y)) }
     }
 }
 

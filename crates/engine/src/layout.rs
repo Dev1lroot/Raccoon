@@ -117,6 +117,8 @@ pub enum MarkerKind {
 pub struct Marker {
     pub kind: MarkerKind,
     pub style: Arc<ComputedStyle>,
+    /// Text markers shaped at layout (with font fallback): glyphs, width.
+    pub glyphs: Option<(Arc<[ShapedGlyph]>, f32)>,
 }
 
 /// Style data for a run of text inside an inline formatting context.
@@ -312,7 +314,16 @@ impl LayoutBox {
             }
         }
         for c in &mut self.children {
-            c.translate(dx, dy);
+            if c.fixed {
+                // Placed against the viewport: an inset pins the axis; only
+                // a static position follows the ancestors.
+                let i = &c.style.inset;
+                let cx = if i[1].is_some() || i[3].is_some() { 0.0 } else { dx };
+                let cy = if i[0].is_some() || i[2].is_some() { 0.0 } else { dy };
+                c.translate(cx, cy);
+            } else {
+                c.translate(dx, dy);
+            }
         }
     }
 
@@ -566,12 +577,16 @@ impl LayoutBox {
                     }
                     _ => {
                         let avail = (c.cb_w - self.margin.h() - edges_h).max(0.0);
-                        let w = if c.width == WidthMode::Shrink || self.kind == BoxKind::Table {
+                        let w = if c.width == WidthMode::Shrink || self.kind == BoxKind::Table || s.width_kw != 0 {
                             let (mn, mx) = self.intrinsic(ctx);
                             let outer_extra = self.margin.h() + edges_h;
                             let mn = (mn - outer_extra).max(0.0);
                             let mx = (mx - outer_extra).max(0.0);
-                            if self.kind == BoxKind::Table && c.width != WidthMode::Shrink {
+                            if s.width_kw == 2 {
+                                mx
+                            } else if s.width_kw == 3 {
+                                mn
+                            } else if self.kind == BoxKind::Table && c.width != WidthMode::Shrink {
                                 mx.min(avail).max(mn)
                             } else {
                                 mx.min(avail.max(mn))
@@ -666,6 +681,21 @@ impl LayoutBox {
             }
         };
 
+        // Shape a text marker now: painting cannot load fallback fonts.
+        if let Some(m) = &mut self.marker {
+            if let (MarkerKind::Text(t), None) = (&m.kind, &m.glyphs) {
+                fn face_of(b: &LayoutBox) -> Option<FaceId> {
+                    if let Some(i) = &b.ifc {
+                        return i.text_styles.first().map(|t| t.face);
+                    }
+                    b.children.iter().find_map(face_of)
+                }
+                let face = self.ifc.as_ref().and_then(|i| i.text_styles.first().map(|t| t.face)).or_else(|| self.children.iter().find_map(face_of)).unwrap_or(0);
+                let mut g = Vec::new();
+                let w = ctx.fonts.shape(face, m.style.font_size, t, &mut g);
+                m.glyphs = Some((g.into(), w));
+            }
+        }
         let mut h = definite_h.unwrap_or(content_h);
         if bfc && definite_h.is_none() {
             if let Some(fb) = own_floats.max_bottom() {
@@ -762,27 +792,47 @@ impl LayoutBox {
         let top = s.inset[0].and_then(|l| l.resolve_opt(cbh));
         let bottom = s.inset[2].and_then(|l| l.resolve_opt(cbh));
         let width = match (left, right, s.width) {
-            (Some(l), Some(r), None) => WidthMode::Exact({
+            (Some(l), Some(r), None) if !s.width_fit => WidthMode::Exact({
                 self.compute_edges(cbw);
                 (cbw - l - r - self.margin.h()).max(0.0)
             }),
             _ => WidthMode::Shrink,
         };
         let height = match (top, bottom, s.height) {
-            (Some(t), Some(b), None) if cb.definite_h => {
+            (Some(t), Some(b), None) if cb.definite_h && !s.height_fit => {
                 self.compute_edges(cbw);
                 Some((cb.rect.h - t - b - self.margin.v()).max(0.0))
             }
             _ => None,
         };
-        self.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cbw, cb_h: cbh, width, height }, None, cb);
+        // Shrinking between two insets: fit in the space they leave.
+        let avail_w = match (left, right) {
+            (Some(l), Some(r)) if matches!(width, WidthMode::Shrink) && s.width.is_none() => (cbw - l - r).max(0.0),
+            _ => cbw,
+        };
+        self.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: avail_w, cb_h: cbh, width, height }, None, cb);
         let mb = self.margin_box();
+        // Auto margins between two insets centre the box (CSS 2.1 §10.3.7,
+        // §10.6.4), or push it to one side when only one is auto.
+        let auto_offset = |free: f32, start_auto: bool, end_auto: bool| -> f32 {
+            if free <= 0.0 {
+                0.0
+            } else if start_auto && end_auto {
+                free / 2.0
+            } else if start_auto {
+                free
+            } else {
+                0.0
+            }
+        };
         let x = match (left, right) {
+            (Some(l), Some(r)) => cb.rect.x + l + auto_offset(cbw - l - r - mb.w, s.margin[3].is_none(), s.margin[1].is_none()),
             (Some(l), _) => cb.rect.x + l,
             (None, Some(r)) => cb.rect.right() - r - mb.w,
             _ => static_x,
         };
         let y = match (top, bottom) {
+            (Some(t), Some(b)) if cb.definite_h => cb.rect.y + t + auto_offset(cb.rect.h - t - b - mb.h, s.margin[0].is_none(), s.margin[2].is_none()),
             (Some(t), _) => cb.rect.y + t,
             (None, Some(b)) if cb.definite_h => cb.rect.bottom() - b - mb.h,
             _ => static_y,

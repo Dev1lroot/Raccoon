@@ -2584,6 +2584,16 @@ impl Content {
     }
 
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        // method=dialog closes the dialog instead (done by the click's
+        // activation behaviour in script); nothing to navigate to.
+        if let Some(doc) = self.doc.clone() {
+            let d = doc.borrow();
+            let dom = &d.page.doc;
+            let m = submitter.and_then(|s| dom.element(s)).and_then(|e| e.attr("formmethod")).or_else(|| dom.element(form).and_then(|e| e.attr("method")));
+            if m.map_or(false, |m| m.eq_ignore_ascii_case("dialog")) {
+                return;
+            }
+        }
         if self.js.is_some() {
             let ok = Rc::new(Cell::new(true));
             let o2 = ok.clone();
@@ -3581,6 +3591,13 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         r.0 as i64
     });
     def!("hasShadow", |d| -> bool { !d.page.doc.shadow.is_empty() });
+    // Popover API / modal dialogs: put `id` in or out of the top layer.
+    def!("setTopLayer", |d, id: i64, modal: bool, open: bool| -> () {
+        if let Some(n) = d.valid(id) {
+            d.page.set_top_layer(n, modal, open);
+            d.styles_changed = true;
+        }
+    });
     def!("shadowRoot", |d, host: i64| -> i64 { d.valid(host).and_then(|h| d.page.doc.shadow_root(h)).map_or(-1, |r| r.0 as i64) });
     def!("shadowHost", |d, root: i64| -> i64 { d.valid(root).and_then(|r| d.page.doc.shadow_host.get(&r).copied()).map_or(-1, |h| h.0 as i64) });
     def!("shadowMode", |d, root: i64| -> String { d.valid(root).and_then(|r| d.page.doc.element(r)).and_then(|e| e.attr("mode")).unwrap_or("open").to_owned() });

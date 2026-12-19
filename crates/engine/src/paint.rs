@@ -68,7 +68,75 @@ type DisplayList_ = Vec<DisplayItem>;
 /// or translucent.
 fn forms_stacking_context(b: &LayoutBox) -> bool {
     let s = &b.style;
-    (s.is_positioned() && s.z_index.is_some()) || matches!(s.position, Position::Fixed | Position::Sticky) || s.opacity < 1.0 || b.fixed || s.rotation() != 0.0
+    (s.is_positioned() && s.z_index.is_some()) || matches!(s.position, Position::Fixed | Position::Sticky) || s.opacity < 1.0 || b.fixed || s.rotation() != 0.0 || s.scale().is_some()
+}
+
+/// `transform: scale()` (and the scale property): factors and origin.
+fn scale_of(b: &LayoutBox) -> Option<(f32, f32, f32, f32)> {
+    let (sx, sy) = b.style.scale()?;
+    let bb = b.border_box();
+    let (ox, oy) = b.style.transform_origin;
+    Some((sx, sy, bb.x + ox.resolve(bb.w), bb.y + oy.resolve(bb.h)))
+}
+
+/// Scale display items painted for a transformed subtree about (ox, oy).
+fn scale_items(items: &mut Vec<DisplayItem>, start: usize, (sx, sy, ox, oy): (f32, f32, f32, f32)) {
+    if sx.abs() < 1e-4 || sy.abs() < 1e-4 {
+        // scale(0): nothing visible; keep the push/pop items balanced.
+        let mut kept = Vec::new();
+        for it in items.drain(start..) {
+            if matches!(it, DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::PushRotate { .. } | DisplayItem::PopRotate) {
+                kept.push(it);
+            }
+        }
+        items.extend(kept);
+        return;
+    }
+    let (ax, ay) = (sx.abs(), sy.abs());
+    let k = (ax * ay).sqrt();
+    let rect = |r: &mut Rect| {
+        let (x0, x1) = (ox + (r.x - ox) * sx, ox + (r.x + r.w - ox) * sx);
+        let (y0, y1) = (oy + (r.y - oy) * sy, oy + (r.y + r.h - oy) * sy);
+        *r = Rect { x: x0.min(x1), y: y0.min(y1), w: (x1 - x0).abs(), h: (y1 - y0).abs() };
+    };
+    for it in &mut items[start..] {
+        match it {
+            DisplayItem::Rect { rect: r, radii, blur, .. } => {
+                rect(r);
+                *radii = radii.map(|v| v * k);
+                *blur *= k;
+            }
+            DisplayItem::Shadow { rect: r, radii, blur, hole, .. } => {
+                rect(r);
+                rect(hole);
+                *radii = radii.map(|v| v * k);
+                *blur *= k;
+            }
+            DisplayItem::Ring { rect: r, radii, width, .. } => {
+                rect(r);
+                *radii = radii.map(|v| v * k);
+                *width *= k;
+            }
+            DisplayItem::Image { rect: r, radii, .. } | DisplayItem::Gradient { rect: r, radii, .. } => {
+                rect(r);
+                *radii = radii.map(|v| v * k);
+            }
+            DisplayItem::MaskImage { rect: r, .. } => rect(r),
+            DisplayItem::PushClip(r) => rect(r),
+            DisplayItem::Glyphs { x, y, size, glyphs, .. } => {
+                // Text keeps its shape: scaled by the vertical factor.
+                *x = ox + (*x - ox) * sx;
+                *y = oy + (*y - oy) * sy;
+                *size *= ay;
+                *glyphs = glyphs.iter().map(|g| ShapedGlyph { x: g.x * sx, y: g.y * sy, ..*g }).collect();
+            }
+            DisplayItem::PushRotate { cx, cy, .. } => {
+                *cx = ox + (*cx - ox) * sx;
+                *cy = oy + (*cy - oy) * sy;
+            }
+            DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::PopRotate => {}
+        }
+    }
 }
 
 /// `transform: rotate()` about the transform origin, if any.
@@ -496,9 +564,20 @@ impl<'a> Painter<'a> {
                     self.out.push(DisplayItem::Image { rect, url: Arc::from(url.as_str()), radii: [0.0; 4] });
                 }
             }
+            MarkerKind::Text(_) if m.glyphs.is_some() => {
+                let (glyphs, w) = m.glyphs.clone().unwrap();
+                self.out.push(DisplayItem::Glyphs {
+                    x: x_end - w,
+                    y: baseline,
+                    size: fs,
+                    color,
+                    glyphs,
+                    synthetic_bold: false,
+                    synthetic_italic: false,
+                });
+            }
             MarkerKind::Text(t) => {
-                // Shaping requires a mutable FontContext; markers were shaped at build
-                // time only for inside markers, so approximate with per-char advances.
+                // Not shaped at layout: approximate with per-char advances.
                 let face = marker_face(b);
                 let mut glyphs = Vec::new();
                 let mut x = 0.0;
@@ -657,6 +736,8 @@ impl<'a> Painter<'a> {
     fn paint_flow<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>, skip_bg: bool) {
         // paint_context (skip_bg) has already applied the box's rotation.
         let rot = if skip_bg { None } else { rotation_of(b) };
+        let scale = if skip_bg { None } else { scale_of(b) };
+        let start = self.out.len();
         let rotated = rot.is_some();
         if let Some(r) = rot {
             self.out.push(r);
@@ -664,6 +745,9 @@ impl<'a> Painter<'a> {
         self.paint_flow_inner(b, opacity, deferred, clips, skip_bg);
         if rotated {
             self.out.push(DisplayItem::PopRotate);
+        }
+        if let Some(sc) = scale {
+            scale_items(&mut self.out, start, sc);
         }
     }
 
@@ -884,6 +968,7 @@ impl<'a> Painter<'a> {
         for c in clips {
             self.out.push(DisplayItem::PushClip(*c));
         }
+        let scale_start = self.out.len();
         let rot = rotation_of(b);
         let rotated = rot.is_some();
         if let Some(r) = rot {
@@ -912,6 +997,9 @@ impl<'a> Painter<'a> {
         let _ = own_opacity;
         if rotated {
             self.out.push(DisplayItem::PopRotate);
+        }
+        if let Some(sc) = scale_of(b) {
+            scale_items(&mut self.out, scale_start, sc);
         }
         for _ in clips {
             self.out.push(DisplayItem::PopClip);

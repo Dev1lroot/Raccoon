@@ -348,6 +348,21 @@
         return;
       }
     }
+    // Popover and command invokers (popovertarget, commandfor).
+    if ((n.localName === "button" || (n.localName === "input" && /^(button|submit|reset|image)$/.test(n.type))) && invokeCommand(n)) return;
+    // Submitting a method=dialog form closes its dialog with the button's value.
+    {
+      const ty0 = (n.getAttribute("type") || (n.localName === "button" ? "submit" : "")).toLowerCase();
+      const f0 = (ty0 === "submit" || ty0 === "image") && n.form;
+      const m0 = f0 && (n.getAttribute("formmethod") || f0.getAttribute("method") || "").toLowerCase();
+      if (m0 === "dialog") {
+        if (f0.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))) {
+          const d = f0.closest("dialog");
+          if (d) d.close(n.value || undefined);
+        }
+        return;
+      }
+    }
     // Links and submit buttons: a real click is handled by the browser
     // after this dispatch; script-made clicks are handled here.
     if (ev.__rc_trusted) return;
@@ -386,11 +401,38 @@
     }
     // on<event> handler properties and attributes.
     if (!capture || atTarget) {
-      const h = target["on" + ev.type];
+      let h = target["on" + ev.type];
+      if (h == null) {
+        if (target === G) h = WINDOW_FORWARDED.has(ev.type) && G.document.body ? attrHandler(G.document.body, ev.type) : null;
+        else if (target.nodeType === 1 && !(WINDOW_FORWARDED.has(ev.type) && (target.localName === "body" || target.localName === "frameset"))) h = attrHandler(target, ev.type);
+      }
       if (typeof h === "function" && !(capture && atTarget)) {
         try { if (h.call(target, ev) === false) ev.preventDefault(); } catch (err) { reportError(err); }
       }
     }
+  }
+  // Event handler content attributes (onclick="..."), compiled on first
+  // use with the legacy scope chain document → form → element, and
+  // recompiled when the attribute changes. <body>/<frameset> handlers for
+  // window events (onload...) belong to the window.
+  const WINDOW_FORWARDED = new Set(["load", "unload", "beforeunload", "pageshow", "pagehide", "hashchange", "popstate",
+    "message", "messageerror", "online", "offline", "storage", "resize", "scroll", "error", "focus", "blur", "languagechange", "afterprint", "beforeprint"]);
+  const ATTR_HANDLERS = new WeakMap();
+  function attrHandler(el, type) {
+    if (!el || !el.hasAttribute || !el.hasAttribute("on" + type)) return null;
+    const src = el.getAttribute("on" + type);
+    let m = ATTR_HANDLERS.get(el);
+    if (!m) { m = new Map(); ATTR_HANDLERS.set(el, m); }
+    const c = m.get(type);
+    if (c && c.src === src) return c.fn;
+    let fn = null;
+    try {
+      const form = el.form || null;
+      fn = new Function("__doc", "__form", "__el",
+        "return function on" + type + "(event) { with (__doc) { with (__form || {}) { with (__el) {\n" + src + "\n} } } };")(G.document, form, el);
+    } catch (e) { reportError(e); }
+    m.set(type, { src, fn });
+    return fn;
   }
   function reportError(err) {
     try { H.log(2, (err && err.stack) ? String(err) + "\n" + err.stack : String(err)); } catch (e) {}
@@ -910,7 +952,101 @@
     get accessKey() { return ""; }
     get inert() { return this.hasAttribute("inert"); } set inert(v) { if (v) this.setAttribute("inert", ""); else this.removeAttribute("inert"); }
     get popover() { return this.getAttribute("popover"); } set popover(v) { this.setAttribute("popover", v); }
-    showPopover() {} hidePopover() {} togglePopover() {}
+    showPopover(o) { popoverShow(this, o && o.source); }
+    hidePopover() { popoverHide(this); }
+    togglePopover(o) {
+      const force = typeof o === "boolean" ? o : o && typeof o === "object" ? o.force : undefined;
+      const open = OPEN_POPOVERS.includes(this);
+      if (force === true || (force === undefined && !open)) popoverShow(this, o && o.source); else popoverHide(this);
+      return OPEN_POPOVERS.includes(this);
+    }
+  }
+  // --- Popover API and modal dialogs (the top layer) --------------------
+  const OPEN_POPOVERS = [];
+  const MODALS = [];
+  const POPOVER_INVOKER = new WeakMap();
+  function popoverKind(el) { const v = (el.getAttribute("popover") || "").toLowerCase(); return v === "manual" ? "manual" : v === "hint" ? "hint" : "auto"; }
+  function toggleEv(type, oldState, newState, cancelable) {
+    const e = new Event(type, { cancelable });
+    Object.defineProperty(e, "oldState", { value: oldState }); Object.defineProperty(e, "newState", { value: newState });
+    return e;
+  }
+  function popoverShow(el, source) {
+    if (!el.hasAttribute("popover")) throw new DOMException("Element does not have the popover attribute", "NotSupportedError");
+    if (OPEN_POPOVERS.includes(el)) return;
+    if (!el.isConnected) throw new DOMException("Element is not connected", "InvalidStateError");
+    if (!el.dispatchEvent(toggleEv("beforetoggle", "closed", "open", true))) return;
+    if (source) POPOVER_INVOKER.set(el, source);
+    if (popoverKind(el) !== "manual") {
+      // Opening an auto popover closes the others, except its ancestors.
+      const inv = POPOVER_INVOKER.get(el);
+      for (const p of OPEN_POPOVERS.slice().reverse()) {
+        if (popoverKind(p) === "manual") continue;
+        if (p.contains(el) || (inv && p.contains(inv))) break;
+        popoverHide(p);
+      }
+    }
+    OPEN_POPOVERS.push(el);
+    H.setTopLayer(el.__rc_id, false, true);
+    setTimeout(() => el.dispatchEvent(toggleEv("toggle", "closed", "open", false)), 0);
+  }
+  function popoverHide(el) {
+    const i = OPEN_POPOVERS.indexOf(el);
+    if (i < 0) return;
+    // Auto popovers opened from inside this one close with it.
+    for (const p of OPEN_POPOVERS.slice(i + 1).reverse()) if (popoverKind(p) !== "manual" && el.contains(POPOVER_INVOKER.get(p) || p)) popoverHide(p);
+    el.dispatchEvent(toggleEv("beforetoggle", "open", "closed", false));
+    const j = OPEN_POPOVERS.indexOf(el);
+    if (j >= 0) OPEN_POPOVERS.splice(j, 1);
+    H.setTopLayer(el.__rc_id, false, false);
+    setTimeout(() => el.dispatchEvent(toggleEv("toggle", "open", "closed", false)), 0);
+  }
+  // Light dismiss: a press outside an auto popover (and its invoker)
+  // closes it; Escape closes the topmost popover, else cancels a modal.
+  function lightDismiss(target) {
+    for (const p of OPEN_POPOVERS.slice().reverse()) {
+      if (popoverKind(p) === "manual") continue;
+      const inv = POPOVER_INVOKER.get(p);
+      if (target && (p.contains(target) || (inv && inv.contains(target)))) break;
+      if (target && target.closest && target.closest("[popovertarget]") && target.closest("[popovertarget]").getAttribute("popovertarget") === p.id) break;
+      popoverHide(p);
+    }
+  }
+  function escapeTopLayer() {
+    const auto = OPEN_POPOVERS.filter(p => popoverKind(p) !== "manual");
+    if (auto.length) { popoverHide(auto[auto.length - 1]); return true; }
+    const d = MODALS[MODALS.length - 1];
+    if (d) { if (d.dispatchEvent(new Event("cancel", { cancelable: true }))) d.close(); return true; }
+    return false;
+  }
+  function invokeCommand(n) {
+    const pt = n.getAttribute("popovertarget");
+    if (pt) {
+      const root = n.getRootNode();
+      const t = (root.getElementById ? root.getElementById(pt) : null) || G.document.getElementById(pt);
+      if (!t || !t.hasAttribute("popover")) return false;
+      const a = (n.getAttribute("popovertargetaction") || "toggle").toLowerCase();
+      const open = OPEN_POPOVERS.includes(t);
+      if (a === "show" || (a === "toggle" && !open)) popoverShow(t, n); else if (a === "hide" || a === "toggle") popoverHide(t);
+      return true;
+    }
+    const cf = n.getAttribute("commandfor");
+    if (cf) {
+      const t = G.document.getElementById(cf);
+      if (!t) return false;
+      const c = (n.getAttribute("command") || "").toLowerCase();
+      const ce = new Event("command", { cancelable: true });
+      Object.defineProperty(ce, "command", { value: n.getAttribute("command") || "" }); Object.defineProperty(ce, "source", { value: n });
+      if (!t.dispatchEvent(ce)) return true;
+      if (c === "show-popover") popoverShow(t, n);
+      else if (c === "hide-popover") popoverHide(t);
+      else if (c === "toggle-popover") { if (OPEN_POPOVERS.includes(t)) popoverHide(t); else popoverShow(t, n); }
+      else if (c === "show-modal" && t.showModal) t.showModal();
+      else if (c === "close" && t.close) t.close(n.value);
+      else if (c === "request-close" && t.requestClose) t.requestClose(n.value);
+      return true;
+    }
+    return false;
   }
   class SVGElement extends Element {
     get className() { const v = this.getAttribute("class") || ""; return { baseVal: v, animVal: v }; }
@@ -1357,7 +1493,26 @@
   ["HAVE_NOTHING", "HAVE_METADATA", "HAVE_CURRENT_DATA", "HAVE_FUTURE_DATA", "HAVE_ENOUGH_DATA"].forEach((k, i) => { HTMLMediaElement[k] = i; HTMLMediaElement.prototype[k] = i; });
   class HTMLDialogElement extends HTMLElement {
     get open() { return this.hasAttribute("open"); } set open(v) { if (v) this.setAttribute("open", ""); else this.removeAttribute("open"); }
-    show() { this.open = true; } showModal() { this.open = true; } close(r) { this.open = false; this.returnValue = r || ""; this.dispatchEvent(new Event("close")); }
+    show() { this.open = true; }
+    showModal() {
+      if (this.hasAttribute("open") && MODALS.includes(this)) return;
+      if (this.hasAttribute("open")) throw new DOMException("Dialog is already open", "InvalidStateError");
+      if (!this.isConnected) throw new DOMException("Dialog is not connected", "InvalidStateError");
+      this.setAttribute("open", "");
+      MODALS.push(this);
+      H.setTopLayer(this.__rc_id, true, true);
+      const f = this.querySelector("[autofocus]") || this.querySelector("button, input:not([type=hidden]), select, textarea, a[href], [tabindex]");
+      if (f && f.focus) f.focus();
+    }
+    close(r) {
+      if (!this.hasAttribute("open")) return;
+      this.removeAttribute("open");
+      const i = MODALS.indexOf(this);
+      if (i >= 0) { MODALS.splice(i, 1); H.setTopLayer(this.__rc_id, true, false); }
+      if (r !== undefined) this.returnValue = String(r);
+      setTimeout(() => this.dispatchEvent(new Event("close")), 0);
+    }
+    requestClose(r) { if (this.hasAttribute("open") && this.dispatchEvent(new Event("cancel", { cancelable: true }))) this.close(r); }
   }
   class HTMLDetailsElement extends HTMLElement { get open() { return this.hasAttribute("open"); } set open(v) { if (v) this.setAttribute("open", ""); else this.removeAttribute("open"); } }
   class HTMLBodyElement extends HTMLElement {}
@@ -1971,6 +2126,7 @@
       const extra = { button: init.button || 0, ctrlKey: !!init.ctrlKey, shiftKey: !!init.shiftKey, altKey: !!init.altKey, metaKey: !!init.metaKey,
         detail: /^(click|dblclick|auxclick|mousedown|mouseup)$/.test(type) ? (type === "dblclick" ? 2 : 1) : 0 };
       if (/^(click|mousedown|mouseup|pointerdown|pointerup)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
+      if (type === "pointerdown" && OPEN_POPOVERS.length) lightDismiss(t);
       return uaMouse(/^pointer/.test(type) ? PointerEvent : MouseEvent, t, type, x, y, extra);
     }
     if (/^pointer/.test(type)) ev = new PointerEvent(type, init);
@@ -1979,6 +2135,11 @@
     else ev = new Event(type, init);
     ev.__rc_trusted = true;
     if (/^(click|mousedown|mouseup|pointerdown|pointerup|keydown|keyup|touchend)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
+    if (type === "keydown" && init.key === "Escape" && (OPEN_POPOVERS.length || MODALS.length)) {
+      const r = t.dispatchEvent(ev);
+      if (r) escapeTopLayer();
+      return r;
+    }
     // navigation timing
     if (type === "DOMContentLoaded" && target === 0) {
       PERF_TIMES.domInteractive = PERF_TIMES.domContentLoadedEventStart = H.now();

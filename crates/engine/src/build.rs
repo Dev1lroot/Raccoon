@@ -228,7 +228,12 @@ impl<'a> Builder<'a> {
             }
             _ => {}
         }
-        if is_form_control(&name) {
+        // An `appearance: none` checkbox or radio is an ordinary empty box,
+        // so its ::before/::after (custom ticks, switch knobs) render.
+        let plain_input = name == "input"
+            && style.appearance_none
+            && matches!(self.doc.element(node).and_then(|e| e.attr("type")).map(|t| t.to_ascii_lowercase()).as_deref(), Some("checkbox" | "radio"));
+        if is_form_control(&name) && !plain_input {
             self.build_form_control(&mut b, node, &name);
             b.text_baseline = name != "textarea";
             if name == "input" {
@@ -300,6 +305,9 @@ impl<'a> Builder<'a> {
                     if style.display == Display::None {
                         continue;
                     }
+                    if let Some(bd) = self.backdrop_box(c) {
+                        push_items(self, vec![Item::Abs(bd)], &mut run, &mut out);
+                    }
                     if style.display == Display::Contents {
                         let mut tmp = Vec::new();
                         self.collect_children(c, &mut tmp);
@@ -321,6 +329,15 @@ impl<'a> Builder<'a> {
         push_items(self, after, &mut run, &mut out);
         flush(self, &mut run, &mut out);
         b.children = out;
+    }
+
+    /// The `::backdrop` box painted under a modal dialog / open popover.
+    fn backdrop_box(&self, node: NodeId) -> Option<LayoutBox> {
+        if self.styles.backdrop.is_empty() {
+            return None;
+        }
+        let s = self.styles.backdrop.get(&node)?.clone();
+        Some(LayoutBox::new(BoxKind::Block, None, s))
     }
 
     fn add_marker(&mut self, b: &mut LayoutBox, node: NodeId, items: &mut Vec<Item>) {
@@ -380,7 +397,7 @@ impl<'a> Builder<'a> {
             ms.white_space = WhiteSpace::Pre;
             items.push(Item::Text(text, Arc::new(ms), node));
         } else {
-            b.marker = Some(Marker { kind, style: marker_style });
+            b.marker = Some(Marker { kind, style: marker_style, glyphs: None });
         }
     }
 
@@ -474,6 +491,9 @@ impl<'a> Builder<'a> {
                     let name = e.name.clone();
                     if style.display == Display::None {
                         continue;
+                    }
+                    if let Some(bd) = self.backdrop_box(c) {
+                        out.push(Item::Abs(bd));
                     }
                     if style.display == Display::Contents {
                         self.pseudo(c, true, out);

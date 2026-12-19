@@ -709,7 +709,8 @@ fn selector_supported(s: &Selector) -> bool {
     }
     fn compound_ok(c: &Compound) -> bool {
         c.pseudos.iter().all(|p| match p {
-            PseudoClass::Never | PseudoClass::Has => false,
+            PseudoClass::Never => false,
+            PseudoClass::Has(l) => !l.is_empty() && l.iter().all(|(_, s)| selector_supported(s)),
             PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l) => l.iter().all(selector_supported),
             _ => true,
         })
@@ -893,7 +894,14 @@ pub enum PseudoClass {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
-    Has,
+    /// `:has(<relative selector list>)`: (leading combinator, selector).
+    Has(Vec<(Combinator, Selector)>),
+    /// An open popover (Popover API).
+    PopoverOpen,
+    /// A dialog opened with showModal().
+    Modal,
+    /// `:open`: details/dialog with the open attribute.
+    Open,
     Never,
     /// `:host` / `:host(<compound>)`: matches only the shadow host, seen
     /// from inside its shadow tree.
@@ -909,6 +917,8 @@ pub enum PseudoElement {
     Marker,
     Placeholder,
     Selection,
+    /// The layer behind a modal dialog or open popover.
+    Backdrop,
     Unsupported,
 }
 
@@ -948,6 +958,12 @@ fn spec_of_compound(c: &Compound) -> (u32, u32, u32) {
     for p in &c.pseudos {
         match p {
             PseudoClass::Where(_) => {}
+            PseudoClass::Has(l) => {
+                let m = l.iter().map(|(_, s)| s.specificity).max().unwrap_or(0);
+                a += m >> 20;
+                b += (m >> 10) & 0x3ff;
+                cc += m & 0x3ff;
+            }
             PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::HostContext(l) | PseudoClass::Host(Some(l)) => {
                 if matches!(p, PseudoClass::Host(_) | PseudoClass::HostContext(_)) {
                     b += 1;
@@ -961,6 +977,28 @@ fn spec_of_compound(c: &Compound) -> (u32, u32, u32) {
         }
     }
     (a, b, cc)
+}
+
+/// `:has()` arguments: selectors that may start with `>`, `+` or `~`.
+fn parse_relative_list(args: &[Cv]) -> Vec<(Combinator, Selector)> {
+    let mut out = Vec::new();
+    for part in args.split(|c| matches!(c, Cv::T(Token::Comma))) {
+        let mut k = 0;
+        while k < part.len() && part[k].is_ws() {
+            k += 1;
+        }
+        let comb = match part.get(k) {
+            Some(Cv::T(Token::Delim('>'))) => Combinator::Child,
+            Some(Cv::T(Token::Delim('+'))) => Combinator::NextSibling,
+            Some(Cv::T(Token::Delim('~'))) => Combinator::SubsequentSibling,
+            _ => Combinator::Descendant,
+        };
+        let rest = if comb == Combinator::Descendant { &part[k..] } else { &part[k + 1..] };
+        if let Some(sel) = parse_selector(rest) {
+            out.push((comb, sel));
+        }
+    }
+    out
 }
 
 pub fn parse_selector_list(prelude: &[Cv]) -> Option<Vec<Selector>> {
@@ -1102,8 +1140,8 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                             "marker" => Some(PseudoElement::Marker),
                             "placeholder" | "-webkit-input-placeholder" | "-moz-placeholder" => Some(PseudoElement::Placeholder),
                             "selection" | "-moz-selection" => Some(PseudoElement::Selection),
-                            "first-line" | "first-letter"
-                            | "backdrop" | "file-selector-button" => Some(PseudoElement::Unsupported),
+                            "backdrop" => Some(PseudoElement::Backdrop),
+                            "first-line" | "first-letter" | "file-selector-button" => Some(PseudoElement::Unsupported),
                             _ if is_element => Some(PseudoElement::Unsupported),
                             _ => None,
                         };
@@ -1135,6 +1173,9 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                                 "disabled" => PseudoClass::Disabled,
                                 "enabled" => PseudoClass::Enabled,
                                 "host" => PseudoClass::Host(None),
+                                "popover-open" => PseudoClass::PopoverOpen,
+                                "modal" => PseudoClass::Modal,
+                                "open" => PseudoClass::Open,
                                 _ => PseudoClass::Never,
                             };
                             cur.pseudos.push(pc);
@@ -1162,7 +1203,7 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                             "nth-last-child" => parse_nth(args).map(|(a, b)| PseudoClass::NthLastChild(a, b)).unwrap_or(PseudoClass::Never),
                             "nth-of-type" => parse_nth(args).map(|(a, b)| PseudoClass::NthOfType(a, b)).unwrap_or(PseudoClass::Never),
                             "nth-last-of-type" => parse_nth(args).map(|(a, b)| PseudoClass::NthLastOfType(a, b)).unwrap_or(PseudoClass::Never),
-                            "has" => PseudoClass::Has,
+                            "has" => PseudoClass::Has(parse_relative_list(args)),
                             _ => PseudoClass::Never,
                         };
                         cur.pseudos.push(pc);

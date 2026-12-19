@@ -11,6 +11,16 @@ area, [hidden], dialog:not([open]), input[type=hidden], rp, source, track, colgr
 
 slot { display: contents; }
 
+dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto;
+         border: solid; padding: 1em; background-color: Canvas; color: CanvasText; }
+dialog:modal { position: fixed; top: 0; bottom: 0; overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
+[popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto;
+            border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas; }
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }
+:popover-open, dialog:modal { z-index: 2147483647 !important; }
+::backdrop { display: block; position: fixed !important; top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important; z-index: 2147483647 !important; }
+dialog::backdrop { background: rgba(0, 0, 0, 0.1); }
+
 html { color: #000; font-family: serif; font-size: 16px; line-height: normal; }
 body { margin: 8px; }
 
@@ -91,7 +101,7 @@ input:disabled, textarea:disabled, select:disabled { color: #8a8a8a; background-
 button:disabled, input[type=submit]:disabled, input[type=button]:disabled, input[type=reset]:disabled { color: rgba(16,16,16,0.35); background-color: rgba(239,239,239,0.4); border-color: rgba(118,118,118,0.3); }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline: auto 1px; outline-offset: 0; }
 
-details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; }
+details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; list-style-position: inside; cursor: default; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 details:not([open]) > :not(summary) { display: none; }
 

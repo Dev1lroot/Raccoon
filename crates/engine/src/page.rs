@@ -792,6 +792,26 @@ impl Page {
         }
         let m = &mut self.style_marks[n.idx()];
         *m = (*m).max(kind);
+        // :has() lets a change restyle ancestors and earlier siblings.
+        if self.cascade.as_ref().map_or(false, |c| c.0.has_has_rules) {
+            let mut cur = self.doc.composed_parent(n);
+            while let Some(p) = cur {
+                if self.style_marks[p.idx()] == 0 {
+                    self.style_marks[p.idx()] = style::RESTYLE_SELF;
+                }
+                for s in self.doc.prev_element_siblings(p).collect::<Vec<_>>() {
+                    if self.style_marks[s.idx()] == 0 {
+                        self.style_marks[s.idx()] = style::RESTYLE_SELF;
+                    }
+                }
+                cur = self.doc.composed_parent(p);
+            }
+            for s in self.doc.prev_element_siblings(n).collect::<Vec<_>>() {
+                if self.style_marks[s.idx()] == 0 {
+                    self.style_marks[s.idx()] = style::RESTYLE_SELF;
+                }
+            }
+        }
     }
 
     fn sibling_rules(&self) -> bool {
@@ -1231,6 +1251,22 @@ impl Page {
             self.mark(n, style::RESTYLE_SUBTREE);
         }
         self.state.fullscreen = node;
+        self.layout_changed();
+    }
+
+    /// Add or remove `node` from the open popovers / modal dialogs.
+    pub fn set_top_layer(&mut self, node: NodeId, modal: bool, open: bool) {
+        let list = if modal { &mut self.state.modal } else { &mut self.state.popover_open };
+        let had = list.contains(&node);
+        if had == open {
+            return;
+        }
+        if open {
+            list.push(node);
+        } else {
+            list.retain(|&n| n != node);
+        }
+        self.mark(node, style::RESTYLE_SUBTREE);
         self.layout_changed();
     }
 

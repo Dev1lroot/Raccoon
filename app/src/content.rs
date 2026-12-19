@@ -40,6 +40,7 @@ use crate::settings::Settings;
 const PRELUDE: &str = include_str!("js/prelude.js");
 const INTL: &str = include_str!("js/intl.js");
 const MEDIA_JS: &str = include_str!("js/media.js");
+const IDB_JS: &str = include_str!("js/idb.js");
 /// How often players report to the page.
 const MEDIA_POLL: Duration = Duration::from_millis(100);
 /// How long to wait for stylesheets before showing an unstyled page.
@@ -3404,6 +3405,35 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             })?,
         )?;
     }
+
+    // --- IndexedDB (js/idb.js) ----------------------------------------
+    // An empty origin means one without storage (opaque); the page gets a
+    // SecurityError.
+    {
+        let dd = doc.clone();
+        h.set(
+            "idbOrigin",
+            Function::new(ctx.clone(), move || -> String {
+                let o = origin_of(&dd.borrow());
+                if o == "null" { String::new() } else { o }
+            })?,
+        )?;
+    }
+    h.set("idbScript", Function::new(ctx.clone(), || -> String { IDB_JS.to_owned() })?)?;
+    h.set("idbList", Function::new(ctx.clone(), |o: String| -> String { crate::idb::list(&o) })?)?;
+    h.set("idbLoad", Function::new(ctx.clone(), |o: String, name: String| -> NullOr<String> { NullOr(crate::idb::load(&o, &name)) })?)?;
+    h.set("idbGeneration", Function::new(ctx.clone(), |o: String, name: String| -> f64 { crate::idb::generation(&o, &name) })?)?;
+    h.set(
+        "idbSave",
+        Function::new(
+            ctx.clone(),
+            |o: String, name: String, version: f64, meta: String, names: Vec<String>, data: Vec<String>, deleted: Vec<String>| -> f64 {
+                let changed = names.into_iter().zip(data).collect();
+                crate::idb::save(&o, &name, version, meta, changed, deleted).unwrap_or(-1.0)
+            },
+        )?,
+    )?;
+    h.set("idbDelete", Function::new(ctx.clone(), |o: String, name: String| -> f64 { crate::idb::delete(&o, &name).unwrap_or(-1.0) })?)?;
 
     ctx.globals().set("__rc", h)?;
     Ok(())

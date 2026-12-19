@@ -343,6 +343,8 @@ typedef struct JSClass {
 } JSClass;
 
 struct JSRuntime {
+    /* Raccoon: RACCOON_QJS_WATCH_PROP debugging aid */
+    JSAtom debug_watch_atom;
     JSMallocFunctions mf;
     JSMallocState malloc_state;
     JSArenaState arena_state;
@@ -2983,6 +2985,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
         JS_FreeContext(ctx);
         return NULL;
     }
+    if (getenv("RACCOON_QJS_WATCH_PROP") && !rt->debug_watch_atom)
+        rt->debug_watch_atom = JS_NewAtom(ctx, getenv("RACCOON_QJS_WATCH_PROP"));
     return ctx;
 }
 
@@ -8824,6 +8828,32 @@ static void js_debug_throw_log(JSContext *ctx, JSErrorEnum error_num,
             if (getenv("RACCOON_QJS_THROW_STACK")) {
                 JSStackFrame *f;
                 int depth = 0;
+                /* describe the innermost frame's object arguments */
+                fprintf(stderr, "    args: %d buf=%p tags:", sf->arg_count, (void *)sf->arg_buf);
+                if (sf->arg_buf) { int ai; for (ai = 0; ai < sf->arg_count && ai < 4; ai++) fprintf(stderr, " %d", JS_VALUE_GET_TAG(sf->arg_buf[ai])); }
+                fprintf(stderr, "\n");
+                if (sf->arg_buf && sf->arg_count) {
+                    int ai;
+                    for (ai = 0; ai < sf->arg_count && ai < 4; ai++) {
+                        JSValue av = sf->arg_buf[ai];
+                        if (JS_VALUE_GET_TAG(av) == JS_TAG_OBJECT) {
+                            JSObject *ap = JS_VALUE_GET_OBJ(av);
+                            JSShapeProperty *pp;
+                            int k, shown = 0;
+                            char cname[64];
+                            fprintf(stderr, "    arg%d: class %s, %d own props:", ai,
+                                    JS_AtomGetStr(ctx, cname, sizeof(cname), ctx->rt->class_array[ap->class_id].class_name),
+                                    ap->shape->prop_count);
+                            for (k = 0, pp = get_shape_prop(ap->shape); k < ap->shape->prop_count && shown < 25; k++, pp++) {
+                                if (pp->atom != JS_ATOM_NULL) {
+                                    fprintf(stderr, " %s", JS_AtomGetStr(ctx, cname, sizeof(cname), pp->atom));
+                                    shown++;
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                }
                 for (f = ctx->rt->current_stack_frame; f && depth < 40; f = f->prev_frame, depth++) {
                     JSFunctionBytecode *fb = JS_GetFunctionBytecode(f->cur_func);
                     const char *nm = get_func_name(ctx, f->cur_func);
@@ -8840,6 +8870,127 @@ static void js_debug_throw_log(JSContext *ctx, JSErrorEnum error_num,
         }
         JS_FreeCString(ctx, fn);
         break;
+    }
+}
+
+/* Raccoon: with RACCOON_QJS_THROW_LOG, also print values the code throws
+   itself ("throw x") when any frame on the stack comes from a matching
+   file: the frame that throws may be the browser's own (eval_script). */
+static void js_debug_throw_value(JSContext *ctx, JSValueConst v)
+{
+    static int checked;
+    static const char *filter;
+    JSStackFrame *sf, *top = NULL;
+    char desc[200];
+    const char *topfn = NULL;
+    int line = -1, col = 0;
+
+    if (!checked) {
+        filter = getenv("RACCOON_QJS_THROW_LOG");
+        checked = 1;
+    }
+    if (!filter)
+        return;
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        JSFunctionBytecode *b = JS_GetFunctionBytecode(sf->cur_func);
+        const char *fn;
+        bool hit;
+        if (!b || !b->filename)
+            continue;
+        if (!top)
+            top = sf;
+        fn = JS_AtomToCString(ctx, b->filename);
+        hit = fn && strstr(fn, filter);
+        JS_FreeCString(ctx, fn);
+        if (hit)
+            break;
+    }
+    if (!sf || !top)
+        return;
+    desc[0] = 0;
+    if (JS_IsArray(v)) {
+        int64_t len = 0, i;
+        if (js_get_length64(ctx, &len, v))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        snprintf(desc, sizeof(desc), "[array len %lld:", (long long)len);
+        for (i = 0; i < len && i < 4; i++) {
+            JSValue e = JS_GetPropertyInt64(ctx, v, i);
+            char t[40];
+            if (JS_VALUE_GET_TAG(e) == JS_TAG_INT)
+                snprintf(t, sizeof(t), " %d", JS_VALUE_GET_INT(e));
+            else if (JS_IsString(e)) {
+                const char *s = JS_ToCString(ctx, e);
+                snprintf(t, sizeof(t), " \"%.30s\"", s ? s : "");
+                JS_FreeCString(ctx, s);
+            } else
+                snprintf(t, sizeof(t), " <%s>", JS_IsObject(e) ? "object" : "prim");
+            JS_FreeValue(ctx, e);
+            strncat(desc, t, sizeof(desc) - strlen(desc) - 1);
+        }
+        strncat(desc, "]", sizeof(desc) - strlen(desc) - 1);
+    } else if (JS_IsObject(v)) {
+        JSValue n = JS_GetPropertyStr(ctx, v, "name"), m = JS_GetPropertyStr(ctx, v, "message");
+        const char *ns = JS_IsString(n) ? JS_ToCString(ctx, n) : NULL;
+        const char *ms = JS_IsString(m) ? JS_ToCString(ctx, m) : NULL;
+        snprintf(desc, sizeof(desc), "%s: %.150s", ns ? ns : "object", ms ? ms : "");
+        JS_FreeCString(ctx, ns);
+        JS_FreeCString(ctx, ms);
+        JS_FreeValue(ctx, n);
+        JS_FreeValue(ctx, m);
+    } else {
+        const char *s = JS_ToCString(ctx, v);
+        snprintf(desc, sizeof(desc), "%.150s", s ? s : "?");
+        JS_FreeCString(ctx, s);
+        if (!s)
+            JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    {
+        JSFunctionBytecode *b = JS_GetFunctionBytecode(top->cur_func);
+        topfn = JS_AtomToCString(ctx, b->filename);
+        if (top->cur_pc)
+            line = find_line_num(ctx, b, top->cur_pc - b->byte_code_buf - 1, &col);
+        fprintf(stderr, "raccoon[qjs-throwv]: %s at %.60s:%d:%d\n", desc, topfn ? topfn : "?", line, col);
+        JS_FreeCString(ctx, topfn);
+    }
+}
+
+/* Raccoon: RACCOON_QJS_WATCH_PROP=<name> prints a stack whenever code from
+   a RACCOON_QJS_THROW_LOG file stores a primitive into a property of that
+   name (the atom is set when the context is created). */
+static void js_debug_watch_hit(JSContext *ctx, JSValueConst val)
+{
+    JSStackFrame *f;
+    int depth = 0;
+    const char *filter = getenv("RACCOON_QJS_THROW_LOG");
+    JSFunctionBytecode *b0 = NULL;
+    for (f = ctx->rt->current_stack_frame; f; f = f->prev_frame)
+        if ((b0 = JS_GetFunctionBytecode(f->cur_func)))
+            break;
+    if (!b0 || !b0->filename)
+        return;
+    {
+        const char *fn = JS_AtomToCString(ctx, b0->filename);
+        bool hit = fn && filter && strstr(fn, filter);
+        JS_FreeCString(ctx, fn);
+        if (!hit)
+            return;
+    }
+    {
+        const char *vs = JS_ToCString(ctx, val);
+        fprintf(stderr, "raccoon[qjs-watch]: primitive stored: tag %d %s\n", JS_VALUE_GET_TAG(val), vs ? vs : "?");
+        JS_FreeCString(ctx, vs);
+    }
+    for (f = ctx->rt->current_stack_frame; f && depth < 30; f = f->prev_frame, depth++) {
+        JSFunctionBytecode *fb = JS_GetFunctionBytecode(f->cur_func);
+        const char *nm = get_func_name(ctx, f->cur_func);
+        const char *ff = fb && fb->filename ? JS_AtomToCString(ctx, fb->filename) : NULL;
+        int l2 = -1, c2 = 0;
+        if (fb && f->cur_pc)
+            l2 = find_line_num(ctx, fb, f->cur_pc - fb->byte_code_buf - 1, &c2);
+        fprintf(stderr, "    #%d %s @ %s:%d:%d\n", depth, nm ? nm : "?",
+                ff ? ff : (fb ? "?" : "[native]"), l2, c2);
+        JS_FreeCString(ctx, nm);
+        JS_FreeCString(ctx, ff);
     }
 }
 
@@ -19198,6 +19349,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_throw):
+            sf->cur_pc = pc;
+            js_debug_throw_value(ctx, sp[-1]);
             JS_Throw(ctx, *--sp);
             goto exception;
 
@@ -20171,6 +20324,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 4;
 
                 obj = sp[-2];
+                if (unlikely(ctx->rt->debug_watch_atom) && atom == ctx->rt->debug_watch_atom &&
+                    !JS_IsObject(sp[-1])) {
+                    sf->cur_pc = pc;
+                    js_debug_watch_hit(ctx, sp[-1]);
+                }
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                     p = JS_VALUE_GET_OBJ(obj);
                     prs = find_own_property(&pr, p, atom);
@@ -39731,8 +39889,23 @@ static JSValue JS_EvalObjectKind(JSContext *ctx, JSValueConst this_obj,
             filter = getenv("RACCOON_QJS_EVAL_LOG");
             checked = 1;
         }
-        if (filter && strstr(name, filter))
+        if (filter && strstr(name, filter)) {
+            const char *dir = getenv("RACCOON_QJS_EVAL_DUMP");
             fprintf(stderr, "raccoon[qjs-eval]: %s <<<%.*s>>>\n", name, (int)min_int(len, 2000), str);
+            if (dir && len > 2000) {
+                /* RACCOON_QJS_EVAL_DUMP=<dir>: also write long sources whole */
+                static int seq;
+                char path[1024];
+                FILE *f;
+                snprintf(path, sizeof(path), "%s/eval-%04d.js", dir, ++seq);
+                f = fopen(path, "w");
+                if (f) {
+                    fwrite(str, 1, len, f);
+                    fclose(f);
+                    fprintf(stderr, "raccoon[qjs-eval]: dumped %zu bytes to %s\n", len, path);
+                }
+            }
+        }
     }
     ret = JS_EvalInternal(ctx, this_obj, str, len, name, 1, flags, scope_idx);
     JS_FreeCString(ctx, str);

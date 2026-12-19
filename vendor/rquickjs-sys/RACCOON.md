@@ -72,3 +72,14 @@ same keys as in Firefox.
 Frames of the browser's own code (`eval_script`, and code it builds with
 `new Function`, like the media module) are treated as native code in stack
 traces.
+
+## More debugging aids
+
+- `RACCOON_QJS_THROW_LOG=<substr>` also prints values thrown with `throw`
+  (`raccoon[qjs-throwv]`) when any frame on the stack comes from a matching
+  file. With `RACCOON_QJS_THROW_STACK=1` the innermost frame's object
+  arguments are described too.
+- `RACCOON_QJS_EVAL_DUMP=<dir>` writes eval/Function sources longer than
+  2000 characters whole to `<dir>/eval-NNNN.js` (with `RACCOON_QJS_EVAL_LOG`).
+- `RACCOON_QJS_WATCH_PROP=<name>` prints a stack whenever code from a
+  `RACCOON_QJS_THROW_LOG` file stores a primitive into a property of that name.

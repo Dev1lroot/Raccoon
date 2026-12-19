@@ -72,6 +72,8 @@
     if (el) { el.dispatchEvent(new FocusEvent("focus", { relatedTarget: o })); el.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: o })); }
   }
   const recv = t => (t === undefined || t === null || (typeof t !== "object" && typeof t !== "function")) ? G : t;
+  // Event parents of targets outside the DOM tree.
+  const EVENT_PARENT = new WeakMap();
   class EventTarget {
     addEventListener(type, cb, opts) {
       if (!cb) return;
@@ -96,8 +98,9 @@
       if (recv(this) !== this) return EventTarget.prototype.dispatchEvent.call(G, ev);
       ev.target = this;
       const path = [];
-      let n = this.parentNode || (this === G.document ? G : null);
-      while (n) { path.push(n); n = n.parentNode || (n === G.document ? G : null); }
+      const up = x => x.parentNode || (x === G.document ? G : EVENT_PARENT.get(x) || null);
+      let n = up(this);
+      while (n) { path.push(n); n = up(n); }
       ev.eventPhase = 1;
       for (let i = path.length - 1; i >= 0 && !ev.__rc_stop; i--) invoke(path[i], ev, true);
       ev.eventPhase = 2;
@@ -2036,6 +2039,63 @@
   const Location = iface("Location", location), History = iface("History", history), Navigator = iface("Navigator", navigator);
   const Screen = iface("Screen", screen), Crypto = iface("Crypto", crypto);
   const extraInterfaces = {};
+  // IndexedDB: interface shells here, members from js/idb.js on first use.
+  const IDB_SHELLS = {
+    IDBFactory: class IDBFactory { constructor() { illegal(); } },
+    IDBDatabase: class IDBDatabase extends EventTarget { constructor() { illegal(); super(); } },
+    IDBRequest: class IDBRequest extends EventTarget { constructor() { illegal(); super(); } },
+    IDBTransaction: class IDBTransaction extends EventTarget { constructor() { illegal(); super(); } },
+    IDBObjectStore: class IDBObjectStore { constructor() { illegal(); } },
+    IDBIndex: class IDBIndex { constructor() { illegal(); } },
+    IDBCursor: class IDBCursor { constructor() { illegal(); } },
+    IDBKeyRange: class IDBKeyRange { constructor() { illegal(); } },
+    DOMStringList: class DOMStringList { constructor() { illegal(); } },
+    IDBVersionChangeEvent: class IDBVersionChangeEvent extends Event {
+      constructor(type, init) {
+        if (arguments.length < 1) throw new TypeError("IDBVersionChangeEvent constructor: At least 1 argument required, but only 0 passed");
+        super(type, init);
+        IDB_EVENT.set(this, [init && init.oldVersion !== undefined ? +init.oldVersion : 0, init && init.newVersion != null ? +init.newVersion : null]);
+      }
+      get oldVersion() { return IDB_EVENT.get(this)[0]; }
+      get newVersion() { return IDB_EVENT.get(this)[1]; }
+    },
+  };
+  const IDB_EVENT = new WeakMap();
+  IDB_SHELLS.IDBOpenDBRequest = class IDBOpenDBRequest extends IDB_SHELLS.IDBRequest { constructor() { illegal(); super(); } };
+  IDB_SHELLS.IDBCursorWithValue = class IDBCursorWithValue extends IDB_SHELLS.IDBCursor { constructor() { illegal(); super(); } };
+  let IDB = null;
+  function loadIdb() {
+    if (IDB) return IDB;
+    IDB = new Function("H", "P", H.idbScript())(H, {
+      G, Event, DOMException, reportError, EVENT_PARENT, structuredClone, setTimeout, I: IDB_SHELLS, Blob, File,
+    });
+    for (const C of Object.values(IDB_SHELLS)) { markNatives(C); markNatives(C.prototype); }
+    markNatives(IDB.factory);
+    return IDB;
+  }
+  {
+    // Placeholders until the module is loaded, so feature checks see the members.
+    const M = {
+      IDBFactory: [[], ["open", "deleteDatabase", "databases", "cmp"]],
+      IDBDatabase: [["name", "version", "objectStoreNames", "onabort", "onclose", "onerror", "onversionchange"], ["createObjectStore", "deleteObjectStore", "transaction", "close"]],
+      IDBRequest: [["result", "error", "source", "transaction", "readyState", "onsuccess", "onerror"], []],
+      IDBOpenDBRequest: [["onblocked", "onupgradeneeded"], []],
+      IDBTransaction: [["objectStoreNames", "mode", "durability", "db", "error", "onabort", "oncomplete", "onerror"], ["objectStore", "commit", "abort"]],
+      IDBObjectStore: [["name", "keyPath", "indexNames", "transaction", "autoIncrement"], ["put", "add", "delete", "clear", "get", "getKey", "getAll", "getAllKeys", "count", "openCursor", "openKeyCursor", "index", "createIndex", "deleteIndex"]],
+      IDBIndex: [["name", "objectStore", "keyPath", "multiEntry", "unique"], ["get", "getKey", "getAll", "getAllKeys", "count", "openCursor", "openKeyCursor"]],
+      IDBCursor: [["source", "direction", "key", "primaryKey", "request"], ["advance", "continue", "continuePrimaryKey", "update", "delete"]],
+      IDBCursorWithValue: [["value"], []],
+      IDBKeyRange: [["lower", "upper", "lowerOpen", "upperOpen"], ["includes"]],
+      DOMStringList: [["length"], ["item", "contains"]],
+    };
+    for (const n of Object.keys(M)) {
+      const P = IDB_SHELLS[n].prototype;
+      for (const k of M[n][0]) Object.defineProperty(P, k, { get() { loadIdb(); return this[k]; }, set(v) { loadIdb(); this[k] = v; }, enumerable: true, configurable: true });
+      for (const k of M[n][1]) Object.defineProperty(P, k, { value: function (...a) { loadIdb(); return this[k](...a); }, writable: true, enumerable: true, configurable: true });
+    }
+    for (const k of ["only", "lowerBound", "upperBound", "bound"])
+      Object.defineProperty(IDB_SHELLS.IDBKeyRange, k, { value: function (...a) { return loadIdb().keyRange[k](...a); }, writable: true, enumerable: true, configurable: true });
+  }
   extraInterfaces.CDATASection = class CDATASection extends Text {};
   extraInterfaces.ProcessingInstruction = class ProcessingInstruction extends CharacterData { get target() { return ""; } };
   for (const n of ["StyleSheet", "CSSRule", "CSSStyleRule", "CSSMediaRule", "MediaQueryList", "Selection", "Range", "StaticRange",
@@ -2107,6 +2167,7 @@
     if (/^HTML.*Element$/.test(n)) extraInterfaces[n] = { [n]: class extends HTMLElement {} }[n];
     else if (/^SVG.*Element$/.test(n)) extraInterfaces[n] = { [n]: class extends SVGElement {} }[n];
   }
+  Object.assign(extraInterfaces, IDB_SHELLS);
   Object.assign(extraInterfaces, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming,
     PerformanceTiming, PerformanceNavigation, EventCounts, Performance });
   extraInterfaces.ShadowRoot = DocumentFragment;
@@ -2173,6 +2234,7 @@
   Object.defineProperty(G, "devicePixelRatio", { get: () => H.dpr(), configurable: true });
   for (const k of ["scrollY", "pageYOffset"]) Object.defineProperty(G, k, { get: () => H.scroll()[1], configurable: true });
   for (const k of ["scrollX", "pageXOffset", "screenX", "screenY", "screenLeft", "screenTop"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
+  Object.defineProperty(G, "indexedDB", { get() { return loadIdb().factory; }, configurable: true, enumerable: true });
   Object.defineProperty(G, "crossOriginIsolated", { get: () => false, configurable: true, enumerable: true });
   Object.defineProperty(G, "isSecureContext", { get: () => /^https:|^about:|^file:|^wss:|^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(H.url()), configurable: true, enumerable: true });
   for (const k of ["MediaSource", "SourceBuffer", "SourceBufferList", "TimeRanges", "MediaError"]) {
@@ -2231,7 +2293,7 @@
     PLATFORM_GLOBALS = Reflect.ownKeys(G).filter(k => typeof k === "string" && !k.startsWith("__rc"));
     markNatives(G);
     for (const n of ["document", "navigator", "location", "history", "screen", "performance", "localStorage", "sessionStorage",
-      "crypto", "console", "CSS", "customElements", "visualViewport", "Intl", "indexedDB", "caches", "speechSynthesis", "trustedTypes"]) {
+      "crypto", "console", "CSS", "customElements", "visualViewport", "Intl", "caches", "speechSynthesis", "trustedTypes"]) {
       let o; try { o = G[n]; } catch (e) { continue; }
       markNatives(o);
     }

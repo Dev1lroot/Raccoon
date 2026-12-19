@@ -44,6 +44,9 @@ pub enum ImageState {
 pub struct Page {
     /// Scroll offsets of scroll containers, by element (see `scroll`).
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
+    /// Elements inside fixed-position boxes, whose geometry is in
+    /// viewport coordinates (filled with `geometry`).
+    in_fixed: HashSet<NodeId>,
     /// Scroll containers whose content overflows, from the last layout.
     pub scroll_regions: Vec<crate::scroll::ScrollRegion>,
     pub url: Url,
@@ -240,6 +243,7 @@ impl Page {
             scripting: false,
             geometry: None,
             scroll_offsets: HashMap::new(),
+            in_fixed: HashSet::new(),
             scroll_regions: Vec::new(),
             sheet_extra: HashMap::new(),
             adopted_css: String::new(),
@@ -545,6 +549,16 @@ impl Page {
         }
     }
 
+    /// Border box of an element in page coordinates, given the page's
+    /// scroll position (boxes inside fixed boxes move with it).
+    pub fn element_rect_page(&mut self, node: NodeId, scroll_y: f32) -> Option<Rect> {
+        let mut r = self.element_rect(node)?;
+        if self.in_fixed.contains(&node) {
+            r.y += scroll_y;
+        }
+        Some(r)
+    }
+
     /// Scroll offset of a scroll container (0, 0 if it is not one).
     pub fn scroll_offset(&self, node: NodeId) -> (f32, f32) {
         self.scroll_regions.iter().find(|r| r.node == node).map_or_else(|| self.scroll_offsets.get(&node).copied().unwrap_or((0.0, 0.0)), |r| (r.x, r.y))
@@ -674,18 +688,23 @@ impl Page {
             // their text and span fragments: a fragment counts towards
             // its inline ancestors up to the first one that has a box.
             let mut map: HashMap<NodeId, Rect> = HashMap::new();
-            fn boxes(b: &LayoutBox, map: &mut HashMap<NodeId, Rect>) {
+            fn boxes(b: &LayoutBox, map: &mut HashMap<NodeId, Rect>, fixed: bool, in_fixed: &mut HashSet<NodeId>) {
+                let fixed = fixed || b.fixed;
                 if let Some(n) = b.node {
                     if b.kind != layout::BoxKind::Anonymous {
                         let r = b.border_box();
                         map.entry(n).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
+                        if fixed {
+                            in_fixed.insert(n);
+                        }
                     }
                 }
                 for c in &b.children {
-                    boxes(c, map);
+                    boxes(c, map, fixed, in_fixed);
                 }
             }
-            fn frags(b: &LayoutBox, boxed: &HashSet<NodeId>, map: &mut HashMap<NodeId, Rect>, doc: &Document) {
+            fn frags(b: &LayoutBox, boxed: &HashSet<NodeId>, map: &mut HashMap<NodeId, Rect>, doc: &Document, fixed: bool, in_fixed: &mut HashSet<NodeId>) {
+                let fixed = fixed || b.fixed;
                 for l in &b.lines {
                     for f in &l.frags {
                         match f {
@@ -697,6 +716,9 @@ impl Page {
                                         break;
                                     }
                                     map.entry(p).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
+                                    if fixed {
+                                        in_fixed.insert(p);
+                                    }
                                     n = doc.node(p).parent;
                                 }
                             }
@@ -705,6 +727,9 @@ impl Page {
                                     if let Some(Some(sn)) = ifc.spans.get(*span as usize).map(|sp| sp.node) {
                                         if !boxed.contains(&sn) {
                                             map.entry(sn).and_modify(|e: &mut Rect| *e = e.union(rect)).or_insert(*rect);
+                                            if fixed {
+                                                in_fixed.insert(sn);
+                                            }
                                         }
                                     }
                                 }
@@ -713,14 +738,16 @@ impl Page {
                     }
                 }
                 for c in &b.children {
-                    frags(c, boxed, map, doc);
+                    frags(c, boxed, map, doc, fixed, in_fixed);
                 }
             }
+            let mut in_fixed = HashSet::new();
             if let Some(r) = &self.root {
-                boxes(r, &mut map);
+                boxes(r, &mut map, false, &mut in_fixed);
                 let boxed: HashSet<NodeId> = map.keys().copied().collect();
-                frags(r, &boxed, &mut map, &self.doc);
+                frags(r, &boxed, &mut map, &self.doc, false, &mut in_fixed);
             }
+            self.in_fixed = in_fixed;
             self.geometry = Some(map);
         }
         self.geometry.as_ref()?.get(&node).copied()

@@ -3001,7 +3001,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("rect", |d, id: i64| -> Vec<f64> {
         let Some(n) = d.valid(id) else { return vec![0.0; 4] };
         d.ensure_layout();
-        match d.page.element_rect(n) {
+        let sy = d.scroll_y;
+        match d.page.element_rect_page(n, sy) {
             Some(r) => vec![r.x as f64, r.y as f64, r.w as f64, r.h as f64],
             None => vec![0.0; 4],
         }

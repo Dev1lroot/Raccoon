@@ -230,6 +230,7 @@ impl<'a> Builder<'a> {
         }
         if is_form_control(&name) {
             self.build_form_control(&mut b, node, &name);
+            b.text_baseline = name != "textarea";
             if name == "input" {
                 let ty = self.doc.element(node).and_then(|e| e.attr("type")).unwrap_or("").to_ascii_lowercase();
                 b.center_v = matches!(ty.as_str(), "submit" | "button" | "reset" | "file" | "color");
@@ -753,6 +754,12 @@ impl<'a> Builder<'a> {
         let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
         let style = b.style.clone();
         let native = !style.appearance_none;
+        // accent-color, or the UA blue.
+        let accent = match style.accent_color {
+            Some(Some(c)) => c,
+            Some(None) => style.color,
+            None => ACCENT,
+        };
         b.inline_level = b.style.display.is_inline_level() || b.style.display == Display::Inline;
         let mut ts = (*style).clone();
         ts.display = Display::Inline;
@@ -767,7 +774,7 @@ impl<'a> Builder<'a> {
                 let (min, max) = if name == "meter" { (num("min").unwrap_or(0.0), num("max").unwrap_or(1.0)) } else { (0.0, num("max").filter(|m| *m > 0.0).unwrap_or(1.0)) };
                 let frac = num("value").map(|v| ((v - min) / (max - min).max(f32::EPSILON)).clamp(0.0, 1.0));
                 let frac = if name == "meter" { Some(frac.unwrap_or(0.0)) } else { frac };
-                let color = if name == "meter" { Color::rgb(0x00, 0xa5, 0x5a) } else { ACCENT };
+                let color = if name == "meter" { Color::rgb(0x00, 0xa5, 0x5a) } else { accent };
                 if native {
                     b.widget = Some(Widget::Bar { frac, color });
                 }
@@ -781,8 +788,8 @@ impl<'a> Builder<'a> {
                     if native && checked {
                         let mut s2 = (*style).clone();
                         if ty == "checkbox" {
-                            s2.background_color = ACCENT;
-                            s2.border_color = [Some(ACCENT); 4];
+                            s2.background_color = accent;
+                            s2.border_color = [Some(accent); 4];
                             text = "✓".into();
                             s2.color = Color::WHITE;
                             let inner = s2.height.filter(|h| !h.has_pct()).map_or(13.0, |h| h.px - s2.border_width[0] - s2.border_width[2]).max(1.0);
@@ -791,8 +798,8 @@ impl<'a> Builder<'a> {
                             s2.line_height = LineHeight::Px(inner);
                             s2.text_align = TextAlign::Center;
                         } else {
-                            s2.border_color = [Some(ACCENT); 4];
-                            b.widget = Some(Widget::RadioDot(ACCENT));
+                            s2.border_color = [Some(accent); 4];
+                            b.widget = Some(Widget::RadioDot(accent));
                         }
                         let s2 = Arc::new(s2);
                         b.style = s2.clone();
@@ -816,7 +823,7 @@ impl<'a> Builder<'a> {
                     let v = num("value").unwrap_or((min + max) / 2.0);
                     let frac = if max > min { ((v - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
                     if native {
-                        b.widget = Some(Widget::Range { frac, color: ACCENT });
+                        b.widget = Some(Widget::Range { frac, color: accent });
                     }
                 }
                 "color" => {
@@ -862,6 +869,22 @@ impl<'a> Builder<'a> {
                     }
                     let mut s2 = (*b.style).clone();
                     s2.overflow = Overflow::Hidden;
+                    if ty == "number" && native {
+                        b.spinner = true;
+                        s2.padding[1] = Len::px(s2.padding[1].px + 14.0);
+                    }
+                    if s2.width.is_none() {
+                        // `size` characters wide (default 20), plus room
+                        // for wide glyphs.
+                        let n = el.attr("size").and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(20) as f32;
+                        let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle { bold: s2.bold(), italic: s2.font_italic });
+                        let avg = self.fonts.avg_char_width(face, s2.font_size);
+                        let mut w = (n * avg + s2.font_size).round();
+                        if s2.box_sizing_border {
+                            w += [1, 3].iter().map(|&k| s2.padding[k].px + s2.border_px(k)).sum::<f32>();
+                        }
+                        s2.width = Some(Len::px(w));
+                    }
                     b.style = Arc::new(s2);
                 }
             },
@@ -925,6 +948,22 @@ impl<'a> Builder<'a> {
                 }
                 let mut s2 = (*b.style).clone();
                 s2.overflow = Overflow::Hidden;
+                // Default size from cols/rows (HTML §4.10.11).
+                let num = |a: &str, d: f32| el.attr(a).and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).map_or(d, |n| n as f32);
+                let (cols, rows) = (num("cols", 20.0), num("rows", 2.0));
+                let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle { bold: s2.bold(), italic: s2.font_italic });
+                let fs = s2.font_size;
+                let m = self.fonts.line_metrics(face, fs);
+                let lh = s2.line_height_px((m.ascent + m.descent + m.line_gap).ceil());
+                let ch = self.fonts.measure(face, fs, "0");
+                let extra = |i: [usize; 2]| if s2.box_sizing_border { i.iter().map(|&k| s2.padding[k].px + s2.border_px(k)).sum::<f32>() } else { 0.0 };
+                let (ex_w, ex_h) = (extra([1, 3]), extra([0, 2]));
+                if s2.width.is_none() {
+                    s2.width = Some(Len::px((cols * ch).ceil() + ex_w));
+                }
+                if s2.height.is_none() {
+                    s2.height = Some(Len::px((rows * lh).ceil() + ex_h));
+                }
                 b.style = Arc::new(s2);
             }
             _ => {}

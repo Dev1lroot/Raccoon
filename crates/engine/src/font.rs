@@ -540,6 +540,22 @@ impl FontContext {
         a
     }
 
+    /// The font's average character width (OS/2 xAvgCharWidth), which
+    /// sizes text fields by their `size` attribute; '0' if missing.
+    pub fn avg_char_width(&mut self, face: FaceId, size: f32) -> f32 {
+        let avg = self.blob(face).and_then(|blob| {
+            let raw = rustybuzz::ttf_parser::RawFace::parse(&blob, 0).ok()?;
+            let os2 = raw.table(rustybuzz::ttf_parser::Tag::from_bytes(b"OS/2"))?;
+            let upem = raw.table(rustybuzz::ttf_parser::Tag::from_bytes(b"head")).filter(|h| h.len() >= 20).map(|h| u16::from_be_bytes([h[18], h[19]]))?;
+            let v = i16::from_be_bytes([*os2.get(2)?, *os2.get(3)?]);
+            (v > 0 && upem > 0).then(|| v as f32 / upem as f32)
+        });
+        match avg {
+            Some(a) => a * size,
+            None => self.measure(face, size, "0"),
+        }
+    }
+
     pub fn line_metrics(&self, face: FaceId, size: f32) -> LineMetrics {
         match self.face(face).font.horizontal_line_metrics(size) {
             Some(m) => LineMetrics { ascent: m.ascent, descent: -m.descent, line_gap: m.line_gap },

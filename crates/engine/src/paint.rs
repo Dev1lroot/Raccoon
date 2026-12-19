@@ -514,7 +514,7 @@ impl<'a> Painter<'a> {
             }
             self.paint_flow(c, opacity, deferred, clips, false);
         }
-        if b.widget.is_some() {
+        if b.widget.is_some() || b.spinner {
             self.paint_widget(b, opacity);
         }
         let mark = self.out.len();
@@ -573,6 +573,20 @@ impl<'a> Painter<'a> {
 
     /// Native parts of form controls.
     fn paint_widget(&mut self, b: &LayoutBox, opacity: f32) {
+        if b.spinner && !b.style.visibility_hidden {
+            // Up and down arrows stacked in the right padding.
+            let pb = b.padding_box();
+            let c = b.style.color.with_alpha_mul(opacity * 0.8);
+            let cx = (pb.right() - 9.0).round();
+            let mid = pb.y + pb.h / 2.0;
+            for i in 0..3 {
+                let half = 0.5 + i as f32;
+                let up = Rect::new(cx - half, (mid - 5.0).round() + i as f32, half * 2.0, 1.0);
+                let down = Rect::new(cx - half, (mid + 4.0).round() - i as f32, half * 2.0, 1.0);
+                self.out.push(DisplayItem::Rect { rect: up, color: c, radii: [0.0; 4], blur: 0.0 });
+                self.out.push(DisplayItem::Rect { rect: down, color: c, radii: [0.0; 4], blur: 0.0 });
+            }
+        }
         let Some(w) = &b.widget else { return };
         if b.style.visibility_hidden {
             return;

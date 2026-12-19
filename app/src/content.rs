@@ -284,7 +284,7 @@ enum Task {
     MouseDown { x: f32, y: f32, button: u8, mods: Mods, count: u32 },
     ContextMenu { x: f32, y: f32 },
     /// `selected`: the press selected text, so no default action.
-    Click { x: f32, y: f32, button: u8, mods: Mods, selected: bool },
+    Click { x: f32, y: f32, button: u8, mods: Mods },
     /// `text`: the characters the key produces, if any.
     Key { key: String, code: String, mods: Mods, text: Option<String> },
     PopState(Option<String>),
@@ -1111,7 +1111,7 @@ impl Content {
                     // The drag ends when the click task runs, after the
                     // press task that started it.
                     self.flush_move();
-                    self.tasks.push_back(Task::Click { x, y, button, mods, selected: false });
+                    self.tasks.push_back(Task::Click { x, y, button, mods });
                 } else if !self.end_drag() {
                     self.default_click(x, y, button, mods);
                 }
@@ -1840,7 +1840,7 @@ impl Content {
                         self.context_menu(x, y);
                     }
                 }
-                Task::Click { x, y, button, mods, .. } => {
+                Task::Click { x, y, button, mods } => {
                     let selected = self.end_drag();
                     let target = self.doc.as_ref().and_then(|d| {
                         let d = d.borrow();
@@ -2149,6 +2149,75 @@ impl Content {
 
     /// What a click does when script did not cancel it.
     /// A press: place the caret / start selecting (field or page text).
+    /// A press on a number field's arrows steps its value.
+    fn spin_number(&mut self, n: NodeId, x: f32, y: f32) -> bool {
+        let Some(doc) = self.doc.clone() else { return false };
+        let up = {
+            let d = doc.borrow();
+            if !d.page.doc.element(n).and_then(|e| e.attr("type")).map_or(false, |t| t.eq_ignore_ascii_case("number")) {
+                return false;
+            }
+            let Some((content, _)) = d.page.control_lines(n) else { return false };
+            if x < content.right() {
+                return false;
+            }
+            y < content.y + content.h / 2.0
+        };
+        self.step_number(n, up);
+        true
+    }
+
+    /// stepUp/stepDown on a number field, as its arrows and keys do.
+    fn step_number(&mut self, n: NodeId, up: bool) -> bool {
+        let Some(doc) = self.doc.clone() else { return false };
+        let changed = {
+            let mut d = doc.borrow_mut();
+            let Some(e) = d.page.doc.element(n) else { return false };
+            if !e.attr("type").map_or(false, |t| t.eq_ignore_ascii_case("number")) || e.attr("readonly").is_some() {
+                return false;
+            }
+            let num = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+            let (min, max) = (num("min"), num("max"));
+            let step = e.attr("step").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+            let cur = field_value(&d, n).trim().parse::<f64>().ok().filter(|v| v.is_finite());
+            let base = min.unwrap_or(0.0);
+            let mut v = match cur {
+                // Snap to the step grid, then move one step.
+                Some(c) => {
+                    let k = ((c - base) / step).round();
+                    let snapped = base + k * step;
+                    if (snapped - c).abs() > 1e-9 { if up { base + ((c - base) / step).ceil() * step } else { base + ((c - base) / step).floor() * step } } else if up { c + step } else { c - step }
+                }
+                None => min.unwrap_or(0.0).max(if up { 0.0 } else { f64::MIN }).min(max.unwrap_or(f64::MAX)),
+            };
+            if let Some(m) = min {
+                v = v.max(m);
+            }
+            if let Some(m) = max {
+                v = v.min(m);
+            }
+            // Print without float noise, with the step's decimals.
+            let dec = e.attr("step").and_then(|s| s.split_once('.').map(|(_, f)| f.len())).unwrap_or(0).min(10);
+            let s = if dec == 0 && v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{:.*}", dec.max(1), v).trim_end_matches('0').trim_end_matches('.').to_owned() };
+            if cur.map_or(true, |c| (c - v).abs() > 1e-12) {
+                set_field_value(&mut d, n, &s);
+                let len = s.chars().count();
+                d.set_field_sel(n, len, len);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.need_frame = true;
+            if self.js.is_some() {
+                self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "input".into(), init: "{\"bubbles\":true,\"composed\":true}".into() });
+                self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "change".into(), init: "{\"bubbles\":true}".into() });
+            }
+        }
+        changed
+    }
+
     fn default_mouse_down(&mut self, x: f32, y: f32, button: u8, mods: Mods, count: u32) {
         use raccoon_engine::selection::{Granularity, Selection};
         self.drag = None;
@@ -2160,6 +2229,9 @@ impl Content {
         let editable = target.filter(|&n| is_editable(&doc.borrow(), n));
         if let Some(n) = editable {
             self.set_focus(Some(n));
+            if self.spin_number(n, x, y) {
+                return;
+            }
             let mut d = doc.borrow_mut();
             d.page.set_selection(None);
             let off = d.field_offset_at(n, x, y);
@@ -2719,6 +2791,10 @@ impl Content {
             "End" => {
                 let to = if is_textarea && !mods.ctrl { line_end(&v, f) } else { v.len() };
                 moved(&mut a, &mut f, to, mods.shift);
+            }
+            "ArrowUp" | "ArrowDown" if !is_textarea && doc.borrow().page.doc.element(n).and_then(|e| e.attr("type")).map_or(false, |t| t.eq_ignore_ascii_case("number")) => {
+                self.step_number(n, key == "ArrowUp");
+                return;
             }
             "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown" => {
                 let up = key == "ArrowUp" || key == "PageUp";

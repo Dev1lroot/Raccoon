@@ -196,6 +196,11 @@ pub struct LayoutBox {
     pub widget: Option<Widget>,
     /// Buttons: content is centred vertically in a taller box.
     pub center_v: bool,
+    /// Form controls: their baseline is their text's, even though they
+    /// clip it (overflow would otherwise put it at the bottom edge).
+    pub text_baseline: bool,
+    /// `<input type=number>`: up/down arrows in the right padding.
+    pub spinner: bool,
     pub node: Option<NodeId>,
     pub style: Arc<ComputedStyle>,
     pub children: Vec<LayoutBox>,
@@ -243,6 +248,8 @@ impl LayoutBox {
             kind,
             widget: None,
             center_v: false,
+            text_baseline: false,
+            spinner: false,
             node,
             style,
             children: Vec::new(),
@@ -919,7 +926,7 @@ impl LayoutBox {
                 let child = &mut self.children[*ci as usize];
                 child.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: width, cb_h: definite_h, width: WidthMode::Shrink, height: None }, None, abs);
                 let mb = child.margin_box();
-                let base = if child.is_replaced() || child.style.overflow != Overflow::Visible {
+                let base = if child.is_replaced() || (child.style.overflow != Overflow::Visible && !child.text_baseline) {
                     mb.h
                 } else {
                     child.last_baseline.map(|b| b - mb.y).unwrap_or(mb.h)
@@ -1140,7 +1147,12 @@ impl LayoutBox {
                                 let xh = s.font_size * 0.25;
                                 (bh / 2.0 + xh, bh / 2.0 - xh)
                             }
-                            VerticalAlign::Top | VerticalAlign::Bottom | VerticalAlign::TextTop | VerticalAlign::TextBottom => {
+                            // Against the parent's font: text-top puts the box
+                            // top at the ascent, text-bottom its bottom at the
+                            // descent.
+                            VerticalAlign::TextTop => (root_ts.metrics.ascent, bh - root_ts.metrics.ascent),
+                            VerticalAlign::TextBottom => (bh - root_ts.metrics.descent, root_ts.metrics.descent),
+                            VerticalAlign::Top | VerticalAlign::Bottom => {
                                 top_aligned.push(placed.len());
                                 (0.0, 0.0)
                             }
@@ -1216,8 +1228,8 @@ impl LayoutBox {
                         let child = &mut self.children[p.idx];
                         let mb = child.margin_box();
                         let ty = match child.style.vertical_align {
-                            VerticalAlign::Top | VerticalAlign::TextTop => y,
-                            VerticalAlign::Bottom | VerticalAlign::TextBottom => y + line_h - mb.h,
+                            VerticalAlign::Top => y,
+                            VerticalAlign::Bottom => y + line_h - mb.h,
                             _ => baseline - p.a,
                         };
                         child.translate(p.x - mb.x, ty - mb.y);

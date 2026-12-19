@@ -427,6 +427,9 @@ fn http_request(r: &Request) -> Result<Response, String> {
         }
         let result = match &body {
             Some(b) => req.send_bytes(b),
+            // Browsers send "Content-Length: 0" on a bodiless POST/PUT;
+            // Google's servers answer 411 Length Required without it.
+            None if method != "GET" && method != "HEAD" => req.send_bytes(&[]),
             None => req.call(),
         };
         let resp = match result {

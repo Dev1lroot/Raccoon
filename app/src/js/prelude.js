@@ -1667,7 +1667,19 @@
     serviceWorker: undefined,
     storage: { estimate: () => Promise.resolve({ quota: 0, usage: 0 }), persist: () => Promise.resolve(false) },
     // Beacons (analytics/error reports) are not sent; logged for debugging.
-    sendBeacon(url, data) { H.log(0, "beacon " + url + " " + (typeof data === "string" ? data : data && data._s !== undefined ? data._s : "").slice(0, 4000)); return true; },
+    // A fire-and-forget POST (Beacon API). Analytics hosts are still
+    // dropped by the tracker blocker in the network layer.
+    sendBeacon(url, data) {
+      let abs;
+      try { abs = new URL(String(url), G.document.baseURI); } catch (e) { throw new TypeError("sendBeacon: invalid URL"); }
+      if (abs.protocol !== "http:" && abs.protocol !== "https:") throw new TypeError("sendBeacon: URL must be http(s)");
+      const headers = new Headers();
+      const body = bodyText(data === undefined ? null : data, headers);
+      const hdrs = []; headers.forEach((v, k) => hdrs.push([k, v]));
+      const id = H.fetchStart(abs.href, "POST", hdrs, body === undefined ? undefined : Array.from(toBytes(body)));
+      if (id >= 0) FETCHES.set(id, () => {});
+      return id >= 0;
+    },
     javaEnabled() { return false; },
     vibrate() { return false; },
     share: undefined,

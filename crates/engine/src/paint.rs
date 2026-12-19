@@ -46,6 +46,20 @@ struct Deferred<'a> {
     b: &'a LayoutBox,
     opacity: f32,
     clips: Vec<Rect>,
+    /// For a positioned box that does not form a stacking context
+    /// (`z-index: auto`): its own content, already painted. Its positioned
+    /// descendants were added to the enclosing context's list instead.
+    painted: Option<DisplayList_>,
+}
+
+type DisplayList_ = Vec<DisplayItem>;
+
+/// Whether a box forms its own stacking context (CSS 2.1 §9.9.1 plus the
+/// common modern triggers): positioned with a z-index, fixed or sticky,
+/// or translucent.
+fn forms_stacking_context(b: &LayoutBox) -> bool {
+    let s = &b.style;
+    (s.is_positioned() && s.z_index.is_some()) || matches!(s.position, Position::Fixed | Position::Sticky) || s.opacity < 1.0 || b.fixed
 }
 
 fn radii_of(b: &LayoutBox, rect: &Rect) -> [f32; 4] {
@@ -443,7 +457,7 @@ impl<'a> Painter<'a> {
         };
         for (i, c) in b.children.iter().enumerate() {
             if c.style.is_positioned() {
-                deferred.push(Deferred { z: c.style.z_index.unwrap_or(0), order: deferred.len(), b: c, opacity, clips: clips.clone() });
+                self.defer_positioned(c, opacity, deferred, clips);
                 continue;
             }
             if inline_children.contains(&i) {
@@ -462,6 +476,40 @@ impl<'a> Painter<'a> {
         if clip {
             self.out.push(DisplayItem::PopClip);
             clips.pop();
+        }
+    }
+
+    /// Queue a positioned child for its stacking context's z-order pass.
+    fn defer_positioned<'b>(&mut self, c: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>) {
+        let order = deferred.len();
+        if forms_stacking_context(c) {
+            deferred.push(Deferred { z: c.style.z_index.unwrap_or(0), order, b: c, opacity, clips: clips.clone(), painted: None });
+            return;
+        }
+        // z-index: auto paints at layer 0 in tree order like a stacking
+        // context would, but its positioned descendants take part in the
+        // enclosing context (so they can rise above later siblings).
+        deferred.push(Deferred { z: 0, order, b: c, opacity, clips: clips.clone(), painted: None });
+        let mut buf = Vec::new();
+        std::mem::swap(&mut buf, &mut self.out);
+        let mut inner = clips.clone();
+        self.paint_flow(c, opacity, deferred, &mut inner, false);
+        std::mem::swap(&mut buf, &mut self.out);
+        deferred[order].painted = Some(buf);
+    }
+
+    fn paint_deferred(&mut self, d: &mut Deferred) {
+        match d.painted.take() {
+            Some(mut items) => {
+                for c in &d.clips {
+                    self.out.push(DisplayItem::PushClip(*c));
+                }
+                self.out.append(&mut items);
+                for _ in &d.clips {
+                    self.out.push(DisplayItem::PopClip);
+                }
+            }
+            None => self.paint_context(d.b, d.opacity, &d.clips, false),
         }
     }
 
@@ -486,12 +534,12 @@ impl<'a> Painter<'a> {
         self.paint_flow(b, opacity, &mut deferred, &mut cl, true);
         std::mem::swap(&mut flow, &mut self.out);
         deferred.sort_by(|a, b| a.z.cmp(&b.z).then(a.order.cmp(&b.order)));
-        for d in deferred.iter().filter(|d| d.z < 0) {
-            self.paint_context(d.b, d.opacity, &d.clips, false);
+        for d in deferred.iter_mut().filter(|d| d.z < 0) {
+            self.paint_deferred(d);
         }
         self.out.append(&mut flow);
-        for d in deferred.iter().filter(|d| d.z >= 0) {
-            self.paint_context(d.b, d.opacity, &d.clips, false);
+        for d in deferred.iter_mut().filter(|d| d.z >= 0) {
+            self.paint_deferred(d);
         }
         let _ = own_opacity;
         for _ in clips {
@@ -554,21 +602,98 @@ pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, im
 // Hit testing
 // ---------------------------------------------------------------------------
 
+/// One box in paint order, for hit testing: whether it is inside a fixed
+/// box (viewport coordinates) and the overflow clips that apply to it.
+struct HitEntry<'a> {
+    b: &'a LayoutBox,
+    fixed: bool,
+    clips: Vec<Rect>,
+}
+
+struct HitDeferred<'a> {
+    z: i32,
+    order: usize,
+    b: &'a LayoutBox,
+    fixed: bool,
+    clips: Vec<Rect>,
+    /// Entries of a `z-index: auto` positioned box, collected in place.
+    collected: Option<Vec<HitEntry<'a>>>,
+}
+
+/// Boxes in the order `build_display_list` paints them (same stacking rules).
+fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, clips: &mut Vec<Rect>, out: &mut Vec<HitEntry<'a>>, deferred: &mut Vec<HitDeferred<'a>>) {
+    let fixed = fixed || b.fixed;
+    out.push(HitEntry { b, fixed, clips: clips.clone() });
+    let clip = b.style.overflow != Overflow::Visible && !matches!(b.kind, BoxKind::Image { .. });
+    if clip {
+        clips.push(b.padding_box());
+    }
+    let inline_children: Vec<usize> = match &b.ifc {
+        Some(ifc) => ifc.atoms.iter().filter_map(|a| if let Atom::Box(i) = a { Some(*i as usize) } else { None }).collect(),
+        None => Vec::new(),
+    };
+    let mut later = Vec::new();
+    for (i, c) in b.children.iter().enumerate() {
+        if c.style.is_positioned() {
+            let order = deferred.len();
+            let ctx = forms_stacking_context(c);
+            deferred.push(HitDeferred { z: if ctx { c.style.z_index.unwrap_or(0) } else { 0 }, order, b: c, fixed, clips: clips.clone(), collected: None });
+            if !ctx {
+                let mut inner_out = Vec::new();
+                let mut inner_clips = clips.clone();
+                hit_flow(c, fixed, &mut inner_clips, &mut inner_out, deferred);
+                deferred[order].collected = Some(inner_out);
+            }
+        } else if inline_children.contains(&i) {
+            later.push(c);
+        } else {
+            hit_flow(c, fixed, clips, out, deferred);
+        }
+    }
+    for c in later {
+        hit_flow(c, fixed, clips, out, deferred);
+    }
+    if clip {
+        clips.pop();
+    }
+}
+
+fn hit_context<'a>(b: &'a LayoutBox, fixed: bool, clips: &[Rect], out: &mut Vec<HitEntry<'a>>) {
+    let mut deferred = Vec::new();
+    let mut flow = Vec::new();
+    let mut cl = clips.to_vec();
+    hit_flow(b, fixed, &mut cl, &mut flow, &mut deferred);
+    deferred.sort_by(|a, b| a.z.cmp(&b.z).then(a.order.cmp(&b.order)));
+    let (neg, pos): (Vec<_>, Vec<_>) = deferred.into_iter().partition(|d| d.z < 0);
+    let emit = |d: HitDeferred<'a>, out: &mut Vec<HitEntry<'a>>| match d.collected {
+        Some(mut items) => out.append(&mut items),
+        None => hit_context(d.b, d.fixed, &d.clips, out),
+    };
+    // The context box itself is the first flow entry: it paints below
+    // negative z-index children.
+    let mut flow = flow.into_iter();
+    if let Some(first) = flow.next() {
+        out.push(first);
+    }
+    for d in neg {
+        emit(d, out);
+    }
+    out.extend(flow);
+    for d in pos {
+        emit(d, out);
+    }
+}
+
 /// Find the deepest node under a document-space point.
 pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32) -> Option<crate::dom::NodeId> {
-    fn walk(b: &LayoutBox, x: f32, y: f32, scroll_y: f32, fixed_ctx: bool) -> Option<crate::dom::NodeId> {
-        let fixed = fixed_ctx || b.fixed;
-        let (px, py) = if fixed { (x, y - scroll_y) } else { (x, y) };
-        if b.style.overflow != Overflow::Visible && !b.padding_box().contains(px, py) && !b.fixed {
-            return None;
-        }
-        // Positioned children paint on top: test them first, then the rest in reverse.
-        let mut order: Vec<&LayoutBox> = b.children.iter().collect();
-        order.sort_by_key(|c| if c.style.is_positioned() { 1 } else { 0 });
-        for c in order.iter().rev() {
-            if let Some(n) = walk(c, x, y, scroll_y, fixed) {
-                return Some(n);
-            }
+    let mut entries = Vec::new();
+    hit_context(root, false, &[], &mut entries);
+    for e in entries.iter().rev() {
+        let b = e.b;
+        // Fixed boxes are laid out in viewport space.
+        let (px, py) = if e.fixed { (x, y) } else { (x, y + scroll_y) };
+        if !e.clips.iter().all(|c| c.contains(px, py)) {
+            continue;
         }
         if let Some(ifc) = &b.ifc {
             for l in &b.lines {
@@ -590,10 +715,9 @@ pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32) -> Option<crate
                 }
             }
         }
-        if b.border_box().contains(px, py) && b.node.is_some() {
+        if b.node.is_some() && b.border_box().contains(px, py) {
             return b.node;
         }
-        None
     }
-    walk(root, x, y + scroll_y, scroll_y, false)
+    None
 }

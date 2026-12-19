@@ -324,6 +324,11 @@ thread_local! {
 
 /// A hook the prelude installed on the host object.
 fn hook<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Function<'js>> {
+    // RACCOON_HOOK_LOG: every call the browser makes into the page's JS.
+    static LOG: OnceLock<Option<Instant>> = OnceLock::new();
+    if let Some(t0) = LOG.get_or_init(|| std::env::var_os("RACCOON_HOOK_LOG").map(|_| Instant::now())) {
+        eprintln!("raccoon[hook] {:.1} {name}", t0.elapsed().as_secs_f64() * 1000.0);
+    }
     let host = HOOKS.with(|h| h.borrow().clone()).ok_or(rquickjs::Error::Unknown)?;
     host.restore(ctx)?.get(name)
 }

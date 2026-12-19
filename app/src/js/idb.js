@@ -313,7 +313,7 @@ const meta = db => JSON.stringify([...db.stores.values()].map(s => ({
 // ---------------------------------------------------------------------------
 function fire(target, type, init, C) {
   const ev = new (C || Event)(type, init);
-  ev.isTrusted = true;
+  ev.__rc_trusted = true;
   try { target.dispatchEvent(ev); } catch (e) { reportError(e); }
   return ev;
 }

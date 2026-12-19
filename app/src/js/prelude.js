@@ -11,57 +11,202 @@
   // ---------------------------------------------------------------------
   // Events
   // ---------------------------------------------------------------------
-  class Event {
-    constructor(type, init) {
-      init = init || {};
-      this.type = String(type);
-      this.bubbles = !!init.bubbles;
-      this.cancelable = !!init.cancelable;
-      this.composed = !!init.composed;
-      this.defaultPrevented = false;
-      this.target = null;
-      this.currentTarget = null;
-      this.eventPhase = 0;
-      this.timeStamp = H.now();
-      this.isTrusted = false;
-      this.__rc_stop = false;
-      this.__rc_stopNow = false;
+  // Firefox's event interfaces: [name, parent, constructor (0 illegal, n args), members, static constants].
+  // Generated from Firefox 162's own prototypes; member order matters to pages that enumerate them.
+  const EVENT_TABLE = [["Event","",1,[["composedPath","f",0],["stopPropagation","f",0],["stopImmediatePropagation","f",0],["preventDefault","f",0],["initEvent","f",1],["type","g","x"],["target","g",null],["srcElement","g",null],["currentTarget","g",null],["eventPhase","g",0],["bubbles","g",false],["cancelable","g",false],["returnValue","gs",true],["defaultPrevented","g",false],["composed","g",false],["timeStamp","g",44],["cancelBubble","gs",false],["originalTarget","g",null],["explicitOriginalTarget","g",null],["NONE","v",0],["CAPTURING_PHASE","v",1],["AT_TARGET","v",2],["BUBBLING_PHASE","v",3],["ALT_MASK","v",1],["CONTROL_MASK","v",2],["SHIFT_MASK","v",4],["META_MASK","v",8]],["NONE","CAPTURING_PHASE","AT_TARGET","BUBBLING_PHASE","ALT_MASK","CONTROL_MASK","SHIFT_MASK","META_MASK"]],["AnimationEvent","Event",1,[["animationName","g",""],["elapsedTime","g",0],["pseudoElement","g",""],["animation","g",null]],[]],["AnimationPlaybackEvent","Event",1,[["currentTime","g",null],["timelineTime","g",null]],[]],["AudioProcessingEvent","Event",0,[["playbackTime","g",["?"]],["inputBuffer","g",["?"]],["outputBuffer","g",["?"]]],[]],["BeforeUnloadEvent","Event",0,[["returnValue","gs",["?"]]],[]],["BlobEvent","Event",2,[["data","g",["?"]]],[]],["ClipboardEvent","Event",1,[["clipboardData","g",["O"]]],[]],["CloseEvent","Event",1,[["wasClean","g",false],["code","g",0],["reason","g",""]],[]],["CommandEvent","Event",1,[["command","g",""],["source","g",null]],[]],["UIEvent","Event",1,[["initUIEvent","f",1],["view","g",null],["detail","g",0],["layerX","g",0],["layerY","g",0],["which","g",0],["rangeParent","g",null],["rangeOffset","g",0],["SCROLL_PAGE_UP","v",-32768],["SCROLL_PAGE_DOWN","v",32768]],["SCROLL_PAGE_UP","SCROLL_PAGE_DOWN"]],["CompositionEvent","UIEvent",1,[["initCompositionEvent","f",1],["data","g",""]],[]],["ContentVisibilityAutoStateChangeEvent","Event",1,[["skipped","g",false]],[]],["CookieChangeEvent","Event",1,[["changed","g",["A"]],["deleted","g",["A"]]],[]],["CustomEvent","Event",1,[["initCustomEvent","f",1],["detail","g",null]],[]],["DeviceMotionEvent","Event",1,[["initDeviceMotionEvent","f",1],["acceleration","g",["O"]],["accelerationIncludingGravity","g",["O"]],["rotationRate","g",["O"]],["interval","g",null]],[]],["DeviceOrientationEvent","Event",1,[["initDeviceOrientationEvent","f",1],["alpha","g",null],["beta","g",null],["gamma","g",null],["absolute","g",false]],[]],["DocumentPictureInPictureEvent","Event",2,[["window","g",["?"]]],[]],["MouseEvent","UIEvent",1,[["initMouseEvent","f",1],["getModifierState","f",1],["initNSMouseEvent","f",1],["screenX","g",0],["screenY","g",0],["pageX","g",0],["pageY","g",0],["clientX","g",0],["clientY","g",0],["x","g",0],["y","g",0],["offsetX","g",0],["offsetY","g",0],["ctrlKey","g",false],["shiftKey","g",false],["altKey","g",false],["metaKey","g",false],["button","g",0],["buttons","g",0],["relatedTarget","g",null],["movementX","g",0],["movementY","g",0],["mozPressure","g",0],["mozInputSource","g",0],["MOZ_SOURCE_UNKNOWN","v",0],["MOZ_SOURCE_MOUSE","v",1],["MOZ_SOURCE_PEN","v",2],["MOZ_SOURCE_ERASER","v",3],["MOZ_SOURCE_CURSOR","v",4],["MOZ_SOURCE_TOUCH","v",5],["MOZ_SOURCE_KEYBOARD","v",6]],["MOZ_SOURCE_UNKNOWN","MOZ_SOURCE_MOUSE","MOZ_SOURCE_PEN","MOZ_SOURCE_ERASER","MOZ_SOURCE_CURSOR","MOZ_SOURCE_TOUCH","MOZ_SOURCE_KEYBOARD"]],["DragEvent","MouseEvent",1,[["initDragEvent","f",1],["dataTransfer","g",null]],[]],["ErrorEvent","Event",1,[["message","g",""],["filename","g",""],["lineno","g",0],["colno","g",0],["error","g",["U"]]],[]],["FocusEvent","UIEvent",1,[["relatedTarget","g",null]],[]],["FontFaceSetLoadEvent","Event",1,[["fontfaces","g",["A"]]],[]],["FormDataEvent","Event",1,[["formData","g",["?"]]],[]],["GamepadEvent","Event",1,[["gamepad","g",null]],[]],["HashChangeEvent","Event",1,[["oldURL","g",""],["newURL","g",""]],[]],["IDBVersionChangeEvent","Event",1,[["oldVersion","g",0],["newVersion","g",null]],[]],["InputEvent","UIEvent",1,[["getTargetRanges","f",0],["isComposing","g",false],["inputType","g",""],["data","g",null],["dataTransfer","g",null]],[]],["KeyboardEvent","UIEvent",1,[["getModifierState","f",1],["initKeyboardEvent","f",1],["charCode","g",0],["keyCode","g",0],["altKey","g",false],["ctrlKey","g",false],["shiftKey","g",false],["metaKey","g",false],["location","g",0],["repeat","g",false],["isComposing","g",false],["key","g",""],["code","g",""],["DOM_KEY_LOCATION_STANDARD","v",0],["DOM_KEY_LOCATION_LEFT","v",1],["DOM_KEY_LOCATION_RIGHT","v",2],["DOM_KEY_LOCATION_NUMPAD","v",3],["DOM_VK_CANCEL","v",3],["DOM_VK_HELP","v",6],["DOM_VK_BACK_SPACE","v",8],["DOM_VK_TAB","v",9],["DOM_VK_CLEAR","v",12],["DOM_VK_RETURN","v",13],["DOM_VK_SHIFT","v",16],["DOM_VK_CONTROL","v",17],["DOM_VK_ALT","v",18],["DOM_VK_PAUSE","v",19],["DOM_VK_CAPS_LOCK","v",20],["DOM_VK_KANA","v",21],["DOM_VK_HANGUL","v",21],["DOM_VK_EISU","v",22],["DOM_VK_JUNJA","v",23],["DOM_VK_FINAL","v",24],["DOM_VK_HANJA","v",25],["DOM_VK_KANJI","v",25],["DOM_VK_ESCAPE","v",27],["DOM_VK_CONVERT","v",28],["DOM_VK_NONCONVERT","v",29],["DOM_VK_ACCEPT","v",30],["DOM_VK_MODECHANGE","v",31],["DOM_VK_SPACE","v",32],["DOM_VK_PAGE_UP","v",33],["DOM_VK_PAGE_DOWN","v",34],["DOM_VK_END","v",35],["DOM_VK_HOME","v",36],["DOM_VK_LEFT","v",37],["DOM_VK_UP","v",38],["DOM_VK_RIGHT","v",39],["DOM_VK_DOWN","v",40],["DOM_VK_SELECT","v",41],["DOM_VK_PRINT","v",42],["DOM_VK_EXECUTE","v",43],["DOM_VK_PRINTSCREEN","v",44],["DOM_VK_INSERT","v",45],["DOM_VK_DELETE","v",46],["DOM_VK_0","v",48],["DOM_VK_1","v",49],["DOM_VK_2","v",50],["DOM_VK_3","v",51],["DOM_VK_4","v",52],["DOM_VK_5","v",53],["DOM_VK_6","v",54],["DOM_VK_7","v",55],["DOM_VK_8","v",56],["DOM_VK_9","v",57],["DOM_VK_COLON","v",58],["DOM_VK_SEMICOLON","v",59],["DOM_VK_LESS_THAN","v",60],["DOM_VK_EQUALS","v",61],["DOM_VK_GREATER_THAN","v",62],["DOM_VK_QUESTION_MARK","v",63],["DOM_VK_AT","v",64],["DOM_VK_A","v",65],["DOM_VK_B","v",66],["DOM_VK_C","v",67],["DOM_VK_D","v",68],["DOM_VK_E","v",69],["DOM_VK_F","v",70],["DOM_VK_G","v",71],["DOM_VK_H","v",72],["DOM_VK_I","v",73],["DOM_VK_J","v",74],["DOM_VK_K","v",75],["DOM_VK_L","v",76],["DOM_VK_M","v",77],["DOM_VK_N","v",78],["DOM_VK_O","v",79],["DOM_VK_P","v",80],["DOM_VK_Q","v",81],["DOM_VK_R","v",82],["DOM_VK_S","v",83],["DOM_VK_T","v",84],["DOM_VK_U","v",85],["DOM_VK_V","v",86],["DOM_VK_W","v",87],["DOM_VK_X","v",88],["DOM_VK_Y","v",89],["DOM_VK_Z","v",90],["DOM_VK_WIN","v",91],["DOM_VK_CONTEXT_MENU","v",93],["DOM_VK_SLEEP","v",95],["DOM_VK_NUMPAD0","v",96],["DOM_VK_NUMPAD1","v",97],["DOM_VK_NUMPAD2","v",98],["DOM_VK_NUMPAD3","v",99],["DOM_VK_NUMPAD4","v",100],["DOM_VK_NUMPAD5","v",101],["DOM_VK_NUMPAD6","v",102],["DOM_VK_NUMPAD7","v",103],["DOM_VK_NUMPAD8","v",104],["DOM_VK_NUMPAD9","v",105],["DOM_VK_MULTIPLY","v",106],["DOM_VK_ADD","v",107],["DOM_VK_SEPARATOR","v",108],["DOM_VK_SUBTRACT","v",109],["DOM_VK_DECIMAL","v",110],["DOM_VK_DIVIDE","v",111],["DOM_VK_F1","v",112],["DOM_VK_F2","v",113],["DOM_VK_F3","v",114],["DOM_VK_F4","v",115],["DOM_VK_F5","v",116],["DOM_VK_F6","v",117],["DOM_VK_F7","v",118],["DOM_VK_F8","v",119],["DOM_VK_F9","v",120],["DOM_VK_F10","v",121],["DOM_VK_F11","v",122],["DOM_VK_F12","v",123],["DOM_VK_F13","v",124],["DOM_VK_F14","v",125],["DOM_VK_F15","v",126],["DOM_VK_F16","v",127],["DOM_VK_F17","v",128],["DOM_VK_F18","v",129],["DOM_VK_F19","v",130],["DOM_VK_F20","v",131],["DOM_VK_F21","v",132],["DOM_VK_F22","v",133],["DOM_VK_F23","v",134],["DOM_VK_F24","v",135],["DOM_VK_NUM_LOCK","v",144],["DOM_VK_SCROLL_LOCK","v",145],["DOM_VK_WIN_OEM_FJ_JISHO","v",146],["DOM_VK_WIN_OEM_FJ_MASSHOU","v",147],["DOM_VK_WIN_OEM_FJ_TOUROKU","v",148],["DOM_VK_WIN_OEM_FJ_LOYA","v",149],["DOM_VK_WIN_OEM_FJ_ROYA","v",150],["DOM_VK_CIRCUMFLEX","v",160],["DOM_VK_EXCLAMATION","v",161],["DOM_VK_DOUBLE_QUOTE","v",162],["DOM_VK_HASH","v",163],["DOM_VK_DOLLAR","v",164],["DOM_VK_PERCENT","v",165],["DOM_VK_AMPERSAND","v",166],["DOM_VK_UNDERSCORE","v",167],["DOM_VK_OPEN_PAREN","v",168],["DOM_VK_CLOSE_PAREN","v",169],["DOM_VK_ASTERISK","v",170],["DOM_VK_PLUS","v",171],["DOM_VK_PIPE","v",172],["DOM_VK_HYPHEN_MINUS","v",173],["DOM_VK_OPEN_CURLY_BRACKET","v",174],["DOM_VK_CLOSE_CURLY_BRACKET","v",175],["DOM_VK_TILDE","v",176],["DOM_VK_VOLUME_MUTE","v",181],["DOM_VK_VOLUME_DOWN","v",182],["DOM_VK_VOLUME_UP","v",183],["DOM_VK_COMMA","v",188],["DOM_VK_PERIOD","v",190],["DOM_VK_SLASH","v",191],["DOM_VK_BACK_QUOTE","v",192],["DOM_VK_OPEN_BRACKET","v",219],["DOM_VK_BACK_SLASH","v",220],["DOM_VK_CLOSE_BRACKET","v",221],["DOM_VK_QUOTE","v",222],["DOM_VK_META","v",224],["DOM_VK_ALTGR","v",225],["DOM_VK_WIN_ICO_HELP","v",227],["DOM_VK_WIN_ICO_00","v",228],["DOM_VK_PROCESSKEY","v",229],["DOM_VK_WIN_ICO_CLEAR","v",230],["DOM_VK_WIN_OEM_RESET","v",233],["DOM_VK_WIN_OEM_JUMP","v",234],["DOM_VK_WIN_OEM_PA1","v",235],["DOM_VK_WIN_OEM_PA2","v",236],["DOM_VK_WIN_OEM_PA3","v",237],["DOM_VK_WIN_OEM_WSCTRL","v",238],["DOM_VK_WIN_OEM_CUSEL","v",239],["DOM_VK_WIN_OEM_ATTN","v",240],["DOM_VK_WIN_OEM_FINISH","v",241],["DOM_VK_WIN_OEM_COPY","v",242],["DOM_VK_WIN_OEM_AUTO","v",243],["DOM_VK_WIN_OEM_ENLW","v",244],["DOM_VK_WIN_OEM_BACKTAB","v",245],["DOM_VK_ATTN","v",246],["DOM_VK_CRSEL","v",247],["DOM_VK_EXSEL","v",248],["DOM_VK_EREOF","v",249],["DOM_VK_PLAY","v",250],["DOM_VK_ZOOM","v",251],["DOM_VK_PA1","v",253],["DOM_VK_WIN_OEM_CLEAR","v",254]],["DOM_KEY_LOCATION_STANDARD","DOM_KEY_LOCATION_LEFT","DOM_KEY_LOCATION_RIGHT","DOM_KEY_LOCATION_NUMPAD","DOM_VK_CANCEL","DOM_VK_HELP","DOM_VK_BACK_SPACE","DOM_VK_TAB","DOM_VK_CLEAR","DOM_VK_RETURN","DOM_VK_SHIFT","DOM_VK_CONTROL","DOM_VK_ALT","DOM_VK_PAUSE","DOM_VK_CAPS_LOCK","DOM_VK_KANA","DOM_VK_HANGUL","DOM_VK_EISU","DOM_VK_JUNJA","DOM_VK_FINAL","DOM_VK_HANJA","DOM_VK_KANJI","DOM_VK_ESCAPE","DOM_VK_CONVERT","DOM_VK_NONCONVERT","DOM_VK_ACCEPT","DOM_VK_MODECHANGE","DOM_VK_SPACE","DOM_VK_PAGE_UP","DOM_VK_PAGE_DOWN","DOM_VK_END","DOM_VK_HOME","DOM_VK_LEFT","DOM_VK_UP","DOM_VK_RIGHT","DOM_VK_DOWN","DOM_VK_SELECT","DOM_VK_PRINT","DOM_VK_EXECUTE","DOM_VK_PRINTSCREEN","DOM_VK_INSERT","DOM_VK_DELETE","DOM_VK_0","DOM_VK_1","DOM_VK_2","DOM_VK_3","DOM_VK_4","DOM_VK_5","DOM_VK_6","DOM_VK_7","DOM_VK_8","DOM_VK_9","DOM_VK_COLON","DOM_VK_SEMICOLON","DOM_VK_LESS_THAN","DOM_VK_EQUALS","DOM_VK_GREATER_THAN","DOM_VK_QUESTION_MARK","DOM_VK_AT","DOM_VK_A","DOM_VK_B","DOM_VK_C","DOM_VK_D","DOM_VK_E","DOM_VK_F","DOM_VK_G","DOM_VK_H","DOM_VK_I","DOM_VK_J","DOM_VK_K","DOM_VK_L","DOM_VK_M","DOM_VK_N","DOM_VK_O","DOM_VK_P","DOM_VK_Q","DOM_VK_R","DOM_VK_S","DOM_VK_T","DOM_VK_U","DOM_VK_V","DOM_VK_W","DOM_VK_X","DOM_VK_Y","DOM_VK_Z","DOM_VK_WIN","DOM_VK_CONTEXT_MENU","DOM_VK_SLEEP","DOM_VK_NUMPAD0","DOM_VK_NUMPAD1","DOM_VK_NUMPAD2","DOM_VK_NUMPAD3","DOM_VK_NUMPAD4","DOM_VK_NUMPAD5","DOM_VK_NUMPAD6","DOM_VK_NUMPAD7","DOM_VK_NUMPAD8","DOM_VK_NUMPAD9","DOM_VK_MULTIPLY","DOM_VK_ADD","DOM_VK_SEPARATOR","DOM_VK_SUBTRACT","DOM_VK_DECIMAL","DOM_VK_DIVIDE","DOM_VK_F1","DOM_VK_F2","DOM_VK_F3","DOM_VK_F4","DOM_VK_F5","DOM_VK_F6","DOM_VK_F7","DOM_VK_F8","DOM_VK_F9","DOM_VK_F10","DOM_VK_F11","DOM_VK_F12","DOM_VK_F13","DOM_VK_F14","DOM_VK_F15","DOM_VK_F16","DOM_VK_F17","DOM_VK_F18","DOM_VK_F19","DOM_VK_F20","DOM_VK_F21","DOM_VK_F22","DOM_VK_F23","DOM_VK_F24","DOM_VK_NUM_LOCK","DOM_VK_SCROLL_LOCK","DOM_VK_WIN_OEM_FJ_JISHO","DOM_VK_WIN_OEM_FJ_MASSHOU","DOM_VK_WIN_OEM_FJ_TOUROKU","DOM_VK_WIN_OEM_FJ_LOYA","DOM_VK_WIN_OEM_FJ_ROYA","DOM_VK_CIRCUMFLEX","DOM_VK_EXCLAMATION","DOM_VK_DOUBLE_QUOTE","DOM_VK_HASH","DOM_VK_DOLLAR","DOM_VK_PERCENT","DOM_VK_AMPERSAND","DOM_VK_UNDERSCORE","DOM_VK_OPEN_PAREN","DOM_VK_CLOSE_PAREN","DOM_VK_ASTERISK","DOM_VK_PLUS","DOM_VK_PIPE","DOM_VK_HYPHEN_MINUS","DOM_VK_OPEN_CURLY_BRACKET","DOM_VK_CLOSE_CURLY_BRACKET","DOM_VK_TILDE","DOM_VK_VOLUME_MUTE","DOM_VK_VOLUME_DOWN","DOM_VK_VOLUME_UP","DOM_VK_COMMA","DOM_VK_PERIOD","DOM_VK_SLASH","DOM_VK_BACK_QUOTE","DOM_VK_OPEN_BRACKET","DOM_VK_BACK_SLASH","DOM_VK_CLOSE_BRACKET","DOM_VK_QUOTE","DOM_VK_META","DOM_VK_ALTGR","DOM_VK_WIN_ICO_HELP","DOM_VK_WIN_ICO_00","DOM_VK_PROCESSKEY","DOM_VK_WIN_ICO_CLEAR","DOM_VK_WIN_OEM_RESET","DOM_VK_WIN_OEM_JUMP","DOM_VK_WIN_OEM_PA1","DOM_VK_WIN_OEM_PA2","DOM_VK_WIN_OEM_PA3","DOM_VK_WIN_OEM_WSCTRL","DOM_VK_WIN_OEM_CUSEL","DOM_VK_WIN_OEM_ATTN","DOM_VK_WIN_OEM_FINISH","DOM_VK_WIN_OEM_COPY","DOM_VK_WIN_OEM_AUTO","DOM_VK_WIN_OEM_ENLW","DOM_VK_WIN_OEM_BACKTAB","DOM_VK_ATTN","DOM_VK_CRSEL","DOM_VK_EXSEL","DOM_VK_EREOF","DOM_VK_PLAY","DOM_VK_ZOOM","DOM_VK_PA1","DOM_VK_WIN_OEM_CLEAR"]],["MIDIConnectionEvent","Event",1,[["port","g",null]],[]],["MIDIMessageEvent","Event",1,[["data","g",["O"]]],[]],["MediaEncryptedEvent","Event",1,[["initDataType","g",""],["initData","g",null]],[]],["MediaKeyMessageEvent","Event",2,[["messageType","g",["?"]],["message","g",["?"]]],[]],["MediaQueryListEvent","Event",1,[["media","g",""],["matches","g",false]],[]],["MediaRecorderErrorEvent","Event",2,[["error","g",["?"]]],[]],["MediaStreamEvent","Event",1,[["stream","g",null]],[]],["MediaStreamTrackEvent","Event",2,[["track","g",["?"]]],[]],["MessageEvent","Event",1,[["initMessageEvent","f",1],["data","g",null],["origin","g",""],["lastEventId","g",""],["source","g",null],["ports","g",["A"]]],[]],["MouseScrollEvent","MouseEvent",0,[["initMouseScrollEvent","f",1],["axis","g",["?"]],["HORIZONTAL_AXIS","v",1],["VERTICAL_AXIS","v",2]],["HORIZONTAL_AXIS","VERTICAL_AXIS"]],["NavigateEvent","Event",2,[["intercept","f",0],["scroll","f",0],["navigationType","g",["?"]],["destination","g",["?"]],["canIntercept","g",["?"]],["userInitiated","g",["?"]],["hashChange","g",["?"]],["signal","g",["?"]],["formData","g",["?"]],["downloadRequest","g",["?"]],["info","g",["?"]],["hasUAVisualTransition","g",["?"]],["sourceElement","g",["?"]]],[]],["NavigationCurrentEntryChangeEvent","Event",2,[["navigationType","g",["?"]],["from","g",["?"]]],[]],["OfflineAudioCompletionEvent","Event",2,[["renderedBuffer","g",["?"]]],[]],["PageRevealEvent","Event",1,[["viewTransition","g",null]],[]],["PageSwapEvent","Event",1,[["activation","g",null],["viewTransition","g",null]],[]],["PageTransitionEvent","Event",1,[["persisted","g",false]],[]],["PictureInPictureEvent","Event",2,[["pictureInPictureWindow","g",["?"]]],[]],["PointerEvent","MouseEvent",1,[["getCoalescedEvents","f",0],["getPredictedEvents","f",0],["pointerId","g",0],["width","g",1],["height","g",1],["pressure","g",0],["tangentialPressure","g",0],["tiltX","g",0],["tiltY","g",0],["twist","g",0],["altitudeAngle","g",1.5707963267948966],["azimuthAngle","g",0],["pointerType","g",""],["isPrimary","g",false],["persistentDeviceId","g",0]],[]],["PopStateEvent","Event",1,[["state","g",null],["hasUAVisualTransition","g",false]],[]],["PopupBlockedEvent","Event",1,[["requestingWindow","g",null],["popupWindowURI","g",null],["popupWindowName","g",""],["popupWindowFeatures","g",""]],[]],["ProgressEvent","Event",1,[["lengthComputable","g",false],["loaded","g",0],["total","g",0]],[]],["PromiseRejectionEvent","Event",2,[["promise","g",["?"]],["reason","g",["?"]]],[]],["RTCDTMFToneChangeEvent","Event",1,[["tone","g",""]],[]],["RTCDataChannelEvent","Event",2,[["channel","g",["?"]]],[]],["RTCErrorEvent","Event",2,[["error","g",["?"]]],[]],["RTCPeerConnectionIceErrorEvent","Event",2,[["address","g",["?"]],["port","g",["?"]],["url","g",["?"]],["errorCode","g",["?"]],["errorText","g",["?"]]],[]],["RTCPeerConnectionIceEvent","Event",1,[["candidate","g",null]],[]],["RTCTrackEvent","Event",2,[["receiver","g",["?"]],["track","g",["?"]],["streams","g",["?"]],["transceiver","g",["?"]]],[]],["ScrollAreaEvent","UIEvent",0,[["initScrollAreaEvent","f",1],["x","g",["?"]],["y","g",["?"]],["width","g",["?"]],["height","g",["?"]]],[]],["SecurityPolicyViolationEvent","Event",1,[["documentURI","g",""],["referrer","g",""],["blockedURI","g",""],["violatedDirective","g",""],["effectiveDirective","g",""],["originalPolicy","g",""],["sourceFile","g",""],["sample","g",""],["disposition","g","enforce"],["statusCode","g",0],["lineNumber","g",0],["columnNumber","g",0]],[]],["SpeechRecognitionErrorEvent","Event",2,[["error","g",["?"]],["message","g",["?"]]],[]],["SpeechRecognitionEvent","Event",2,[["resultIndex","g",["?"]],["results","g",["?"]],["interpretation","g",["?"]],["emma","g",["?"]]],[]],["SpeechSynthesisEvent","Event",2,[["utterance","g",["?"]],["charIndex","g",["?"]],["charLength","g",["?"]],["elapsedTime","g",["?"]],["name","g",["?"]]],[]],["SpeechSynthesisErrorEvent","SpeechSynthesisEvent",2,[["error","g",["?"]]],[]],["StorageEvent","Event",1,[["initStorageEvent","f",1],["key","g",null],["oldValue","g",null],["newValue","g",null],["url","g",""],["storageArea","g",null]],[]],["SubmitEvent","Event",1,[["submitter","g",null]],[]],["TaskPriorityChangeEvent","Event",2,[["previousPriority","g",["?"]]],[]],["TextEvent","UIEvent",0,[["initTextEvent","f",1],["data","g",["?"]]],[]],["TimeEvent","Event",0,[["initTimeEvent","f",1],["detail","g",["?"]],["view","g",["?"]]],[]],["ToggleEvent","Event",1,[["oldState","g",""],["newState","g",""],["source","g",null]],[]],["TrackEvent","Event",1,[["track","g",null]],[]],["TransitionEvent","Event",1,[["propertyName","g",""],["elapsedTime","g",0],["pseudoElement","g",""],["animation","g",null]],[]],["WebGLContextEvent","Event",1,[["statusMessage","g",""]],[]],["WheelEvent","MouseEvent",1,[["wheelDeltaX","g",0],["wheelDeltaY","g",0],["wheelDelta","g",0],["deltaX","g",0],["deltaY","g",0],["deltaZ","g",0],["deltaMode","g",0],["DOM_DELTA_PIXEL","v",0],["DOM_DELTA_LINE","v",1],["DOM_DELTA_PAGE","v",2]],["DOM_DELTA_PIXEL","DOM_DELTA_LINE","DOM_DELTA_PAGE"]]];
+  const CREATE_EVENT = {"beforeunloadevent":"BeforeUnloadEvent","compositionevent":"CompositionEvent","customevent":"CustomEvent","devicemotionevent":"DeviceMotionEvent","deviceorientationevent":"DeviceOrientationEvent","dragevent":"DragEvent","event":"Event","events":"Event","focusevent":"FocusEvent","hashchangeevent":"HashChangeEvent","htmlevents":"Event","keyboardevent":"KeyboardEvent","messageevent":"MessageEvent","mouseevent":"MouseEvent","mouseevents":"MouseEvent","storageevent":"StorageEvent","svgevents":"Event","textevent":"TextEvent","uievent":"UIEvent","uievents":"UIEvent"};
+  // Events. State lives in hidden own properties (__rc_*, which no key
+  // listing shows); pages see what Firefox shows: an own isTrusted and
+  // everything else as prototype members.
+  const EVENTS = {};
+  const EVENT_SPEC = new Map();
+  const EVENT_PROTO = new WeakMap();
+  let EVENT_INTERNAL = false; // set while the browser makes an event a page can't construct
+  const evFail = (what, iface) => new TypeError("'" + what + "' called on an object that does not implement interface " + iface + ".");
+  const evIs = (o, iface) => {
+    if (o === null || typeof o !== "object" || !Object.prototype.hasOwnProperty.call(o, "__rc_k")) return false;
+    for (let n = o.__rc_k; n; n = EVENT_SPEC.get(n).parent) if (n === iface) return true;
+    return false;
+  };
+  const isTrustedGetter = { get isTrusted() { if (!evIs(this, "Event")) throw evFail("get isTrusted", "Event"); return this.__rc_trusted; } };
+  const IS_TRUSTED = Object.getOwnPropertyDescriptor(isTrustedGetter, "isTrusted").get;
+  const evDict = (o) => o.__rc_d;
+  function evInitBase(e, type, bubbles, cancelable) {
+    if (e.__rc_disp) return false;
+    e.__rc_init = true; e.__rc_stop = false; e.__rc_stopNow = false; e.__rc_dp = false; e.__rc_trusted = false; e.__rc_target = null;
+    e.__rc_type = String(type); e.__rc_bubbles = !!bubbles; e.__rc_cancelable = !!cancelable;
+    return true;
+  }
+  // Coerces an init-dictionary value like the member's Firefox default.
+  function evCoerce(def, v) {
+    if (typeof def === "number") return Number(v);
+    if (typeof def === "boolean") return !!v;
+    if (typeof def === "string") return String(v);
+    return v === undefined ? null : v;
+  }
+  function evDefault(e, k, def) {
+    if (Array.isArray(def)) {
+      if (def[0] === "W") return e.__rc_trusted ? G : null;
+      if (def[0] === "A") { const a = Object.freeze([]); evDict(e)[k] = a; return a; }
+      if (def[0] === "U") return undefined;
+      return null;
     }
-    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
-    stopPropagation() { this.__rc_stop = true; }
-    stopImmediatePropagation() { this.__rc_stop = true; this.__rc_stopNow = true; }
-    composedPath() { const p = []; let n = this.target; while (n) { p.push(n); n = n.parentNode || (n === G.document ? G : null); } return p; }
-    get returnValue() { return !this.defaultPrevented; }
-    set returnValue(v) { if (!v) this.preventDefault(); }
-    get srcElement() { return this.target; }
+    return def;
   }
-  Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3;
-  class CustomEvent extends Event { constructor(t, i) { super(t, i); this.detail = i && i.detail !== undefined ? i.detail : null; } }
-  class UIEvent extends Event { constructor(t, i) { super(t, i); this.view = G; this.detail = (i && i.detail) || 0; } }
-  class MouseEvent extends UIEvent {
-    constructor(t, i) {
-      super(t, i); i = i || {};
-      this.clientX = i.clientX || 0; this.clientY = i.clientY || 0;
-      this.pageX = this.clientX + G.scrollX; this.pageY = this.clientY + G.scrollY;
-      this.screenX = this.clientX; this.screenY = this.clientY;
-      this.offsetX = 0; this.offsetY = 0; this.x = this.clientX; this.y = this.clientY;
-      this.button = i.button || 0; this.buttons = i.buttons || 0;
-      this.ctrlKey = !!i.ctrlKey; this.shiftKey = !!i.shiftKey; this.altKey = !!i.altKey; this.metaKey = !!i.metaKey;
-      this.relatedTarget = i.relatedTarget || null;
+  // Members whose value is derived rather than stored.
+  const EVENT_COMPUTED = {
+    type: e => e.__rc_type, target: e => e.__rc_target, srcElement: e => e.__rc_target,
+    currentTarget: e => e.__rc_ct, eventPhase: e => e.__rc_phase, bubbles: e => e.__rc_bubbles,
+    cancelable: e => e.__rc_cancelable, returnValue: e => !e.__rc_dp, defaultPrevented: e => e.__rc_dp,
+    composed: e => e.__rc_composed, timeStamp: e => e.__rc_ts, cancelBubble: e => e.__rc_stop,
+    originalTarget: e => e.__rc_target, explicitOriginalTarget: e => e.__rc_target,
+    x: e => evGet(e, "clientX"), y: e => evGet(e, "clientY"),
+    pageX: e => "pageX" in evDict(e) ? evDict(e).pageX : evGet(e, "clientX") + (e.__rc_trusted ? G.scrollX : 0),
+    pageY: e => "pageY" in evDict(e) ? evDict(e).pageY : evGet(e, "clientY") + (e.__rc_trusted ? G.scrollY : 0),
+    offsetX: e => evOffset(e, "clientX", "left"), offsetY: e => evOffset(e, "clientY", "top"),
+    which: e => {
+      const d = evDict(e);
+      if (evIs(e, "MouseEvent")) return evGet(e, "button") + 1;
+      if ("which" in d) return d.which;
+      if (evIs(e, "KeyboardEvent") && e.__rc_trusted) return e.__rc_type === "keypress" ? (evGet(e, "charCode") || evGet(e, "keyCode")) : evGet(e, "keyCode");
+      return 0;
+    },
+  };
+  function evOffset(e, k, side) {
+    const d = evDict(e);
+    if (("offset" + k.slice(-1)) in d) return d["offset" + k.slice(-1)];
+    const c = evGet(e, k), t = e.__rc_target;
+    if (t && t.getBoundingClientRect) { try { return c - t.getBoundingClientRect()[side]; } catch (err) {} }
+    return c;
+  }
+  function evGet(e, k) {
+    const d = evDict(e);
+    if (k in d) return d[k];
+    const def = EVENT_SPEC.get(e.__rc_k).defaults.get(k);
+    return evDefault(e, k, def);
+  }
+  const EVENT_SETTERS = {
+    returnValue(e, v) { if (!v && e.__rc_cancelable) e.__rc_dp = true; },
+    cancelBubble(e, v) { if (v) e.__rc_stop = true; },
+  };
+  // init*Event(type, bubbles, cancelable, ...rest): names of the rest.
+  const EVENT_INITS = {
+    initUIEvent: ["view", "detail"],
+    initMouseEvent: ["view", "detail", "screenX", "screenY", "clientX", "clientY", "ctrlKey", "altKey", "shiftKey", "metaKey", "button", "relatedTarget"],
+    initNSMouseEvent: ["view", "detail", "screenX", "screenY", "clientX", "clientY", "ctrlKey", "altKey", "shiftKey", "metaKey", "button", "relatedTarget", "mozPressure", "mozInputSource"],
+    initKeyboardEvent: ["view", "key", "location", "ctrlKey", "altKey", "shiftKey", "metaKey"],
+    initKeyEvent: ["view", "ctrlKey", "altKey", "shiftKey", "metaKey", "keyCode", "charCode"],
+    initCustomEvent: ["detail"],
+    initMessageEvent: ["data", "origin", "lastEventId", "source", "ports"],
+    initCompositionEvent: ["view", "data", "locale"],
+    initTextEvent: ["view", "data"],
+    initStorageEvent: ["key", "oldValue", "newValue", "url", "storageArea"],
+    initDragEvent: ["view", "detail", "screenX", "screenY", "clientX", "clientY", "ctrlKey", "altKey", "shiftKey", "metaKey", "button", "relatedTarget", "dataTransfer"],
+    initHashChangeEvent: ["oldURL", "newURL"],
+    initPopupBlockedEvent: ["requestingWindow", "popupWindowURI", "popupWindowFeatures", "popupWindowName"],
+  };
+  const MODIFIERS = { Alt: "altKey", Control: "ctrlKey", Shift: "shiftKey", Meta: "metaKey" };
+  const EVENT_METHODS = {
+    composedPath() { return this.__rc_path ? this.__rc_path.slice() : []; },
+    stopPropagation() { this.__rc_stop = true; },
+    stopImmediatePropagation() { this.__rc_stop = true; this.__rc_stopNow = true; },
+    preventDefault() { if (this.__rc_cancelable && !this.__rc_passive) this.__rc_dp = true; },
+    initEvent(type, bubbles, cancelable) {
+      if (arguments.length < 1) throw new TypeError("Event.initEvent: At least 1 argument required, but only 0 passed");
+      evInitBase(this, type, bubbles, cancelable);
+    },
+    getModifierState(k) { const p = MODIFIERS[String(k)]; return p ? !!evGet(this, p) : false; },
+    getCoalescedEvents() { return []; },
+    getPredictedEvents() { return []; },
+  };
+  for (const [name, parent, ctorArgs, members, statics] of EVENT_TABLE) {
+    const spec = { name, parent: parent || null, ctorArgs, defaults: new Map(parent ? EVENT_SPEC.get(parent).defaults : []), members };
+    for (const [k, kind, x] of members) if (kind === "g" || kind === "gs") spec.defaults.set(k, x);
+    EVENT_SPEC.set(name, spec);
+    const Parent = parent ? EVENTS[parent] : null;
+    let C;
+    if (!Parent) {
+      C = class Event {
+        constructor(type, init) {
+          // The nearest browser-made class (pages may subclass).
+          let k = null;
+          for (let p = new.target.prototype; p && !k; p = Object.getPrototypeOf(p)) k = EVENT_PROTO.get(p) || null;
+          const s = EVENT_SPEC.get(k);
+          if (!EVENT_INTERNAL) {
+            if (s.ctorArgs === 0) throw new TypeError("Illegal constructor.");
+            if (arguments.length < s.ctorArgs)
+              throw new TypeError(k + " constructor: At least " + s.ctorArgs + " argument" + (s.ctorArgs > 1 ? "s" : "") + " required, but only " + arguments.length + " passed");
+          }
+          if (init !== undefined && init !== null && typeof init !== "object" && typeof init !== "function")
+            throw new TypeError(k + " constructor: Value can't be converted to a dictionary.");
+          Object.defineProperty(this, "isTrusted", { get: IS_TRUSTED, enumerable: true, configurable: false });
+          this.__rc_k = k;
+          this.__rc_d = {};
+          this.__rc_ct = null; this.__rc_phase = 0; this.__rc_disp = false; this.__rc_path = null; this.__rc_passive = false;
+          this.__rc_ts = H.now();
+          init = init || {};
+          evInitBase(this, type === undefined && EVENT_INTERNAL ? "" : type, init.bubbles, init.cancelable);
+          this.__rc_composed = !!init.composed;
+          if (EVENT_INTERNAL && type === undefined) this.__rc_init = false;
+          // Members of the class chain that the init dictionary sets.
+          for (let n = k; n !== "Event"; n = EVENT_SPEC.get(n).parent) {
+            for (const [m, kind, def] of EVENT_SPEC.get(n).members) {
+              if ((kind === "g" || kind === "gs") && !(m in EVENT_COMPUTED && m !== "which") && init[m] !== undefined) this.__rc_d[m] = evCoerce(def, init[m]);
+            }
+          }
+          if (init.pageX !== undefined) this.__rc_d.pageX = Number(init.pageX);
+          if (init.pageY !== undefined) this.__rc_d.pageY = Number(init.pageY);
+          if (init.offsetX !== undefined) this.__rc_d.offsetX = Number(init.offsetX);
+          if (init.offsetY !== undefined) this.__rc_d.offsetY = Number(init.offsetY);
+        }
+      };
+    } else {
+      C = { [name]: class extends Parent {} }[name];
     }
-    getModifierState(k) { return k === "Control" ? this.ctrlKey : k === "Shift" ? this.shiftKey : k === "Alt" ? this.altKey : false; }
+    Object.defineProperty(C, "name", { value: name, configurable: true });
+    Object.defineProperty(C, "length", { value: ctorArgs === 0 ? 0 : Math.max(1, ctorArgs), configurable: true });
+    const P = C.prototype;
+    delete P.constructor;
+    for (const [k, kind, x] of members) {
+      if (kind === "v") { Object.defineProperty(P, k, { value: x, enumerable: true }); continue; }
+      if (kind === "f") {
+        let f = EVENT_METHODS[k];
+        if (!f && EVENT_INITS[k]) {
+          const names = EVENT_INITS[k];
+          f = function (type, bubbles, cancelable, ...rest) {
+            if (!evIs(this, name)) throw evFail(k, name);
+            if (arguments.length < 1) throw new TypeError(name + "." + k + ": At least 1 argument required, but only 0 passed");
+            if (!evInitBase(this, type, bubbles, cancelable)) return;
+            const s = EVENT_SPEC.get(this.__rc_k).defaults;
+            names.forEach((m, i) => { if (s.has(m)) this.__rc_d[m] = evCoerce(s.get(m), rest[i] === undefined && typeof s.get(m) !== "object" ? s.get(m) : rest[i]); });
+          };
+        }
+        const impl = f || function () {};
+        const g = { [k](...a) { if (!evIs(this, name)) throw evFail(k, name); return impl.apply(this, a); } }[k];
+        Object.defineProperty(g, "length", { value: x, configurable: true });
+        Object.defineProperty(P, k, { value: g, writable: true, enumerable: true, configurable: true });
+        continue;
+      }
+      const get = { get [k]() { if (!evIs(this, name)) throw evFail("get " + k, name); return k in EVENT_COMPUTED ? EVENT_COMPUTED[k](this) : evGet(this, k); } };
+      const d = { get: Object.getOwnPropertyDescriptor(get, k).get, enumerable: true, configurable: true };
+      if (kind === "gs") {
+        const set = { set [k](v) { if (!evIs(this, name)) throw evFail("set " + k, name); if (EVENT_SETTERS[k]) EVENT_SETTERS[k](this, v); else this.__rc_d[k] = v; } };
+        d.set = Object.getOwnPropertyDescriptor(set, k).set;
+      }
+      Object.defineProperty(P, k, d);
+    }
+    Object.defineProperty(P, "constructor", { value: C, writable: true, enumerable: false, configurable: true });
+    for (const k of statics) { const m = members.find(x => x[0] === k); if (m) Object.defineProperty(C, k, { value: m[2], enumerable: true }); }
+    EVENT_PROTO.set(P, name);
+    EVENTS[name] = C;
   }
-  class PointerEvent extends MouseEvent { constructor(t, i) { super(t, i); this.pointerId = 1; this.pointerType = "mouse"; this.isPrimary = true; } }
-  class KeyboardEvent extends UIEvent {
-    constructor(t, i) { super(t, i); i = i || {}; this.key = i.key || ""; this.code = i.code || ""; this.ctrlKey = !!i.ctrlKey; this.shiftKey = !!i.shiftKey; this.altKey = !!i.altKey; this.metaKey = !!i.metaKey; this.repeat = !!i.repeat; this.keyCode = i.keyCode || 0; this.which = this.keyCode; }
-    getModifierState() { return false; }
+  // An event the page cannot construct itself (createEvent, BeforeUnloadEvent).
+  function makeEvent(name, type, init) {
+    EVENT_INTERNAL = true;
+    try { return new EVENTS[name](type, init); } finally { EVENT_INTERNAL = false; }
   }
-  class FocusEvent extends UIEvent { constructor(t, i) { super(t, i); this.relatedTarget = (i && i.relatedTarget) || null; } }
-  class InputEvent extends UIEvent { constructor(t, i) { super(t, i); this.data = (i && i.data) || null; this.inputType = (i && i.inputType) || ""; } }
-  class ErrorEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.message = i.message || ""; this.error = i.error || null; this.filename = i.filename || ""; } }
-  class MessageEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.data = i.data; this.origin = i.origin || ""; this.source = i.source || null; } }
-  class PopStateEvent extends Event { constructor(t, i) { super(t, i); this.state = i ? i.state : null; } }
-  class ProgressEvent extends Event { constructor(t, i) { super(t, i); i = i || {}; this.loaded = i.loaded || 0; this.total = i.total || 0; this.lengthComputable = !!i.lengthComputable; } }
+  const { Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, MessageEvent,
+    PopStateEvent, ProgressEvent, HashChangeEvent, PageTransitionEvent, StorageEvent, PromiseRejectionEvent, WheelEvent } = EVENTS;
 
   const LISTENERS = new WeakMap();
   function focusTo(el) {
@@ -96,23 +241,34 @@
     }
     dispatchEvent(ev) {
       if (recv(this) !== this) return EventTarget.prototype.dispatchEvent.call(G, ev);
-      ev.target = this;
+      if (!evIs(ev, "Event")) throw new TypeError("EventTarget.dispatchEvent: Argument 1 does not implement interface Event.");
+      if (ev.__rc_disp || !ev.__rc_init) throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
+      ev.__rc_disp = true;
+      ev.__rc_stop = false; ev.__rc_stopNow = false;
+      ev.__rc_target = this;
       const path = [];
       const up = x => x.parentNode || (x === G.document ? G : EVENT_PARENT.get(x) || null);
       let n = up(this);
       while (n) { path.push(n); n = up(n); }
-      ev.eventPhase = 1;
+      ev.__rc_path = [this, ...path];
+      ev.__rc_phase = 1;
       for (let i = path.length - 1; i >= 0 && !ev.__rc_stop; i--) invoke(path[i], ev, true);
-      ev.eventPhase = 2;
+      ev.__rc_phase = 2;
       if (!ev.__rc_stop) invoke(this, ev, true, true);
       if (!ev.__rc_stop) invoke(this, ev, false, true);
-      if (ev.bubbles) { ev.eventPhase = 3; for (let i = 0; i < path.length && !ev.__rc_stop; i++) invoke(path[i], ev, false); }
-      ev.eventPhase = 0; ev.currentTarget = null;
+      if (ev.__rc_bubbles) { ev.__rc_phase = 3; for (let i = 0; i < path.length && !ev.__rc_stop; i++) invoke(path[i], ev, false); }
+      ev.__rc_phase = 0; ev.__rc_ct = null; ev.__rc_path = null; ev.__rc_disp = false;
       return !ev.defaultPrevented;
     }
   }
+  let CURRENT_EVENT;
   function invoke(target, ev, capture, atTarget) {
-    ev.currentTarget = target;
+    ev.__rc_ct = target;
+    const outer = CURRENT_EVENT;
+    CURRENT_EVENT = ev;
+    try { invokeListeners(target, ev, capture, atTarget); } finally { CURRENT_EVENT = outer; }
+  }
+  function invokeListeners(target, ev, capture, atTarget) {
     const m = LISTENERS.get(target);
     const l = m && m.get(ev.type);
     if (l) {
@@ -533,7 +689,7 @@
     if (IMG_FIRED.get(el) === src) return;
     IMG_FIRED.set(el, src);
     const ev = new Event(ok ? "load" : "error");
-    ev.isTrusted = true;
+    ev.__rc_trusted = true;
     el.dispatchEvent(ev);
   }
   H.hookImageDone = function (ids, ok) { for (const id of ids) { const el = wrap(id); if (el) imgEvent(el, ok); } };
@@ -1206,7 +1362,15 @@
     createTextNode(s) { return wrap(H.createText(String(s))); }
     createComment(s) { return wrap(H.createComment(String(s))); }
     createDocumentFragment() { return wrap(H.createFragment()); }
-    createEvent(t) { const e = new Event(""); e.initEvent = function (type, b, c) { this.type = type; this.bubbles = !!b; this.cancelable = !!c; }; e.initCustomEvent = function (type, b, c, d) { this.initEvent(type, b, c); this.detail = d; }; return e; }
+    createEvent(t) {
+      if (arguments.length < 1) throw new TypeError("Document.createEvent: At least 1 argument required, but only 0 passed");
+      const n = CREATE_EVENT[String(t).toLowerCase()];
+      if (!n) throw new DOMException("Operation is not supported", "NotSupportedError");
+      const e = makeEvent(n);
+      e.__rc_trusted = false;
+      if (evIs(e, "UIEvent")) e.__rc_d.view = G;
+      return e;
+    }
     createRange() { return { setStart() {}, setEnd() {}, selectNodeContents() {}, collapse() {}, getBoundingClientRect: () => new DOMRect(), getClientRects: () => [], createContextualFragment: (h) => { const t = this.createElement("template"); t.innerHTML = h; return t.content; } }; }
     createTreeWalker(root) { const all = [root, ...root.querySelectorAll("*")]; let i = 0; return { currentNode: root, nextNode() { i++; this.currentNode = all[i] || null; return this.currentNode; } }; }
     createNodeIterator(root) { return this.createTreeWalker(root); }
@@ -1391,7 +1555,7 @@
     else if (/^key/.test(type)) ev = new KeyboardEvent(type, init);
     else if (/^(focus|blur)/.test(type)) ev = new FocusEvent(type, init);
     else ev = new Event(type, init);
-    ev.isTrusted = true;
+    ev.__rc_trusted = true;
     if (/^(click|mousedown|mouseup|pointerdown|pointerup|keydown|keyup|touchend)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
     // navigation timing
     if (type === "DOMContentLoaded" && target === 0) {
@@ -2050,17 +2214,8 @@
     IDBCursor: class IDBCursor { constructor() { illegal(); } },
     IDBKeyRange: class IDBKeyRange { constructor() { illegal(); } },
     DOMStringList: class DOMStringList { constructor() { illegal(); } },
-    IDBVersionChangeEvent: class IDBVersionChangeEvent extends Event {
-      constructor(type, init) {
-        if (arguments.length < 1) throw new TypeError("IDBVersionChangeEvent constructor: At least 1 argument required, but only 0 passed");
-        super(type, init);
-        IDB_EVENT.set(this, [init && init.oldVersion !== undefined ? +init.oldVersion : 0, init && init.newVersion != null ? +init.newVersion : null]);
-      }
-      get oldVersion() { return IDB_EVENT.get(this)[0]; }
-      get newVersion() { return IDB_EVENT.get(this)[1]; }
-    },
+    IDBVersionChangeEvent: EVENTS.IDBVersionChangeEvent,
   };
-  const IDB_EVENT = new WeakMap();
   IDB_SHELLS.IDBOpenDBRequest = class IDBOpenDBRequest extends IDB_SHELLS.IDBRequest { constructor() { illegal(); super(); } };
   IDB_SHELLS.IDBCursorWithValue = class IDBCursorWithValue extends IDB_SHELLS.IDBCursor { constructor() { illegal(); super(); } };
   let IDB = null;
@@ -2201,8 +2356,7 @@
     document, location, history, navigator, screen, performance, crypto, CSS, console: consoleImpl,
     localStorage: storageProxy("local"), sessionStorage: storageProxy("session"),
     customElements, visualViewport: null, name: "", closed: false, status: "", origin: "",
-    Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, ErrorEvent, MessageEvent,
-    PopStateEvent, ProgressEvent, WheelEvent: MouseEvent, TouchEvent: UIEvent, AnimationEvent: Event, TransitionEvent: Event, HashChangeEvent: Event, PageTransitionEvent: Event, SubmitEvent: Event, StorageEvent: Event, PromiseRejectionEvent: Event, ClipboardEvent: Event, DragEvent: MouseEvent, CompositionEvent: UIEvent, SecurityPolicyViolationEvent: Event,
+    ...EVENTS,
     EventTarget, Node, Element, HTMLElement, SVGElement, SVGSVGElement: SVGElement, Text, Comment, CharacterData, DocumentFragment, Document, HTMLDocument: Document, ShadowRoot: DocumentFragment, Attr, NamedNodeMap, NodeList, HTMLCollection: NodeList, DOMTokenList,
     CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly: DOMRect, DOMException,
     HTMLAnchorElement, HTMLImageElement, HTMLScriptElement, HTMLLinkElement, HTMLStyleElement, HTMLTemplateElement, HTMLInputElement,
@@ -2282,6 +2436,65 @@
       }
     }
   }
+
+  // Firefox's shapes for the window's own properties that are not plain
+  // non-enumerable values (getter/Setter, enumerable, configurable, writable).
+  const WINDOW_SHAPES = "undefined:V,NaN:V,Infinity:V,close:Vecw,stop:Vecw,focus:Vecw,blur:Vecw,open:Vecw,alert:Vecw,confirm:Vecw,prompt:Vecw,print:Vecw,postMessage:Vecw,captureEvents:Vecw,releaseEvents:Vecw,getSelection:Vecw,getComputedStyle:Vecw,matchMedia:Vecw,moveTo:Vecw,moveBy:Vecw,resizeTo:Vecw,resizeBy:Vecw,scroll:Vecw,scrollTo:Vecw,scrollBy:Vecw,getDefaultComputedStyle:Vecw,scrollByLines:Vecw,scrollByPages:Vecw,updateCommands:Vecw,find:Vecw,dump:Vecw,setResizable:Vecw,requestIdleCallback:Vecw,cancelIdleCallback:Vecw,requestAnimationFrame:Vecw,cancelAnimationFrame:Vecw,reportError:Vecw,btoa:Vecw,atob:Vecw,setTimeout:Vecw,clearTimeout:Vecw,setInterval:Vecw,clearInterval:Vecw,queueMicrotask:Vecw,createImageBitmap:Vecw,structuredClone:Vecw,fetch:Vecw,self:GSec,name:GSec,history:Gec,navigation:GSec,customElements:Gec,locationbar:GSec,menubar:GSec,personalbar:GSec,scrollbars:GSec,statusbar:GSec,toolbar:GSec,status:GSec,closed:Gec,event:GSec,frames:GSec,length:GSec,opener:GSec,parent:GSec,frameElement:Gec,navigator:Gec,clientInformation:GSec,external:GSec,screen:GSec,innerWidth:GSec,innerHeight:GSec,scrollX:GSec,pageXOffset:GSec,scrollY:GSec,pageYOffset:GSec,screenLeft:GSec,screenTop:GSec,screenX:GSec,screenY:GSec,outerWidth:GSec,outerHeight:GSec,performance:GSec,mozInnerScreenX:Gec,mozInnerScreenY:Gec,devicePixelRatio:GSec,scrollMaxX:GSec,scrollMaxY:GSec,fullScreen:GSec,ondevicemotion:GSec,ondeviceorientation:GSec,ondeviceorientationabsolute:GSec,InstallTrigger:GSec,visualViewport:GSec,cookieStore:Gec,originAgentCluster:Gec,documentPictureInPicture:Gec,crypto:Gec,onabort:GSec,onblur:GSec,onfocus:GSec,oncancel:GSec,onauxclick:GSec,onbeforeinput:GSec,onbeforematch:GSec,onbeforetoggle:GSec,oncanplay:GSec,oncanplaythrough:GSec,onchange:GSec,onclick:GSec,onclose:GSec,oncontentvisibilityautostatechange:GSec,oncontextlost:GSec,oncontextmenu:GSec,oncommand:GSec,oncontextrestored:GSec,oncopy:GSec,oncuechange:GSec,oncut:GSec,ondblclick:GSec,ondrag:GSec,ondragend:GSec,ondragenter:GSec,ondragexit:GSec,ondragleave:GSec,ondragover:GSec,ondragstart:GSec,ondrop:GSec,ondurationchange:GSec,onemptied:GSec,onended:GSec,onformdata:GSec,oninput:GSec,oninvalid:GSec,onkeydown:GSec,onkeypress:GSec,onkeyup:GSec,onload:GSec,onloadeddata:GSec,onloadedmetadata:GSec,onloadstart:GSec,onmousedown:GSec,onmouseenter:GSec,onmouseleave:GSec,onmousemove:GSec,onmouseout:GSec,onmouseover:GSec,onmouseup:GSec,onwheel:GSec,onpaste:GSec,onpause:GSec,onplay:GSec,onplaying:GSec,onprogress:GSec,onratechange:GSec,onreset:GSec,onresize:GSec,onscroll:GSec,onscrollend:GSec,onsecuritypolicyviolation:GSec,onseeked:GSec,onseeking:GSec,onselect:GSec,onslotchange:GSec,onstalled:GSec,onsubmit:GSec,onsuspend:GSec,ontimeupdate:GSec,onvolumechange:GSec,onwaiting:GSec,onselectstart:GSec,onselectionchange:GSec,ontoggle:GSec,onpointercancel:GSec,onpointerdown:GSec,onpointerup:GSec,onpointermove:GSec,onpointerout:GSec,onpointerover:GSec,onpointerenter:GSec,onpointerleave:GSec,onpointerrawupdate:GSec,ongotpointercapture:GSec,onlostpointercapture:GSec,onmozfullscreenchange:GSec,onmozfullscreenerror:GSec,onanimationcancel:GSec,onanimationend:GSec,onanimationiteration:GSec,onanimationstart:GSec,ontransitioncancel:GSec,ontransitionend:GSec,ontransitionrun:GSec,ontransitionstart:GSec,onwebkitanimationend:GSec,onwebkitanimationiteration:GSec,onwebkitanimationstart:GSec,onwebkittransitionend:GSec,onerror:GSec,pushManager:Gec,speechSynthesis:Gec,onafterprint:GSec,onbeforeprint:GSec,onbeforeunload:GSec,onhashchange:GSec,onlanguagechange:GSec,onmessage:GSec,onmessageerror:GSec,onoffline:GSec,ononline:GSec,onpagehide:GSec,onpagereveal:GSec,onpageshow:GSec,onpageswap:GSec,onpopstate:GSec,onrejectionhandled:GSec,onstorage:GSec,onunhandledrejection:GSec,onunload:GSec,ongamepadconnected:GSec,ongamepaddisconnected:GSec,localStorage:Gec,origin:GSec,crossOriginIsolated:Gec,isSecureContext:Gec,indexedDB:Gec,caches:Gec,scheduler:GSec,trustedTypes:Gec,sessionStorage:Gec,window:Ge,document:Ge,location:GSe,top:Ge";
+  // Window members only Firefox has, made when the globals are sealed.
+  const WINDOW_EXTRA = {
+    captureEvents: [0, () => {}], releaseEvents: [0, () => {}], moveBy: [2, () => {}], resizeBy: [2, () => {}],
+    getDefaultComputedStyle: [1, (el, p) => G.getComputedStyle(el, p)], scrollByLines: [1, n => G.scrollBy(0, 19 * (Number(n) || 0))],
+    scrollByPages: [1, n => G.scrollBy(0, G.innerHeight * (Number(n) || 0))], updateCommands: [1, () => {}], find: [0, () => false],
+    dump: [1, () => {}], setResizable: [1, () => {}],
+    createImageBitmap: [1, () => Promise.reject(new DOMException("The object is in an invalid state.", "InvalidStateError"))],
+  };
+  const WINDOW_ATTRS = {
+    navigation: () => null, event: () => CURRENT_EVENT, clientInformation: () => G.navigator, external: () => EXTERNAL,
+    mozInnerScreenX: () => G.screenX || 0, mozInnerScreenY: () => G.screenY || 0,
+    scrollMaxX: () => Math.max(0, (G.document.documentElement ? G.document.documentElement.scrollWidth : 0) - G.innerWidth),
+    scrollMaxY: () => Math.max(0, (G.document.documentElement ? G.document.documentElement.scrollHeight : 0) - G.innerHeight),
+    fullScreen: () => false, InstallTrigger: () => undefined, cookieStore: () => null, originAgentCluster: () => false,
+    documentPictureInPicture: () => null, pushManager: () => null, speechSynthesis: () => null, caches: () => null,
+    scheduler: () => null, trustedTypes: () => null,
+  };
+  const EXTERNAL = { AddSearchProvider() {}, IsSearchProviderInstalled() { return 0; } };
+  function shapeWindow() {
+    const named = (f, n) => { Object.defineProperty(f, "name", { value: n, configurable: true }); return f; };
+    for (const ent of WINDOW_SHAPES.split(",")) {
+      const i = ent.lastIndexOf(":"), k = ent.slice(0, i), shape = ent.slice(i + 1);
+      const getter = shape[0] === "G", setter = shape.includes("S"), en = shape.includes("e"), conf = shape.includes("c"), wr = shape.includes("w");
+      let d = Object.getOwnPropertyDescriptor(G, k);
+      if (!d) {
+        if (WINDOW_EXTRA[k]) {
+          const [len, f] = WINDOW_EXTRA[k];
+          const fn = named(function (...a) { return f(...a); }, k);
+          Object.defineProperty(fn, "length", { value: len, configurable: true });
+          d = { value: fn, writable: true, enumerable: true, configurable: true };
+        } else if (k.startsWith("on")) d = { value: null, writable: true, enumerable: true, configurable: true };
+        else if (WINDOW_ATTRS[k]) d = { get: WINDOW_ATTRS[k], configurable: true };
+        else continue;
+      }
+      try {
+        if (getter) {
+          let get = d.get, set = d.set;
+          if (!get) {
+            let v = d.value;
+            get = () => v;
+            if (setter) set = x => { v = x; };
+          } else if (setter && !set) {
+            // [Replaceable]: assigning replaces the property.
+            set = x => { Object.defineProperty(G, k, { value: x, writable: true, enumerable: true, configurable: true }); };
+          }
+          if (k === "location") set = x => { G.location.href = x; };
+          named(get, "get " + k);
+          if (set) named(set, "set " + k);
+          Object.defineProperty(G, k, { get, set: setter ? set : undefined, enumerable: en, configurable: conf });
+        } else {
+          Object.defineProperty(G, k, { value: d.get ? d.get.call(G) : d.value, writable: wr, enumerable: en, configurable: conf });
+        }
+      } catch (e) {}
+    }
+  }
   H.hookSealNatives = function () {
     delete H.hookSealNatives;
     // Globals Firefox does not expose (SharedArrayBuffer only exists in
@@ -2290,6 +2503,7 @@
       "PerformanceLongTaskTiming", "Report", "TouchEvent", "SharedArrayBuffer"]) delete G[n];
     for (const k of ["immutable", "sliceToImmutable", "transferToImmutable"]) delete ArrayBuffer.prototype[k];
     defineWebIdlConstants();
+    shapeWindow();
     PLATFORM_GLOBALS = Reflect.ownKeys(G).filter(k => typeof k === "string" && !k.startsWith("__rc"));
     markNatives(G);
     for (const n of ["document", "navigator", "location", "history", "screen", "performance", "localStorage", "sessionStorage",

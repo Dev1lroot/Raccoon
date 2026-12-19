@@ -304,6 +304,7 @@ pub struct ComputedStyle {
     pub custom: CustomProps,
     pub text_overflow_ellipsis: bool,
     pub object_fit_cover: bool,
+    pub object_fit_contain: bool,
     pub box_shadow: Option<(Color, f32, f32, f32)>,
     pub grid_columns: usize,
     /// `mask-image` is set; we cannot apply masks, so the box's own
@@ -380,6 +381,7 @@ impl Default for ComputedStyle {
             custom: Arc::new(HashMap::new()),
             text_overflow_ellipsis: false,
             object_fit_cover: false,
+            object_fit_contain: false,
             box_shadow: None,
             grid_columns: 0,
             masked: false,
@@ -2096,7 +2098,10 @@ impl<'a> Applier<'a> {
             "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => s.masked = id != "none",
             "cursor" => s.cursor_pointer = id == "pointer",
             "text-overflow" => s.text_overflow_ellipsis = id == "ellipsis",
-            "object-fit" => s.object_fit_cover = id == "cover",
+            "object-fit" => {
+                s.object_fit_cover = id == "cover";
+                s.object_fit_contain = id == "contain";
+            }
             "box-shadow" => {
                 if id == "none" {
                     s.box_shadow = None;

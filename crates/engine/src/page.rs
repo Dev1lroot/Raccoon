@@ -273,6 +273,12 @@ impl Page {
         let mut urls: Vec<String> = Vec::new();
         for n in self.doc.descendants(NodeId::ROOT) {
             let Some(e) = self.doc.element(n) else { continue };
+            if e.name == "video" && e.attr(crate::build::MEDIA_FRAME_ATTR).is_none() {
+                if let Some(u) = e.attr("poster").and_then(|p| resolve(&self.base, p.trim())) {
+                    urls.push(u.to_string());
+                }
+                continue;
+            }
             if e.name == "img" || (e.name == "input" && e.attr("type").map_or(false, |t| t.eq_ignore_ascii_case("image"))) {
                 if self.styles.as_ref().map_or(false, |s| s.get(n).is_none()) {
                     continue; // display: none

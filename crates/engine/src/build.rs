@@ -52,6 +52,10 @@ fn anon_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
     Arc::new(s)
 }
 
+/// Attribute the browser puts on a playing `<video>`: the image key of its
+/// current frame.
+pub const MEDIA_FRAME_ATTR: &str = "data-raccoon-frame";
+
 fn is_replaced_element(name: &str) -> bool {
     matches!(name, "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "svg" | "audio" | "math")
 }
@@ -128,6 +132,17 @@ impl<'a> Builder<'a> {
         if name == "img" || (name == "input" && self.doc.element(node).and_then(|e| e.attr("type")).map_or(false, |t| t.eq_ignore_ascii_case("image"))) {
             let src = self.doc.element(node).and_then(|e| e.attr("src")).and_then(|s| (self.resolve_url)(s.trim()));
             return BoxKind::Image { url: src };
+        }
+        if name == "video" {
+            // The current frame while playing (set by the browser), else the poster.
+            let e = self.doc.element(node);
+            if let Some(frame) = e.and_then(|e| e.attr(MEDIA_FRAME_ATTR)) {
+                return BoxKind::Image { url: Some(frame.to_owned()) };
+            }
+            if let Some(p) = e.and_then(|e| e.attr("poster")).and_then(|s| (self.resolve_url)(s.trim())) {
+                return BoxKind::Image { url: Some(p) };
+            }
+            return BoxKind::Replaced;
         }
         if is_replaced_element(name) {
             if name == "svg" {

@@ -556,12 +556,33 @@
     }
   }
   reflect(HTMLStyleElement, ["media", "type"]);
+  // A template's content is one persistent fragment (scripts such as
+  // Polymer edit it and stamp copies). Parsed children move into it on
+  // first use; markup assigned later replaces it.
+  const TEMPLATE_CONTENT = new WeakMap();
   class HTMLTemplateElement extends HTMLElement {
     get content() {
-      // Template children act as its content fragment.
-      const f = G.document.createDocumentFragment();
-      for (const c of this.childNodes) f.appendChild(c.cloneNode(true));
+      let f = TEMPLATE_CONTENT.get(this);
+      const kids = this.childNodes;
+      if (!f || kids.length) {
+        if (!f) { f = G.document.createDocumentFragment(); TEMPLATE_CONTENT.set(this, f); }
+        else if (kids.length) while (f.firstChild) f.removeChild(f.firstChild);
+        for (const c of Array.from(kids)) f.appendChild(c);
+      }
       return f;
+    }
+    cloneNode(deep) {
+      const c = super.cloneNode(false);
+      if (deep) TEMPLATE_CONTENT.set(c, this.content.cloneNode(true));
+      return c;
+    }
+    get innerHTML() {
+      const esc = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return Array.from(this.content.childNodes).map(n => n.nodeType === 1 ? n.outerHTML : n.nodeType === 3 ? esc(n.data) : n.nodeType === 8 ? "<!--" + n.data + "-->" : "").join("");
+    }
+    set innerHTML(v) {
+      Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML").set.call(this, v);
+      void this.content;
     }
   }
   class HTMLInputElement extends HTMLElement {
@@ -647,8 +668,43 @@
     get width() { return parseInt(this.getAttribute("width") || "300", 10); } set width(v) { this.setAttribute("width", v); }
     get height() { return parseInt(this.getAttribute("height") || "150", 10); } set height(v) { this.setAttribute("height", v); }
   }
-  class HTMLMediaElement extends HTMLElement { play() { return Promise.reject(new DOMException("media playback not supported", "NotSupportedError")); } pause() {} load() {} canPlayType() { return ""; } get paused() { return true; } get muted() { return true; } set muted(v) {} get volume() { return 0; } set volume(v) {} get currentTime() { return 0; } set currentTime(v) {} get duration() { return NaN; } }
-  reflectUrl(HTMLMediaElement, ["src"]);
+  // Media elements: the real implementation (js/media.js) is evaluated the
+  // first time a page uses one, so pages without media don't carry it.
+  class HTMLMediaElement extends HTMLElement {}
+  let MEDIA = null, mediaLoading = false;
+  function loadMedia() {
+    if (MEDIA) return MEDIA;
+    if (mediaLoading) throw new Error("media layer failed to load");
+    mediaLoading = true;
+    MEDIA = new Function("H", "P", H.mediaScript())(H, {
+      G, wrap, Event, EventTarget, DOMException, BLOB_URLS, Blob, reportError, HTMLMediaElement,
+      get HTMLVideoElement() { return HTMLVideoElement; }, requestAnimationFrame, cancelAnimationFrame,
+    });
+    return MEDIA;
+  }
+  const MEDIA_PROPS = ["src", "srcObject", "currentSrc", "currentTime", "duration", "paused", "ended", "seeking", "readyState",
+    "networkState", "volume", "muted", "defaultMuted", "playbackRate", "defaultPlaybackRate", "buffered", "seekable", "played",
+    "error", "autoplay", "loop", "controls", "preload", "crossOrigin", "textTracks", "preservesPitch", "sinkId", "mediaKeys",
+    "disableRemotePlayback", "remote", "controlsList"];
+  const MEDIA_METHODS = ["play", "pause", "load", "canPlayType", "fastSeek", "addTextTrack", "setSinkId", "setMediaKeys", "captureStream"];
+  function lazyMembers(C, props, methods) {
+    for (const k of props) {
+      Object.defineProperty(C.prototype, k, {
+        get() { loadMedia(); return this[k]; },
+        set(v) { loadMedia(); this[k] = v; },
+        configurable: true, enumerable: true,
+      });
+    }
+    for (const k of methods) {
+      Object.defineProperty(C.prototype, k, {
+        value: function (...a) { loadMedia(); return this[k](...a); },
+        writable: true, configurable: true, enumerable: true,
+      });
+    }
+  }
+  lazyMembers(HTMLMediaElement, MEDIA_PROPS, MEDIA_METHODS);
+  ["NETWORK_EMPTY", "NETWORK_IDLE", "NETWORK_LOADING", "NETWORK_NO_SOURCE"].forEach((k, i) => { HTMLMediaElement[k] = i; HTMLMediaElement.prototype[k] = i; });
+  ["HAVE_NOTHING", "HAVE_METADATA", "HAVE_CURRENT_DATA", "HAVE_FUTURE_DATA", "HAVE_ENOUGH_DATA"].forEach((k, i) => { HTMLMediaElement[k] = i; HTMLMediaElement.prototype[k] = i; });
   class HTMLDialogElement extends HTMLElement {
     get open() { return this.hasAttribute("open"); } set open(v) { if (v) this.setAttribute("open", ""); else this.removeAttribute("open"); }
     show() { this.open = true; } showModal() { this.open = true; } close(r) { this.open = false; this.returnValue = r || ""; this.dispatchEvent(new Event("close")); }
@@ -676,6 +732,8 @@
   class HTMLSlotElement extends HTMLElement { assignedNodes() { return []; } assignedElements() { return []; } }
   class HTMLTimeElement extends HTMLElement { get dateTime() { return this.getAttribute("datetime") || ""; } }
   class HTMLVideoElement extends HTMLMediaElement {}
+  lazyMembers(HTMLVideoElement, ["videoWidth", "videoHeight", "poster", "playsInline", "disablePictureInPicture"],
+    ["getVideoPlaybackQuality", "requestVideoFrameCallback", "cancelVideoFrameCallback", "requestPictureInPicture"]);
   class HTMLAudioElement extends HTMLMediaElement {}
   class HTMLPictureElement extends HTMLElement {}
   class HTMLSourceElement extends HTMLElement {}
@@ -1363,6 +1421,20 @@
     clipboard: { writeText: () => Promise.reject(new DOMException("denied", "NotAllowedError")), readText: () => Promise.reject(new DOMException("denied", "NotAllowedError")) },
     permissions: { query: () => Promise.resolve({ state: "denied", addEventListener() {} }) },
     mediaDevices: { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException("denied", "NotAllowedError")) },
+    // Answers follow the codecs present and the render-quality limits.
+    mediaCapabilities: {
+      decodingInfo(cfg) {
+        cfg = cfg || {};
+        const mse = cfg.type === "media-source";
+        const q = (t, extra) => t && t.contentType ? H.mediaSupports(t.contentType + extra, mse) !== "" : true;
+        const v = cfg.video, a = cfg.audio;
+        if (!v && !a) return Promise.reject(new TypeError("decodingInfo needs audio or video"));
+        const vExtra = v ? "; width=" + (v.width | 0) + "; height=" + (v.height | 0) + (v.framerate ? "; framerate=" + v.framerate : "") : "";
+        const ok = q(v, vExtra) && q(a, "");
+        return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: false, keySystemAccess: null, configuration: cfg });
+      },
+      encodingInfo(cfg) { return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: cfg }); },
+    },
     serviceWorker: undefined,
     storage: { estimate: () => Promise.resolve({ quota: 0, usage: 0 }), persist: () => Promise.resolve(false) },
     // Beacons (analytics/error reports) are not sent; logged for debugging.
@@ -1436,6 +1508,7 @@
       H.log(level, a.map(x => { try { return typeof x === "string" ? x : x instanceof Error ? String(x) : JSON.stringify(x); } catch (e) { return String(x); } }).join(" "));
     };
   }
+  class Audio extends HTMLAudioElement { constructor(src) { const a = G.document.createElement("audio"); a.preload = "auto"; if (src !== undefined) a.src = src; return a; } }
   class Image extends HTMLImageElement { constructor(w, h) { const i = G.document.createElement("img"); if (w) i.width = w; if (h) i.height = h; return i; } }
   class Option extends HTMLOptionElement { constructor(t, v) { const o = G.document.createElement("option"); if (t) o.textContent = t; if (v !== undefined) o.value = v; return o; } }
   class Worker extends EventTarget { constructor() { super(); throw new DOMException("Workers are not supported yet", "NotSupportedError"); } }
@@ -1476,11 +1549,13 @@
   const Location = iface("Location", location), History = iface("History", history), Navigator = iface("Navigator", navigator);
   const Screen = iface("Screen", screen), Performance = iface("Performance", performance), Crypto = iface("Crypto", crypto);
   const extraInterfaces = {};
+  extraInterfaces.CDATASection = class CDATASection extends Text {};
+  extraInterfaces.ProcessingInstruction = class ProcessingInstruction extends CharacterData { get target() { return ""; } };
   for (const n of ["StyleSheet", "CSSRule", "CSSStyleRule", "CSSMediaRule", "MediaQueryList", "Selection", "Range", "StaticRange",
     "TreeWalker", "NodeIterator", "NodeFilter", "XPathResult", "XPathEvaluator", "SubtleCrypto", "CryptoKey", "WebSocket", "EventSource",
     "IDBFactory", "IDBDatabase", "IDBRequest", "IDBKeyRange", "Notification", "PerformanceEntry", "PerformanceNavigationTiming",
     "PerformanceResourceTiming", "PerformanceMark", "PerformanceMeasure", "PerformanceLongTaskTiming", "PerformancePaintTiming",
-    "RTCPeerConnection", "MediaSource", "SourceBuffer", "ReadableStream", "WritableStream", "TransformStream", "CompressionStream",
+    "RTCPeerConnection", "ReadableStream", "WritableStream", "TransformStream", "CompressionStream",
     "DecompressionStream", "CanvasRenderingContext2D", "WebGLRenderingContext", "WebGL2RenderingContext", "ImageData", "ImageBitmap",
     "OffscreenCanvas", "Path2D", "DOMMatrix", "DOMMatrixReadOnly", "DOMPoint", "DOMPointReadOnly", "DOMQuad", "ElementInternals",
     "CustomElementRegistry", "ShadowRoot", "HTMLFieldSetElement", "HTMLLegendElement", "HTMLDataListElement", "HTMLOutputElement",
@@ -1491,7 +1566,7 @@
     "SVGAnimatedString", "SVGRectElement", "SVGCircleElement", "MathMLElement", "FileReader", "FileList", "Clipboard", "ClipboardItem",
     "DataTransfer", "Gamepad", "Geolocation", "PushManager", "ServiceWorkerContainer", "Cache", "CacheStorage", "Lock", "LockManager",
     "Permissions", "PermissionStatus", "VisualViewport", "BarProp", "External", "Plugin", "PluginArray", "MimeType", "MimeTypeArray",
-    "TextTrack", "VideoTrack", "AudioTrack", "TimeRanges", "MediaError", "AudioContext", "OfflineAudioContext", "AnimationEffect",
+    "TextTrack", "VideoTrack", "AudioTrack", "AudioContext", "OfflineAudioContext", "AnimationEffect",
     "KeyframeEffect", "Animation", "AnimationTimeline", "DocumentTimeline", "ScrollTimeline", "Highlight", "Sanitizer", "TrustedHTML",
     "TrustedScript", "TrustedScriptURL", "TrustedTypePolicy", "TrustedTypePolicyFactory", "ReportingObserver", "Report"])
     extraInterfaces[n] = iface(n);
@@ -1526,7 +1601,7 @@
     HTMLHtmlElement, HTMLDivElement, HTMLSpanElement, HTMLParagraphElement, HTMLMetaElement, HTMLLabelElement, HTMLUListElement,
     HTMLOListElement, HTMLLIElement, HTMLTableElement, HTMLTableRowElement, HTMLTableCellElement, HTMLHeadingElement, HTMLPreElement,
     HTMLBRElement, HTMLHRElement, HTMLUnknownElement, HTMLSlotElement, HTMLTimeElement, HTMLPictureElement, HTMLSourceElement, HTMLObjectElement, HTMLEmbedElement, HTMLTitleElement,
-    Image, Option, Audio: HTMLAudioElement,
+    Image, Option, Audio,
     MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver,
     setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame,
     requestIdleCallback, cancelIdleCallback, queueMicrotask,
@@ -1550,5 +1625,12 @@
   for (const k of ["scrollY", "pageYOffset"]) Object.defineProperty(G, k, { get: () => H.scroll()[1], configurable: true });
   for (const k of ["scrollX", "pageXOffset", "screenX", "screenY", "screenLeft", "screenTop"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
   Object.defineProperty(G, "isSecureContext", { get: () => /^https:|^about:|^file:/.test(H.url()), configurable: true });
+  for (const k of ["MediaSource", "SourceBuffer", "SourceBufferList", "TimeRanges", "MediaError"]) {
+    Object.defineProperty(G, k, {
+      get() { return loadMedia()[k]; },
+      set(v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: false }); },
+      configurable: true, enumerable: false,
+    });
+  }
   for (const ev of ["load", "error", "resize", "scroll", "message", "popstate", "hashchange", "beforeunload", "unload", "pagehide", "pageshow", "focus", "blur", "online", "offline", "storage", "click", "keydown", "keyup"]) G["on" + ev] = null;
 })();

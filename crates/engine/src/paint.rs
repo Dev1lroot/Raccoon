@@ -396,6 +396,14 @@ impl<'a> Painter<'a> {
             let cr = b.content;
             if self.images.image_size(u).is_some() {
                 let radii = radii_of(b, &b.border_box());
+                if b.style.object_fit_contain {
+                    if let Some((iw, ih)) = self.images.image_size(u).filter(|(w, h)| *w > 0.0 && *h > 0.0) {
+                        let k = (cr.w / iw).min(cr.h / ih);
+                        let (w, h) = (iw * k, ih * k);
+                        self.out.push(DisplayItem::Image { rect: Rect::new(cr.x + (cr.w - w) / 2.0, cr.y + (cr.h - h) / 2.0, w, h), url: Arc::from(u.as_str()), radii: [0.0; 4] });
+                        return;
+                    }
+                }
                 if b.style.object_fit_cover {
                     if let Some((iw, ih)) = self.images.image_size(u) {
                         let k = (cr.w / iw).max(cr.h / ih);

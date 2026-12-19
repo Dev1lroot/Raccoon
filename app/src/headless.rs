@@ -166,6 +166,10 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
                     frame = Some((list, height));
                     last_change = Instant::now();
                 }
+                Update::MediaFrame { nav: n, key, image } if n == nav => {
+                    images.insert(key.to_string(), image);
+                }
+                Update::Title(t) => eprintln!("raccoon: title: {t}"),
                 Update::Loading(false) => {
                     loaded_at.get_or_insert_with(Instant::now);
                 }

@@ -186,7 +186,8 @@ pub struct FontContext {
     faces: Vec<Arc<Face>>,
     by_path: HashMap<(PathBuf, FaceStyle), FaceId>,
     resolved: HashMap<(String, FaceStyle), Option<FaceId>>,
-    fallbacks: Option<Vec<FaceId>>,
+    /// Fallback faces by FALLBACK index, resolved one at a time.
+    fallbacks: Vec<Option<Option<FaceId>>>,
     advance_cache: HashMap<(FaceId, u16, u32), f32>,
     char_cache: HashMap<(FaceId, char), Option<(FaceId, u16)>>,
     /// Raw font bytes for faces used with the OpenType shaper.
@@ -297,7 +298,7 @@ impl FontContext {
             faces: Vec::new(),
             by_path: HashMap::new(),
             resolved: HashMap::new(),
-            fallbacks: None,
+            fallbacks: Vec::new(),
             advance_cache: HashMap::new(),
             char_cache: HashMap::new(),
             blobs: HashMap::new(),
@@ -437,20 +438,19 @@ impl FontContext {
         panic!("raccoon: no usable fonts found; set RACCOON_FONT_DIR");
     }
 
-    fn fallback_faces(&mut self) -> Vec<FaceId> {
-        if let Some(f) = &self.fallbacks {
-            return f.clone();
+    /// The `i`th fallback face. Loaded only when reached: a large font
+    /// (CJK faces expand to hundreds of MB) must not be loaded because a
+    /// symbol is missing that an earlier, smaller font has.
+    fn fallback_face(&mut self, i: usize) -> Option<FaceId> {
+        if self.fallbacks.len() < FALLBACK.len() {
+            self.fallbacks.resize(FALLBACK.len(), None);
         }
-        let mut v = Vec::new();
-        for name in FALLBACK {
-            if let Some(id) = self.find_family(name, FaceStyle { bold: false, italic: false }) {
-                if !v.contains(&id) {
-                    v.push(id);
-                }
-            }
+        if let Some(r) = self.fallbacks[i] {
+            return r;
         }
-        self.fallbacks = Some(v.clone());
-        v
+        let r = self.find_family(FALLBACK[i], FaceStyle { bold: false, italic: false });
+        self.fallbacks[i] = Some(r);
+        r
     }
 
     /// Pick a face that has a glyph for `c`, starting with `face`.
@@ -478,7 +478,8 @@ impl FontContext {
                 }
             }
             if found.is_none() {
-                for fb in self.fallback_faces() {
+                for i in 0..FALLBACK.len() {
+                    let Some(fb) = self.fallback_face(i) else { continue };
                     let g = self.face(fb).font.lookup_glyph_index(c);
                     if g != 0 {
                         found = Some((fb, g));

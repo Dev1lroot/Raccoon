@@ -20,6 +20,8 @@ pub mod gl;
 pub mod vk;
 
 pub const ATLAS_SIZE: u32 = 2048;
+/// Image keys of video frames start with this.
+pub const MEDIA_SCHEME: &str = "raccoon-media:";
 /// Largest image edge stored in the atlas; bigger images are downscaled.
 pub const MAX_IMAGE_EDGE: u32 = 1024;
 
@@ -52,6 +54,7 @@ pub mod quality {
     static GRADIENTS: AtomicBool = AtomicBool::new(true);
     static SVG_X100: AtomicU32 = AtomicU32::new(200);
     static IMAGES: AtomicBool = AtomicBool::new(true);
+    static ATLAS: AtomicU32 = AtomicU32::new(super::ATLAS_SIZE);
 
     pub fn set(q: &Quality) {
         MAX_EDGE.store(q.max_image_edge.max(16), Ordering::Relaxed);
@@ -60,6 +63,7 @@ pub mod quality {
         GRADIENTS.store(q.gradients, Ordering::Relaxed);
         SVG_X100.store((q.svg_density * 100.0) as u32, Ordering::Relaxed);
         IMAGES.store(q.images, Ordering::Relaxed);
+        ATLAS.store(q.atlas_size.max(256), Ordering::Relaxed);
     }
 
     pub fn max_image_edge() -> u32 {
@@ -79,6 +83,9 @@ pub mod quality {
     }
     pub fn images() -> bool {
         IMAGES.load(Ordering::Relaxed)
+    }
+    pub fn atlas_size() -> u32 {
+        ATLAS.load(Ordering::Relaxed)
     }
 }
 
@@ -372,11 +379,31 @@ impl Atlas {
         Some(e)
     }
 
+    /// Replace the pixels of a video frame in place. Frames of one video
+    /// keep their size, so they reuse their atlas slot instead of
+    /// allocating a new one every frame.
+    pub fn update_image(&mut self, url: &str, src: &RgbaImage) {
+        let Some(e) = self.images.get(url).copied() else { return };
+        if e.w != src.width || e.h != src.height {
+            // Size changed: drop the entry; it is re-added on the next draw.
+            self.images.remove(url);
+            return;
+        }
+        let row = (src.width * 4) as usize;
+        for y in 0..src.height {
+            let s = (y as usize) * row;
+            let d = (((e.y + y) * self.size + e.x) * 4) as usize;
+            self.pixels[d..d + row].copy_from_slice(&src.pixels[s..s + row]);
+        }
+        self.mark_dirty(e.x, e.y, e.w, e.h);
+    }
+
     fn image(&mut self, url: &Arc<str>, src: &RgbaImage) -> Option<ImageEntry> {
         if let Some(e) = self.images.get(url) {
             return Some(*e);
         }
-        let edge = quality::atlas_image_edge().min(self.size / 2);
+        // Video frames are sized by the player to fit half the atlas.
+        let edge = if url.starts_with(MEDIA_SCHEME) { self.size / 2 } else { quality::atlas_image_edge().min(self.size / 2) };
         let scale = (edge as f32 / src.width.max(src.height) as f32).min(1.0);
         let w = ((src.width as f32 * scale).round() as u32).max(1);
         let h = ((src.height as f32 * scale).round() as u32).max(1);

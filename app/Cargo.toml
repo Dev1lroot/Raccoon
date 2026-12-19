@@ -34,6 +34,7 @@ hmac = "0.12"
 sha2 = "0.10"
 zeroize = "1"
 url = "2"
+libloading = "0.8"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

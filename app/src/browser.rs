@@ -108,6 +108,8 @@ struct Tab {
     editing: bool,
     /// The content thread was dropped and the last frame moved to disk.
     hibernated: bool,
+    /// Media is playing in the tab.
+    playing: bool,
     last_active: Instant,
 }
 
@@ -501,6 +503,7 @@ impl Browser {
             js: None,
             editing: false,
             hibernated: false,
+            playing: false,
             last_active: Instant::now(),
         });
         let idx = self.tabs.len() - 1;
@@ -559,6 +562,7 @@ impl Browser {
         // Dropping the old handle ends its thread and frees its page.
         t.content = fresh;
         t.hibernated = true;
+        t.playing = false;
         true
     }
 
@@ -592,7 +596,9 @@ impl Browser {
             .iter()
             .enumerate()
             .filter(|(i, t)| *i != self.active && !t.hibernated && t.frame.is_some() && !t.is_settings())
-            .min_by_key(|(_, t)| t.last_active)
+            // A tab playing music keeps playing unless memory is critical.
+            .filter(|(_, t)| !t.playing || p == Pressure::Critical)
+            .min_by_key(|(_, t)| (t.playing, t.last_active))
             .map(|(i, _)| i);
         let mut freed = victim.map_or(false, |i| self.hibernate(i));
         if p == Pressure::Critical {
@@ -1117,6 +1123,25 @@ impl Browser {
                     self.reload();
                 } else {
                     self.go(i, n as isize);
+                }
+            }
+            Update::Playing(p) => {
+                tab.playing = p;
+                return;
+            }
+            Update::MediaFrame { nav, key, image } => {
+                if nav != tab.nav || tab.hibernated {
+                    return;
+                }
+                if tab.images_nav != nav {
+                    tab.images.clear();
+                    tab.images_nav = nav;
+                }
+                tab.images.insert(key.to_string(), image.clone());
+                if active {
+                    self.scene.atlas.update_image(&key, &image);
+                } else {
+                    return;
                 }
             }
             Update::Stats(st) => {

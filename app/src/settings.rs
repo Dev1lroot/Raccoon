@@ -45,13 +45,25 @@ impl RenderQuality {
         RenderQuality::ALL.into_iter().find(|q| q.key().eq_ignore_ascii_case(s.trim()))
     }
 
+    /// What media playback may use at this setting.
+    pub fn media_limits(self) -> crate::media::Limits {
+        use crate::media::Limits;
+        match self {
+            RenderQuality::Potato => Limits { max_height: 240, max_fps: 30, display_fps: 15, video_bytes: 6 << 20, audio_bytes: 1 << 20, frame_edge: 426 },
+            RenderQuality::Low => Limits { max_height: 360, max_fps: 30, display_fps: 25, video_bytes: 12 << 20, audio_bytes: 2 << 20, frame_edge: 640 },
+            RenderQuality::Medium => Limits { max_height: 720, max_fps: 30, display_fps: 30, video_bytes: 32 << 20, audio_bytes: 4 << 20, frame_edge: 1024 },
+            RenderQuality::High => Limits { max_height: 1080, max_fps: 60, display_fps: 60, video_bytes: 64 << 20, audio_bytes: 8 << 20, frame_edge: 1920 },
+            RenderQuality::Ultra => Limits { max_height: 2160, max_fps: 60, display_fps: 60, video_bytes: 128 << 20, audio_bytes: 12 << 20, frame_edge: 2048 },
+        }
+    }
+
     pub fn describe(self) -> &'static str {
         match self {
-            RenderQuality::Potato => "No images, shadows or gradients; 15 frames per second. For 512 MB boards.",
-            RenderQuality::Low => "Small images, no shadows; 30 frames per second.",
-            RenderQuality::Medium => "Images up to 1024 px, shadows on; 60 frames per second.",
-            RenderQuality::High => "Images up to 2048 px and sharp SVG.",
-            RenderQuality::Ultra => "Full-size images and the largest glyph atlas.",
+            RenderQuality::Potato => "No images, shadows or gradients; 15 frames per second; video up to 240p. For 512 MB boards.",
+            RenderQuality::Low => "Small images, no shadows; 30 frames per second; video up to 360p.",
+            RenderQuality::Medium => "Images up to 1024 px, shadows on; 60 frames per second; video up to 720p.",
+            RenderQuality::High => "Images up to 2048 px and sharp SVG; video up to 1080p60.",
+            RenderQuality::Ultra => "Full-size images and the largest glyph atlas; video up to 4K.",
         }
     }
 

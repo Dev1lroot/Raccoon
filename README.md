@@ -20,7 +20,7 @@ cargo deny check licenses bans
 | `crates/engine` | HTML parser, CSS parser and cascade, layout (block, inline, float, flex, grid, table, positioning), painting into a display list, font discovery and shaping. `#![forbid(unsafe_code)]`. |
 | `crates/net` | `http(s)`, `file`, `data` and `about` loading (rustls, no OpenSSL), charset decoding, built-in pages. |
 | `crates/gfx` | Turns a display list into instanced SDF quads and a glyph/image atlas. Backends: **Vulkan** (primary), **OpenGL 3.3 / GLES 3.0** (fallback), plus a software rasterizer for headless use and tests. |
-| `app` | The browser itself (winit): tabs, history, address bar, input, page scripts (QuickJS sandbox per page), encrypted profiles, plugins, the memory saver and the Android entry point. |
+| `app` | The browser itself (winit): tabs, history, address bar, input, page scripts (QuickJS sandbox per page), media playback, encrypted profiles, plugins, the memory saver and the Android entry point. |
 
 ## Building and running
 
@@ -41,7 +41,10 @@ Environment variables:
 * `RACCOON_FONT_DIR=<dir>` adds a font directory.
 * `RACCOON_DUMP=1` / `RACCOON_DUMP_DL=1` dump the layout tree / display list when taking a screenshot.
 * `RACCOON_CONFIG_DIR=<dir>` / `RACCOON_CACHE_DIR=<dir>` override where settings, profiles, plugins and the swap directory live.
-* `RACCOON_JS_LOG=1` prints page console output, fetches and script errors.
+* `RACCOON_JS_LOG=1` prints page console output, fetches (with response status) and script errors.
+* `RACCOON_MEDIA_LOG=1` traces media: codec queries, source buffers, appends and player events.
+* `RACCOON_DUMP_SCRIPTS=<dir>` saves every script a page runs (to find the source of an error).
+* `RACCOON_AUDIO_DEVICE=<alsa name>` picks the sound output (default `default`); `RACCOON_NO_AUDIO=1` plays without sound.
 * `RACCOON_FAKE_PRESSURE=low|critical` pretends memory is short (to test the memory saver).
 
 ## Settings (`about:settings`)
@@ -50,6 +53,19 @@ Environment variables:
 images (256 px on Potato, which also skips images entirely), drop shadows and
 gradients, use a 4 MiB instead of 16/64 MiB glyph atlas, and cap animation at
 15 or 30 frames per second. Machines with 1 GB of RAM or less start on Low.
+The level also bounds video:
+
+| Level | Largest video | Frames drawn | Compressed buffer (video + audio) | Autoplay |
+|---|---|---|---|---|
+| Potato | 240p | 15/s | 6 + 1 MiB | off |
+| Low | 360p | 25/s | 12 + 2 MiB | on |
+| Medium | 720p30 | 30/s | 32 + 4 MiB | on |
+| High | 1080p60 | 60/s | 64 + 8 MiB | on |
+| Ultra | 2160p60 | 60/s | 128 + 12 MiB | on |
+
+Sites learn the limits through `MediaSource.isTypeSupported` and
+`navigator.mediaCapabilities`, so players such as YouTube's pick a matching
+stream instead of one the machine cannot decode.
 
 **Privacy** — every level sends `DNT: 1` and `Sec-GPC: 1` and Raccoon has no
 telemetry at all.
@@ -86,6 +102,38 @@ plugins are enabled, and the SHA-256 of their files at that moment, is stored
 inside the encrypted profile. A plugin whose files change, or one that
 appears without being enabled, does not run; Settings marks it and offers to
 trust the new version.
+
+## Video and audio
+
+`<video>`, `<audio>` and Media Source Extensions play **WebM with VP8/VP9 video
+and Opus audio**: the royalty-free formats YouTube and most sites serve to
+browsers without H.264. MP4/H.264/AAC and AV1 are reported as unsupported so
+sites fall back to WebM.
+
+Raccoon links no codec at build time. The system's libvpx (BSD), libopus
+(BSD) and libasound (ALSA, LGPL-2.1, also provided by PulseAudio and
+PipeWire) are opened with `dlopen` when a page first plays or asks about
+media, shared by all players, and closed again when the last player goes
+away. A browser that is not playing anything carries none of them. Install
+them with `apt install libvpx9 libopus0 libasound2` (any recent soname works).
+
+Each player decodes on its own two threads: video (libvpx, frames converted
+to RGBA at the size they are shown and updated in place in the atlas) and
+audio (libopus to ALSA). The sound card paces the clock when there is one.
+Compressed data behind the playhead is dropped once the buffer is full, and
+`appendBuffer` then reports `QuotaExceededError` as browsers do. Frames are
+not converted for hidden tabs, and a tab that is playing is only hibernated
+when memory is critical. Plain files (`<video src>`) are downloaded in 512 KiB
+ranges, pausing while a minute is buffered.
+
+Without scripts, a click on a video starts or pauses it; with scripts, a
+click does that on videos with the `controls` attribute (Raccoon draws no
+control bar of its own yet).
+
+**YouTube** finds MSE, picks VP9 + Opus within the render level's limits and
+plays. After about 40 s, though, its servers ask for an attestation token
+(YouTube's BotGuard "proof of origin") that Raccoon's script environment
+does not produce yet, and the player stops with "Something went wrong".
 
 ## Low memory (512 MB boards)
 
@@ -145,10 +193,13 @@ JavaScript runs in a per-page QuickJS sandbox with a DOM, events, timers,
 `fetch`/XHR (binary-safe), `Intl` (English), `TextEncoder`/`TextDecoder`,
 `Blob`/`FileReader`, `crypto.subtle.digest`, custom elements and observers.
 
-Not yet: audio/video (`<video>`, Media Source Extensions and codecs — so
-YouTube's page and player UI load but videos do not play), WebSocket,
-IndexedDB, workers, full CSS Grid, parent/child margin collapsing, text
-selection in pages, a caret inside page text fields.
+Media: `<video>`/`<audio>` and Media Source Extensions with WebM (VP8, VP9,
+Opus); see *Video and audio*.
+
+Not yet: YouTube's attestation token (playback stops after ~40 s), H.264/AAC
+and AV1, a native media control bar, seeking in plain files beyond what has
+downloaded, WebSocket, IndexedDB, workers, full CSS Grid, parent/child margin
+collapsing, text selection in pages, a caret inside page text fields.
 
 ## Shaders
 

@@ -39,6 +39,9 @@ use crate::settings::Settings;
 
 const PRELUDE: &str = include_str!("js/prelude.js");
 const INTL: &str = include_str!("js/intl.js");
+const MEDIA_JS: &str = include_str!("js/media.js");
+/// How often players report to the page.
+const MEDIA_POLL: Duration = Duration::from_millis(100);
 /// How long to wait for stylesheets before showing an unstyled page.
 const STYLE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Minimum interval between relayouts while images stream in.
@@ -131,6 +134,11 @@ pub enum Update {
     ScrollTo(f32),
     HistoryGo(i32),
     Stats(JsStats),
+    /// Whether any media in the page is playing (tabs that play are not
+    /// hibernated by the memory saver unless memory is critical).
+    Playing(bool),
+    /// A new frame of a playing video (sent by the player thread).
+    MediaFrame { nav: u64, key: Arc<str>, image: Arc<raccoon_gfx::RgbaImage> },
 }
 
 pub type UpdateSink = Arc<dyn Fn(u64, Update) + Send + Sync>;
@@ -247,6 +255,7 @@ struct Doc {
     pending_sheets: usize,
     pending_scripts: usize,
     pending_fetches: HashSet<u32>,
+    media: crate::media::MediaHost,
 }
 
 impl Doc {
@@ -308,6 +317,19 @@ struct Js {
     rt: Runtime,
     guard: Rc<Guard>,
     timeouts: u32,
+}
+
+fn media_log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RACCOON_MEDIA_LOG").is_some())
+}
+
+macro_rules! mlog {
+    ($($t:tt)*) => {
+        if media_log_enabled() {
+            eprintln!("raccoon[media]: {}", format!($($t)*));
+        }
+    };
 }
 
 fn js_log_enabled() -> bool {
@@ -460,6 +482,8 @@ struct Content {
     plugins: Arc<Vec<crate::plugins::ActivePlugin>>,
     /// A page text field has focus (reported to the UI).
     editing: bool,
+    last_media_poll: Instant,
+    media_playing: bool,
 }
 
 impl Content {
@@ -514,7 +538,162 @@ impl Content {
             referrer: None,
             plugins: Arc::new(Vec::new()),
             editing: false,
+            last_media_poll: now,
+            media_playing: false,
         }
+    }
+
+    fn media_host(&self) -> crate::media::MediaHost {
+        let (sink, tab, nav) = (self.sink.clone(), self.tab, self.nav);
+        let frames: crate::media::player::FrameSink = Arc::new(move |key, image| sink(tab, Update::MediaFrame { nav, key, image }));
+        crate::media::MediaHost::new(tab, nav, self.settings.render.media_limits(), frames)
+    }
+
+    /// Let players advance, and tell the page what happened.
+    fn poll_media(&mut self) {
+        self.last_media_poll = Instant::now();
+        let Some(doc) = self.doc.clone() else { return };
+        let mut ticks = Vec::new();
+        {
+            let mut d = doc.borrow_mut();
+            if d.media.is_empty() {
+                return;
+            }
+            let visible = d.visible;
+            let ids: Vec<u32> = d.media.players.keys().copied().collect();
+            let mut relayout = false;
+            for id in ids {
+                let node = d.media.players[&id].node;
+                let connected = {
+                    let mut n = Some(node);
+                    let mut ok = false;
+                    while let Some(x) = n {
+                        if x == NodeId::ROOT {
+                            ok = true;
+                            break;
+                        }
+                        n = d.page.doc.node(x).parent;
+                    }
+                    ok
+                };
+                let rect = if connected { d.page.element_rect(node) } else { None };
+                let entry = d.media.players.get_mut(&id).unwrap();
+                if !connected {
+                    // Removed from the document: pause (as browsers do).
+                    if !entry.player.shared.lock().paused {
+                        entry.player.pause();
+                        entry.player.queue("pause");
+                    }
+                }
+                let (w, h) = rect.map_or((0.0, 0.0), |r| (r.w, r.h));
+                entry.player.set_target((w * 1.5) as u32, (h * 1.5) as u32, visible && w > 0.0);
+                let p = entry.player.poll();
+                let key = entry.player.key.clone();
+                if p.resized && p.size.0 > 0 {
+                    if let Ok(u) = Url::parse(&key) {
+                        d.page.set_image_size(&u, p.size.0 as f32, p.size.1 as f32);
+                    }
+                    if d.page.doc.element(node).map_or(false, |e| e.name == "video" && e.attr(raccoon_engine::build::MEDIA_FRAME_ATTR) != Some(&*key)) {
+                        d.page.doc.set_attr(node, raccoon_engine::build::MEDIA_FRAME_ATTR, &key);
+                        d.changed(node);
+                    }
+                    relayout = true;
+                }
+                if !p.events.is_empty() {
+                    mlog!("player {id}: {:?} t={:.2} ready={} paused={}", p.events, p.time, p.ready, p.paused);
+                }
+                ticks.push((id, node, p));
+            }
+            if relayout {
+                self.need_frame = true;
+            }
+            let playing = ticks.iter().any(|(_, _, p)| !p.paused);
+            if playing != self.media_playing {
+                self.media_playing = playing;
+                self.send(Update::Playing(playing));
+            }
+        }
+        if self.js.is_none() || self.is_frozen() {
+            return;
+        }
+        self.call_js(move |ctx| {
+            let Ok(f) = ctx.globals().get::<_, Function>("__rcMediaTick") else { return Ok(()) };
+            for (id, node, p) in ticks {
+                if p.events.is_empty() {
+                    continue; // the page reads the time synchronously
+                }
+                let ev: Vec<String> = p.events.iter().map(|e| e.to_string()).collect();
+                let b = |v: bool| if v { 1.0 } else { 0.0 };
+                let info = vec![p.time, p.ready as f64, b(p.paused), b(p.seeking), b(p.ended), p.duration, p.size.0 as f64, p.size.1 as f64];
+                f.call::<_, Value>((id, node.0, ev, info))?;
+            }
+            Ok(())
+        });
+    }
+
+    /// `<video autoplay>` and `<audio autoplay>` start once the page has
+    /// loaded (not at the Potato setting, which saves the memory and CPU).
+    fn autoplay_media(&mut self) {
+        if self.settings.render == crate::settings::RenderQuality::Potato {
+            return;
+        }
+        let Some(doc) = self.doc.clone() else { return };
+        let mut d = doc.borrow_mut();
+        let mut nodes = d.page.doc.elements_by_tag("video");
+        nodes.extend(d.page.doc.elements_by_tag("audio"));
+        for n in nodes {
+            if d.page.doc.element(n).map_or(true, |e| e.attr("autoplay").is_none()) || d.media.for_node(n).is_some() {
+                continue;
+            }
+            let Some(url) = media_src(&d, n) else { continue };
+            if d.media.players.len() >= 4 {
+                break;
+            }
+            let referrer = Some(d.page.url.clone());
+            let visible = d.visible;
+            let id = d.media.create(n, Some((url, referrer)), visible);
+            let muted = d.page.doc.element(n).map_or(false, |e| e.attr("muted").is_some());
+            let looping = d.page.doc.element(n).map_or(false, |e| e.attr("loop").is_some());
+            let p = d.media.get(id).unwrap();
+            p.set_volume(1.0, muted);
+            p.looping = looping;
+            p.play();
+            p.queue("play");
+        }
+    }
+
+    /// Click on a video with native controls (or any video when scripts
+    /// are off): play/pause.
+    fn toggle_media(&mut self, node: NodeId) -> bool {
+        let Some(doc) = self.doc.clone() else { return false };
+        let mut d = doc.borrow_mut();
+        let Some(e) = d.page.doc.element(node) else { return false };
+        if !matches!(e.name.as_str(), "video" | "audio") {
+            return false;
+        }
+        if e.attr("controls").is_none() && self.js.is_some() {
+            return false;
+        }
+        let id = match d.media.for_node(node) {
+            Some(id) => id,
+            None => {
+                let Some(url) = media_src(&d, node) else { return false };
+                let referrer = Some(d.page.url.clone());
+                let visible = d.visible;
+                d.media.create(node, Some((url, referrer)), visible)
+            }
+        };
+        let p = d.media.get(id).unwrap();
+        if p.shared.lock().paused {
+            p.play();
+            p.queue("play");
+        } else {
+            p.pause();
+            p.queue("pause");
+        }
+        drop(d);
+        self.last_media_poll = Instant::now() - MEDIA_POLL;
+        true
     }
 
     fn send(&self, u: Update) {
@@ -596,6 +775,9 @@ impl Content {
                 }
             }
             at(Instant::now() + Duration::from_secs(1)); // stats
+        }
+        if self.doc.as_ref().map_or(false, |d| !d.borrow().media.is_empty()) {
+            at(self.last_media_poll + MEDIA_POLL);
         }
         next
     }
@@ -875,6 +1057,7 @@ impl Content {
             pending_sheets: 0,
             pending_scripts: 0,
             pending_fetches: HashSet::new(),
+            media: self.media_host(),
         };
         let doc = Rc::new(RefCell::new(doc));
         {
@@ -1040,6 +1223,9 @@ impl Content {
                 self.flush_move();
             }
         }
+        if self.last_media_poll.elapsed() >= MEDIA_POLL {
+            self.poll_media();
+        }
         let frozen = self.is_frozen();
         if self.js.is_some() && !frozen {
             self.run_scripts();
@@ -1134,6 +1320,8 @@ impl Content {
         let done = self.dcl_fired && self.async_scripts.is_empty() && sheets == 0 && scripts == 0 && self.pending_images == 0 && (self.last_layout.is_some() || !self.visible);
         if done && !self.load_fired {
             self.load_fired = true;
+            let doc = doc.clone();
+            self.autoplay_media();
             doc.borrow_mut().ready_state = "complete";
             if self.js.is_some() {
                 self.call_js(|ctx| {
@@ -1209,6 +1397,18 @@ impl Content {
                     }
                     // Text bodies are decoded with the response charset; anything
                     // else reaches the page as bytes (an ArrayBuffer).
+                    if js_log_enabled() {
+                        match &result {
+                            Ok(r) => {
+                                eprintln!("raccoon[js tab {}]: fetch {id} -> {} {} ({} bytes)", self.tab, r.status, r.content_type, r.body.len());
+                                if r.body.len() <= 512 && !is_textual(&r.content_type) {
+                                    let hex: String = r.body.iter().map(|b| format!("{b:02x}")).collect();
+                                    eprintln!("raccoon[js tab {}]:   body {hex}", self.tab);
+                                }
+                            }
+                            Err(e) => eprintln!("raccoon[js tab {}]: fetch {id} failed: {e}", self.tab),
+                        }
+                    }
                     let (status, url, ct, body, err) = match result {
                         Ok(r) => {
                             let body = if is_textual(&r.content_type) {
@@ -1502,6 +1702,13 @@ impl Content {
             }
         }
         // Walk up to a link or a submit button.
+        if button == 0 && matches!(d.page.doc.tag_name(n), Some("video") | Some("audio")) {
+            drop(d);
+            if self.toggle_media(n) {
+                return;
+            }
+            return;
+        }
         loop {
             if let Some(e) = d.page.doc.element(n) {
                 match e.name.as_str() {
@@ -1900,6 +2107,12 @@ impl Content {
 
 /// Run a classic script: global code, sloppy mode (like `<script>`).
 fn eval_classic<'js>(ctx: &Ctx<'js>, src: String) -> rquickjs::Result<Value<'js>> {
+    // Debugging aid: RACCOON_DUMP_SCRIPTS=DIR saves every script run.
+    if let Some(dir) = std::env::var_os("RACCOON_DUMP_SCRIPTS") {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{n:04}.js")), &src);
+    }
     let mut opts = rquickjs::context::EvalOptions::default();
     opts.strict = false;
     opts.global = true;
@@ -1934,6 +2147,20 @@ enum FetchBody {
 fn is_textual(content_type: &str) -> bool {
     let m = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     m.is_empty() || m.starts_with("text/") || m.contains("json") || m.contains("javascript") || m.contains("xml") || m.contains("x-www-form-urlencoded")
+}
+
+/// The file a media element plays (its src, or the first playable <source>).
+fn media_src(d: &Doc, node: NodeId) -> Option<Url> {
+    let e = d.page.doc.element(node)?;
+    let limits = &d.media.limits;
+    let src = e.attr("src").map(str::to_owned).or_else(|| {
+        d.page.doc.node(node).children.iter().filter_map(|&c| d.page.doc.element(c)).filter(|c| c.name == "source").find_map(|c| {
+            let ok = c.attr("type").map_or(true, |t| !crate::media::supports(t, limits, false).is_empty());
+            if ok { c.attr("src").map(str::to_owned) } else { None }
+        })
+    })?;
+    let url = d.page.base.join(src.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 /// A text field the browser edits natively.
@@ -2468,6 +2695,127 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         })
     });
     def!("timeZone", |_d| -> String { time_zone() });
+
+    // --- media (js/media.js) ------------------------------------------
+    def!("mediaScript", |_d| -> String { MEDIA_JS.to_owned() });
+    def!("mediaSupports", |d, ty: String, mse: bool| -> String {
+        let r = crate::media::supports(&ty, &d.media.limits, mse);
+        mlog!("supports {ty:?} (mse {mse}) -> {r:?}");
+        r.to_owned()
+    });
+    def!("mediaCreate", |d, node: i64, url: String| -> i64 {
+        let Some(n) = d.valid(node) else { return 0 };
+        if d.media.players.len() >= 16 {
+            return 0;
+        }
+        let visible = d.visible;
+        mlog!("create player for node {node} {url:?}");
+        if url.is_empty() {
+            return d.media.create(n, None, visible) as i64;
+        }
+        let Ok(u) = d.page.base.join(&url) else { return 0 };
+        if !matches!(u.scheme(), "http" | "https") {
+            return 0;
+        }
+        let referrer = Some(d.page.url.clone());
+        d.media.create(n, Some((u, referrer)), visible) as i64
+    });
+    def!("mediaDestroy", |d, id: u32| -> () {
+        mlog!("player {id}: destroyed");
+        d.media.destroy(id)
+    });
+    def!("mediaAddSource", |d, id: u32, ty: String| -> i64 {
+        let Some(p) = d.media.get(id) else { return -1 };
+        if p.sources.len() >= 4 {
+            return -1;
+        }
+        let t = ty.trim().to_ascii_lowercase();
+        mlog!("player {id}: addSourceBuffer {ty:?}");
+        let feed = if t.starts_with("video/") { crate::media::Feed::Video } else if t.starts_with("audio/") { crate::media::Feed::Audio } else { crate::media::Feed::Both };
+        p.add_source(feed) as i64
+    });
+    def!("mediaAppend", |d, id: u32, idx: u32, data: rquickjs::TypedArray<'js, u8>| -> String {
+        let Some(p) = d.media.get(id) else { return "no player".into() };
+        let Some(bytes) = data.as_bytes() else { return "detached buffer".into() };
+        let r = p.append(idx as usize, bytes);
+        mlog!("player {id}: append {} bytes to {idx} -> {r:?}; buffered {:?}", bytes.len(), p.source_buffered(idx as usize));
+        match r {
+            Ok(()) => String::new(),
+            Err(e) => e,
+        }
+    });
+    def!("mediaAbort", |d, id: u32, idx: u32| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.abort(idx as usize);
+        }
+    });
+    def!("mediaRemove", |d, id: u32, idx: u32, start: f64, end: f64| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.remove(idx as usize, start, end);
+        }
+    });
+    def!("mediaOffset", |d, id: u32, idx: u32, off: f64| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.set_offset(idx as usize, off);
+        }
+    });
+    def!("mediaBuffered", |d, id: u32, idx: i32| -> Vec<f64> {
+        let Some(p) = d.media.get(id) else { return Vec::new() };
+        let r = if idx < 0 { p.shared.lock().buffered() } else { p.source_buffered(idx as usize) };
+        r.into_iter().flat_map(|(a, b)| [a, b]).collect()
+    });
+    def!("mediaEos", |d, id: u32| -> () {
+        mlog!("player {id}: endOfStream");
+        if let Some(p) = d.media.get(id) {
+            p.end_of_stream();
+        }
+    });
+    def!("mediaDuration", |d, id: u32| -> f64 { d.media.get(id).map_or(f64::NAN, |p| p.shared.lock().duration) });
+    def!("mediaSetDuration", |d, id: u32, v: f64| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.set_duration(v);
+        }
+    });
+    def!("mediaPlay", |d, id: u32| -> () {
+        mlog!("player {id}: play");
+        if let Some(p) = d.media.get(id) {
+            p.play();
+        }
+    });
+    def!("mediaPause", |d, id: u32| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.pause();
+        }
+    });
+    def!("mediaSeek", |d, id: u32, t: f64| -> () {
+        mlog!("player {id}: seek {t}");
+        if let Some(p) = d.media.get(id) {
+            p.seek(t);
+        }
+    });
+    def!("mediaTime", |d, id: u32| -> f64 { d.media.get(id).map_or(0.0, |p| p.time()) });
+    def!("mediaVolume", |d, id: u32, v: f64, muted: bool| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.set_volume(v as f32, muted);
+        }
+    });
+    def!("mediaRate", |d, id: u32, r: f64| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.set_rate(r);
+        }
+    });
+    def!("mediaLoop", |d, id: u32, l: bool| -> () {
+        if let Some(p) = d.media.get(id) {
+            p.looping = l;
+        }
+    });
+    def!("mediaStats", |d, id: u32| -> Vec<f64> {
+        let (a, b) = d.media.get(id).map_or((0, 0), |p| p.stats());
+        vec![a as f64, b as f64]
+    });
+    def!("mediaError", |d, id: u32| -> String {
+        d.media.get(id).and_then(|p| p.last_error.clone()).map(|(c, m)| format!("{c}:{m}")).unwrap_or_else(|| "3:".into())
+    });
     def!("setFocus", |d, id: i64| -> () {
         let n = if id < 0 { None } else { d.valid(id).filter(|&n| is_editable(&d, n)) };
         if d.focus != n {
@@ -2625,7 +2973,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         };
         if js_log_enabled() {
             let body = req.body.as_ref().map(|b| String::from_utf8_lossy(&b[..b.len().min(3000)]).into_owned()).unwrap_or_default();
-            eprintln!("raccoon[js tab {}]: fetch {} {} {}", d.tab, req.method, req.url, body);
+            eprintln!("raccoon[js tab {}]: fetch {id} {} {} {}", d.tab, req.method, req.url, body.chars().filter(|c| !c.is_control()).take(300).collect::<String>());
         }
         d.pending_fetches.insert(id);
         d.loader.fetch(d.nav_id(), id, req);

@@ -9,6 +9,7 @@ pub mod settings;
 pub mod profile;
 pub mod plugins;
 pub mod memory;
+pub mod media;
 
 use raccoon_net::Url;
 use winit::event_loop::EventLoop;

@@ -325,6 +325,12 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
                 w.f32(*cy);
             }
             DisplayItem::PopRotate => w.u8(11),
+            DisplayItem::MaskImage { rect, url, color } => {
+                w.u8(12);
+                w.rect(rect);
+                w.str(url);
+                w.color(color);
+            }
         }
     }
     w.0
@@ -369,6 +375,7 @@ pub fn decode_frame(data: &[u8]) -> Option<(DisplayList, f32)> {
             7 => DisplayItem::PopClip,
             10 => DisplayItem::PushRotate { deg: r.f32()?, cx: r.f32()?, cy: r.f32()? },
             11 => DisplayItem::PopRotate,
+            12 => DisplayItem::MaskImage { rect: r.rect()?, url: Arc::from(r.str()?.as_str()), color: r.color()? },
             8 => DisplayItem::BeginFixed,
             9 => DisplayItem::EndFixed,
             _ => return None,

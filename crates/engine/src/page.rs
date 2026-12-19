@@ -434,6 +434,9 @@ impl Page {
                 if let Some(u) = &s.list_style_image {
                     urls.push(u.clone());
                 }
+                if let Some(u) = &s.mask_image {
+                    urls.push(u.clone());
+                }
                 if let Some(c) = &s.content {
                     for item in c {
                         if let style::ContentItem::Url(u) = item {

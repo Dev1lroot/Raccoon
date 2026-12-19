@@ -19,6 +19,8 @@ pub enum DisplayItem {
     Ring { rect: Rect, color: Color, radii: [f32; 4], width: f32 },
     Glyphs { x: f32, y: f32, size: f32, color: Color, glyphs: Arc<[ShapedGlyph]>, synthetic_bold: bool, synthetic_italic: bool },
     Image { rect: Rect, url: Arc<str>, radii: [f32; 4] },
+    /// `color` shaped by the alpha of image `url` (CSS mask-image icons).
+    MaskImage { rect: Rect, url: Arc<str>, color: Color },
     Gradient { rect: Rect, angle_deg: f32, stops: Arc<[(Color, f32)]>, radii: [f32; 4] },
     PushClip(Rect),
     PopClip,
@@ -93,8 +95,41 @@ fn radii_of(b: &LayoutBox, rect: &Rect) -> [f32; 4] {
 impl<'a> Painter<'a> {
     fn paint_background(&mut self, b: &LayoutBox, opacity: f32) {
         let s = &b.style;
-        if s.visibility_hidden || s.masked {
+        if s.visibility_hidden {
             return;
+        }
+        if s.masked {
+            // A gradient mask over a plain colour is a gradient of that
+            // colour's alpha; over anything else it is not applied.
+            if let Some(BackgroundImage::LinearGradient { angle_deg, stops }) = &s.mask_gradient {
+                let has_image = s.background_layers().next().is_some();
+                if !has_image && s.box_shadow.is_none() {
+                    let base = s.background_color.with_alpha_mul(opacity);
+                    if !base.is_transparent() {
+                        let n = stops.len();
+                        let stops: Arc<[(Color, f32)]> = stops
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (c, p))| (base.with_alpha_mul(c.a as f32 / 255.0), p.unwrap_or(if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 })))
+                            .collect::<Vec<_>>()
+                            .into();
+                        let bb = b.border_box();
+                        self.out.push(DisplayItem::Gradient { rect: bb, angle_deg: *angle_deg, stops, radii: radii_of(b, &bb) });
+                    }
+                    self.paint_border(b, &b.border_box(), radii_of(b, &b.border_box()), opacity);
+                    return;
+                }
+                // Unsupported combination: paint normally.
+            } else {
+                // The background colour, cut out by the mask image.
+                if let Some(url) = &s.mask_image {
+                    let color = s.background_color.with_alpha_mul(opacity);
+                    if !color.is_transparent() {
+                        self.paint_mask(b, url, color);
+                    }
+                }
+                return;
+            }
         }
         let mut bb = b.border_box();
         if let Some(Widget::Fieldset { line_y, .. }) = &b.widget {
@@ -201,6 +236,71 @@ impl<'a> Painter<'a> {
         let url: Arc<str> = Arc::from(url);
         let single = layer.repeat == BackgroundRepeat::NoRepeat;
         self.tile(b, layer, bb, tw, th, &mut |r| DisplayItem::Image { rect: r, url: url.clone(), radii: if single { radii } else { [0.0; 4] } });
+    }
+
+    fn paint_mask(&mut self, b: &LayoutBox, url: &str, color: Color) {
+        let Some((iw, ih)) = self.images.image_size(url) else { return };
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let s = &b.style;
+        let bb = b.border_box();
+        // mask-origin defaults to border-box.
+        let (tw, th) = match s.mask_size {
+            BackgroundSize::Auto => (iw, ih),
+            BackgroundSize::Cover => {
+                let k = (bb.w / iw).max(bb.h / ih);
+                (iw * k, ih * k)
+            }
+            BackgroundSize::Contain => {
+                let k = (bb.w / iw).min(bb.h / ih);
+                (iw * k, ih * k)
+            }
+            BackgroundSize::Explicit(w, h) => {
+                let w = w.map(|l| l.resolve(bb.w));
+                let h = h.map(|l| l.resolve(bb.h));
+                match (w, h) {
+                    (Some(w), Some(h)) => (w, h),
+                    (Some(w), None) => (w, w * ih / iw),
+                    (None, Some(h)) => (h * iw / ih, h),
+                    (None, None) => (iw, ih),
+                }
+            }
+        };
+        if tw < 0.5 || th < 0.5 {
+            return;
+        }
+        let x0 = bb.x + s.mask_position.0.resolve(bb.w - tw);
+        let y0 = bb.y + s.mask_position.1.resolve(bb.h - th);
+        let url: Arc<str> = Arc::from(url);
+        let (rx, ry) = match s.mask_repeat {
+            BackgroundRepeat::NoRepeat => (false, false),
+            BackgroundRepeat::RepeatX => (true, false),
+            BackgroundRepeat::RepeatY => (false, true),
+            _ => (true, true),
+        };
+        // Tiles covering the border box, clipped to it.
+        let start = |p0: f32, edge: f32, t: f32, rep: bool| if rep { p0 - ((p0 - edge) / t).ceil().max(0.0) * t } else { p0 };
+        let (sx, sy) = (start(x0, bb.x, tw, rx), start(y0, bb.y, th, ry));
+        self.out.push(DisplayItem::PushClip(bb));
+        let mut n = 0;
+        let mut y = sy;
+        while y < bb.bottom() && n < 400 {
+            let mut x = sx;
+            while x < bb.right() && n < 400 {
+                self.out.push(DisplayItem::MaskImage { rect: Rect::new(x, y, tw, th), url: url.clone(), color });
+                n += 1;
+                if !rx {
+                    break;
+                }
+                x += tw;
+            }
+            if !ry {
+                break;
+            }
+            y += th;
+        }
+        self.out.push(DisplayItem::PopClip);
     }
 
     /// Emit background tiles of size `tw`x`th` per background-position/repeat.
@@ -831,7 +931,7 @@ fn line_text_x(b: &LayoutBox, l: usize) -> f32 {
 
 fn shift_item(it: &mut DisplayItem, dx: f32) {
     match it {
-        DisplayItem::Rect { rect, .. } | DisplayItem::Ring { rect, .. } | DisplayItem::Image { rect, .. } | DisplayItem::Gradient { rect, .. } => rect.x += dx,
+        DisplayItem::Rect { rect, .. } | DisplayItem::Ring { rect, .. } | DisplayItem::Image { rect, .. } | DisplayItem::Gradient { rect, .. } | DisplayItem::MaskImage { rect, .. } => rect.x += dx,
         DisplayItem::Shadow { rect, hole, .. } => {
             rect.x += dx;
             hole.x += dx;

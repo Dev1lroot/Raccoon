@@ -740,6 +740,23 @@ impl SceneBuilder {
                         ..Default::default()
                     });
                 }
+                DisplayItem::MaskImage { rect, url, color } => {
+                    let r = tr(rect);
+                    if !self.visible(&r) {
+                        continue;
+                    }
+                    let Some(src) = images.image(url) else { continue };
+                    let Some(e) = self.atlas.image(url, src) else { continue };
+                    let a = self.atlas.size as f32;
+                    // Glyph mode: the colour times the texture's alpha.
+                    self.push(Instance {
+                        rect: r,
+                        uv: [e.x as f32 / a, e.y as f32 / a, (e.x + e.w) as f32 / a, (e.y + e.h) as f32 / a],
+                        color: col(*color),
+                        params: [MODE_GLYPH, 0.0, 0.0, 0.0],
+                        ..Default::default()
+                    });
+                }
                 DisplayItem::Gradient { rect, angle_deg, stops, radii } => {
                     let r = tr(rect);
                     let a = angle_deg.to_radians();

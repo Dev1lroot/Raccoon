@@ -1423,6 +1423,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_without_space() {
+        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
+        let s = parse_stylesheet("@media(min-width:640px){.a .b{float:right;width:22em}}.c{x:y}");
+        assert_eq!(s.rules.len(), 2, "{:?}", s.rules);
+        assert!(s.rules[0].media.iter().all(|m| m.matches(&env)));
+        let s = parse_stylesheet("@media screen and (max-width:639px){.a{float:none}}");
+        assert!(!s.rules[0].media.iter().all(|m| m.matches(&env)));
+    }
+
+    #[test]
     fn media_conditions() {
         let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
         let q = |src: &str| {

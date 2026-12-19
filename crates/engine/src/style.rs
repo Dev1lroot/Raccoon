@@ -343,6 +343,14 @@ pub struct ComputedStyle {
     /// `mask-image` is set; we cannot apply masks, so the box's own
     /// background (typically an icon colour) is not painted.
     pub masked: bool,
+    /// The first `mask-image` layer when it is an image: painted as the
+    /// background colour shaped by the image's alpha (the icon idiom).
+    pub mask_image: Option<String>,
+    /// A linear-gradient first mask layer (fade-outs).
+    pub mask_gradient: Option<BackgroundImage>,
+    pub mask_size: BackgroundSize,
+    pub mask_position: (Len, Len),
+    pub mask_repeat: BackgroundRepeat,
 }
 
 impl Default for ComputedStyle {
@@ -434,6 +442,11 @@ impl Default for ComputedStyle {
             box_shadow: None,
             grid_columns: 0,
             masked: false,
+            mask_image: None,
+            mask_gradient: None,
+            mask_size: BackgroundSize::Auto,
+            mask_position: (Len::ZERO, Len::ZERO),
+            mask_repeat: BackgroundRepeat::Repeat,
         }
     }
 }
@@ -1091,8 +1104,15 @@ fn substitute_vars(v: &[Cv], custom: &HashMap<String, Vec<Cv>>, depth: u32) -> O
                 } else {
                     None
                 };
-                match custom.get(&var_name) {
-                    Some(val) => out.extend(substitute_vars(val, custom, depth + 1)?),
+                // A custom property in a reference cycle is invalid at
+                // computed-value time (CSS Variables §2.3), like a missing one.
+                let val = custom.get(&var_name).filter(|_| !in_var_cycle(&var_name, custom));
+                let resolved = match val {
+                    Some(val) => substitute_vars(val, custom, depth + 1),
+                    None => None,
+                };
+                match resolved {
+                    Some(r) => out.extend(r),
                     None => out.extend(substitute_vars(&fallback?, custom, depth + 1)?),
                 }
             }
@@ -1102,6 +1122,46 @@ fn substitute_vars(v: &[Cv], custom: &HashMap<String, Vec<Cv>>, depth: u32) -> O
         }
     }
     Some(out)
+}
+
+/// Whether custom property `name` depends on itself through var()
+/// references (fallbacks included).
+fn in_var_cycle(name: &str, custom: &HashMap<String, Vec<Cv>>) -> bool {
+    fn refs(v: &[Cv], out: &mut Vec<String>) {
+        for c in v {
+            match c {
+                Cv::Func(n, args) => {
+                    if n == "var" {
+                        if let Some(id) = args.iter().find(|a| !a.is_ws()).and_then(|a| a.ident()) {
+                            out.push(id.to_owned());
+                        }
+                    }
+                    refs(args, out);
+                }
+                Cv::Block(_, inner) => refs(inner, out),
+                _ => {}
+            }
+        }
+    }
+    let mut stack: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(v) = custom.get(name) {
+        refs(v, &mut stack);
+    }
+    while let Some(n) = stack.pop() {
+        if n == name {
+            return true;
+        }
+        if seen.len() > 256 {
+            return true; // pathological: treat as invalid
+        }
+        if seen.insert(n.clone()) {
+            if let Some(v) = custom.get(&n) {
+                refs(v, &mut stack);
+            }
+        }
+    }
+    false
 }
 
 fn contains_var(v: &[Cv]) -> bool {
@@ -1263,6 +1323,19 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
             if let Some(vals) = four(&before_slash) {
                 for (i, c) in ["top-left", "top-right", "bottom-right", "bottom-left"].iter().enumerate() {
                     out.push((format!("border-{c}-radius"), vec![vals[i].clone()]));
+                }
+            }
+        }
+        "mask" | "-webkit-mask" => {
+            // Same grammar as background (minus colour): expand as one and
+            // rename the longhands.
+            let mut tmp = Vec::new();
+            expand("background", v, &mut tmp);
+            for (n, val) in tmp {
+                if let Some(rest) = n.strip_prefix("background-") {
+                    if rest != "color" {
+                        out.push((format!("mask-{rest}"), val));
+                    }
                 }
             }
         }
@@ -2354,7 +2427,29 @@ impl<'a> Applier<'a> {
                 }
                 s.content = Some(items);
             }
-            "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => s.masked = id != "none",
+            // Masks reuse the background parsers on a scratch style.
+            "mask-image" | "-webkit-mask-image" => {
+                let mut t = ComputedStyle::default();
+                self.apply(&mut t, "background-image", v);
+                s.mask_image = t.background_image.first().and_then(|b| if let BackgroundImage::Url(u) = b { Some(u.clone()) } else { None });
+                s.mask_gradient = t.background_image.first().filter(|b| matches!(b, BackgroundImage::LinearGradient { .. })).cloned();
+                s.masked = s.mask_image.is_some() || s.mask_gradient.is_some();
+            }
+            "mask-size" | "-webkit-mask-size" => {
+                let mut t = ComputedStyle::default();
+                self.apply(&mut t, "background-size", v);
+                s.mask_size = t.background_size.first().copied().unwrap_or(BackgroundSize::Auto);
+            }
+            "mask-position" | "-webkit-mask-position" => {
+                let mut t = ComputedStyle::default();
+                self.apply(&mut t, "background-position", v);
+                s.mask_position = t.background_position.first().copied().unwrap_or((Len::ZERO, Len::ZERO));
+            }
+            "mask-repeat" | "-webkit-mask-repeat" => {
+                let mut t = ComputedStyle::default();
+                self.apply(&mut t, "background-repeat", v);
+                s.mask_repeat = t.background_repeat.first().copied().unwrap_or(BackgroundRepeat::Repeat);
+            }
             "cursor" => s.cursor_pointer = id == "pointer",
             "appearance" | "-webkit-appearance" | "-moz-appearance" => s.appearance_none = id == "none",
             "user-select" | "-webkit-user-select" | "-moz-user-select" => s.user_select_none = id == "none",
@@ -2480,6 +2575,14 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "background-color" => s.background_color = src.background_color,
         "background-image" => s.background_image = src.background_image.clone(),
         "background-repeat" => s.background_repeat = src.background_repeat.clone(),
+        "mask-image" | "-webkit-mask-image" => {
+            s.mask_image = src.mask_image.clone();
+            s.mask_gradient = src.mask_gradient.clone();
+            s.masked = src.masked;
+        }
+        "mask-size" | "-webkit-mask-size" => s.mask_size = src.mask_size,
+        "mask-position" | "-webkit-mask-position" => s.mask_position = src.mask_position,
+        "mask-repeat" | "-webkit-mask-repeat" => s.mask_repeat = src.mask_repeat,
         "background-size" => s.background_size = src.background_size.clone(),
         "background-position" => s.background_position = src.background_position.clone(),
         "font-family" => s.font_family = src.font_family.clone(),

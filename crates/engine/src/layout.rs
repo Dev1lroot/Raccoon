@@ -1026,7 +1026,7 @@ impl LayoutBox {
                     && j > i
                     && (matches!(ifc.atoms[j - 1], Atom::Space { .. })
                         || matches!(a, Atom::Word { break_before: true, .. })
-                        || (matches!(a, Atom::Box(_)) && matches!(ifc.atoms[j - 1], Atom::Box(_)) && false));
+                        || atomic_break(&ifc.atoms, i, j));
                 if is_opp && has_content {
                     last_opp = Some(j);
                 }
@@ -2196,6 +2196,8 @@ impl LayoutBox {
     }
 
     fn inline_intrinsic(&mut self, ifc: &Ifc, ctx: &mut LayoutCtx) -> (f32, f32) {
+        // (Breaks after an atomic box before closing punctuation are
+        // ignored here; the min-content width only gets slightly smaller.)
         let mut mn: f32 = 0.0;
         let mut mx: f32 = 0.0;
         let mut line: f32 = 0.0;
@@ -2232,7 +2234,13 @@ impl LayoutBox {
                 }
                 Atom::Box(ci) => {
                     let (a, b) = self.children[*ci as usize].intrinsic(ctx);
-                    word += a;
+                    // Atomic inlines break like U+FFFC: on both sides.
+                    if wraps {
+                        mn = mn.max(word).max(a);
+                        word = 0.0;
+                    } else {
+                        word += a;
+                    }
                     line += b;
                 }
                 Atom::Float(ci) => {
@@ -2413,4 +2421,26 @@ pub fn dump(b: &LayoutBox, doc: &crate::dom::Document, depth: usize, out: &mut S
     for c in &b.children {
         dump(c, doc, depth + 1, out);
     }
+}
+
+/// A line break opportunity before atom `j` next to an atomic inline
+/// (UAX #14 LB20: break before and after U+FFFC), looking through span
+/// edges. No break before closing punctuation (LB13) or between an
+/// atomic box and the word it is glued to by a no-break space.
+fn atomic_break(atoms: &[Atom], start: usize, j: usize) -> bool {
+    let mut k = j;
+    while k > start {
+        k -= 1;
+        match &atoms[k] {
+            Atom::SpanStart(_) | Atom::SpanEnd(_) => continue,
+            prev => {
+                return match (prev, &atoms[j]) {
+                    (Atom::Box(_), Atom::Box(_)) | (Atom::Word { .. }, Atom::Box(_)) => true,
+                    (Atom::Box(_), Atom::Word { text, .. }) => !text.starts_with(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\u{a0}' | '%' | '\'' | '"' | '»' | '”' | '’')),
+                    _ => false,
+                };
+            }
+        }
+    }
+    false
 }

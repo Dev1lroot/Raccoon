@@ -13,6 +13,8 @@ use crate::font::{FaceId, FontContext, LineMetrics, ShapedGlyph};
 use crate::style::*;
 use crate::values::{Color, Len};
 
+mod grid_layout;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -649,7 +651,7 @@ impl LayoutBox {
         let content_h = match self.kind {
             BoxKind::Image { .. } | BoxKind::Replaced => 0.0,
             BoxKind::Flex => self.layout_flex(ctx, definite_h, child_abs, c.cb_h),
-            BoxKind::Grid if s.grid_columns > 0 => self.layout_grid(ctx, child_abs),
+            BoxKind::Grid => self.layout_grid(ctx, child_abs, definite_h),
             BoxKind::Table => self.layout_table(ctx, child_abs),
             BoxKind::TableRow => 0.0,
             _ => {
@@ -1706,67 +1708,6 @@ impl LayoutBox {
     }
 
     // -----------------------------------------------------------------
-    // Grid (equal tracks, auto placement)
-    // -----------------------------------------------------------------
-
-    fn layout_grid(&mut self, ctx: &mut LayoutCtx, abs: AbsCb) -> f32 {
-        let s = self.style.clone();
-        let cols = s.grid_columns.max(1);
-        let cw = self.content.w;
-        let col_gap = s.column_gap.resolve(cw);
-        let row_gap = s.row_gap.resolve(cw);
-        let track = ((cw - col_gap * (cols as f32 - 1.0)) / cols as f32).max(0.0);
-        let x0 = self.content.x;
-        let y0 = self.content.y;
-        let mut children = std::mem::take(&mut self.children);
-        let mut y = y0;
-        let mut col = 0;
-        let mut row_h: f32 = 0.0;
-        let mut row_items: Vec<usize> = Vec::new();
-        let flow: Vec<usize> = (0..children.len()).filter(|&i| !children[i].style.is_out_of_flow()).collect();
-        for i in 0..children.len() {
-            if children[i].style.is_out_of_flow() {
-                children[i].layout_abs(ctx, x0, y0, abs);
-            }
-        }
-        let finish_row = |children: &mut Vec<LayoutBox>, items: &mut Vec<usize>, row_h: f32, ctx: &mut LayoutCtx| {
-            for &k in items.iter() {
-                let ch = &mut children[k];
-                if ch.style.height.is_none() && matches!(s.align_items, Align::Stretch) {
-                    let bb = ch.border_box();
-                    let target = row_h - ch.margin.v();
-                    if target > bb.h + 0.01 {
-                        let mb = ch.margin_box();
-                        ch.layout(ctx, Constraint { x: mb.x, y: mb.y, cb_w: track, cb_h: None, width: WidthMode::Exact(bb.w), height: Some(target) }, None, abs);
-                    }
-                }
-            }
-            items.clear();
-        };
-        for i in flow {
-            let x = x0 + col as f32 * (track + col_gap);
-            children[i].layout(ctx, Constraint { x, y, cb_w: track, cb_h: None, width: WidthMode::Fill, height: None }, None, abs);
-            row_h = row_h.max(children[i].margin_box().h);
-            row_items.push(i);
-            col += 1;
-            if col == cols {
-                finish_row(&mut children, &mut row_items, row_h, ctx);
-                col = 0;
-                y += row_h + row_gap;
-                row_h = 0.0;
-            }
-        }
-        if col > 0 {
-            finish_row(&mut children, &mut row_items, row_h, ctx);
-            y += row_h;
-        } else if y > y0 {
-            y -= row_gap;
-        }
-        self.children = children;
-        y - y0
-    }
-
-    // -----------------------------------------------------------------
     // Tables
     // -----------------------------------------------------------------
 
@@ -2076,17 +2017,7 @@ impl LayoutBox {
                     }
                     (mn, mx)
                 }
-                BoxKind::Grid if s.grid_columns > 0 => {
-                    let mut mn: f32 = 0.0;
-                    let mut mx: f32 = 0.0;
-                    for c in self.children.iter_mut().filter(|c| !c.style.is_out_of_flow()) {
-                        let (a, b) = c.intrinsic(ctx);
-                        mn = mn.max(a);
-                        mx = mx.max(b);
-                    }
-                    let n = s.grid_columns as f32;
-                    (mn, mx * n + s.column_gap.px * (n - 1.0))
-                }
+                BoxKind::Grid => self.grid_intrinsic(ctx),
                 BoxKind::Table => {
                     // Columns are as wide as their widest cell, so the
                     // table's widths are sums of per-column maxima (cells

@@ -339,7 +339,15 @@ pub struct ComputedStyle {
     /// `transform-origin` (x, y) against the border box.
     pub transform_origin: (Len, Len),
     pub box_shadow: Option<(Color, f32, f32, f32)>,
-    pub grid_columns: usize,
+    /// Grid container template (None: all initial values).
+    pub grid: Option<Arc<crate::grid::GridTemplate>>,
+    /// Grid item placement (None: auto everywhere).
+    pub grid_place: Option<Arc<crate::grid::GridPlace>>,
+    /// justify-items / justify-self (Auto = normal).
+    pub justify_items: Align,
+    pub justify_self: Align,
+    /// justify-content is `normal` or `stretch` (grid stretches auto tracks).
+    pub justify_content_normal: bool,
     /// `mask-image` is set; we cannot apply masks, so the box's own
     /// background (typically an icon colour) is not painted.
     pub masked: bool,
@@ -440,7 +448,11 @@ impl Default for ComputedStyle {
             transform_origin: (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 }),
             translate: None,
             box_shadow: None,
-            grid_columns: 0,
+            grid: None,
+            grid_place: None,
+            justify_items: Align::Auto,
+            justify_self: Align::Auto,
+            justify_content_normal: true,
             masked: false,
             mask_image: None,
             mask_gradient: None,
@@ -1164,6 +1176,16 @@ fn in_var_cycle(name: &str, custom: &HashMap<String, Vec<Cv>>) -> bool {
     false
 }
 
+/// The end line a one-value grid-row/-column/-area gets: the same name
+/// when the start is a bare identifier, else auto.
+fn grid_line_default_end(start: &[Cv]) -> Vec<Cv> {
+    let toks: Vec<&Cv> = start.iter().filter(|c| !c.is_ws()).collect();
+    match toks.as_slice() {
+        [c] if c.ident().map_or(false, |i| !i.eq_ignore_ascii_case("auto") && !i.eq_ignore_ascii_case("span")) => vec![(*c).clone()],
+        _ => vec![Cv::T(Token::Ident("auto".into()))],
+    }
+}
+
 fn contains_var(v: &[Cv]) -> bool {
     v.iter().any(|c| match c {
         Cv::Func(n, args) => n == "var" || contains_var(args),
@@ -1539,9 +1561,86 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
         }
         "grid-row-gap" => out.push(("row-gap".into(), v.to_vec())),
         "grid-column-gap" => out.push(("column-gap".into(), v.to_vec())),
-        "place-items" => {
+        "place-items" | "place-self" => {
             if let Some(f) = w.first() {
-                out.push(("align-items".into(), vec![(*f).clone()]));
+                let (a, j) = if name == "place-items" { ("align-items", "justify-items") } else { ("align-self", "justify-self") };
+                out.push((a.into(), vec![(*f).clone()]));
+                out.push((j.into(), vec![(*w.get(1).unwrap_or(f)).clone()]));
+            }
+        }
+        "grid-row" | "grid-column" => {
+            let parts = crate::grid::split_slashes(v);
+            let start = parts[0].clone();
+            let end = match parts.get(1) {
+                Some(e) => e.clone(),
+                None => grid_line_default_end(&start),
+            };
+            out.push((format!("{name}-start"), start));
+            out.push((format!("{name}-end"), end));
+        }
+        "grid-area" => {
+            let parts = crate::grid::split_slashes(v);
+            let rs = parts[0].clone();
+            let cs = parts.get(1).cloned().unwrap_or_else(|| grid_line_default_end(&rs));
+            let re = parts.get(2).cloned().unwrap_or_else(|| grid_line_default_end(&rs));
+            let ce = parts.get(3).cloned().unwrap_or_else(|| grid_line_default_end(&cs));
+            out.push(("grid-row-start".into(), rs));
+            out.push(("grid-column-start".into(), cs));
+            out.push(("grid-row-end".into(), re));
+            out.push(("grid-column-end".into(), ce));
+        }
+        "grid-template" | "grid" => {
+            let none = || vec![Cv::T(Token::Ident("none".into()))];
+            let auto = || vec![Cv::T(Token::Ident("auto".into()))];
+            let is_none = w.len() == 1 && w[0].ident().map_or(false, |i| i.eq_ignore_ascii_case("none"));
+            let parts = crate::grid::split_slashes(v);
+            let has_flow = |p: &[Cv]| p.iter().any(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case("auto-flow")));
+            let strip_flow = |p: &[Cv]| -> (Vec<Cv>, bool) {
+                let dense = p.iter().any(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case("dense")));
+                (p.iter().filter(|c| !c.ident().map_or(false, |i| i.eq_ignore_ascii_case("auto-flow") || i.eq_ignore_ascii_case("dense"))).cloned().collect(), dense)
+            };
+            let push_flow = |out: &mut Vec<(String, Vec<Cv>)>, col: bool, dense: bool| {
+                let mut f = vec![Cv::T(Token::Ident(if col { "column" } else { "row" }.into()))];
+                if dense {
+                    f.push(Cv::T(Token::Whitespace));
+                    f.push(Cv::T(Token::Ident("dense".into())));
+                }
+                out.push(("grid-auto-flow".into(), f));
+            };
+            if is_none {
+                out.push(("grid-template-rows".into(), none()));
+                out.push(("grid-template-columns".into(), none()));
+                out.push(("grid-template-areas".into(), none()));
+            } else if name == "grid" && parts.len() == 2 && has_flow(&parts[0]) {
+                // auto-flow [dense] <auto-rows>? / <template-columns>
+                let (rows, dense) = strip_flow(&parts[0]);
+                push_flow(out, false, dense);
+                out.push(("grid-auto-rows".into(), if words(&rows).is_empty() { auto() } else { rows }));
+                out.push(("grid-template-columns".into(), parts[1].clone()));
+                out.push(("grid-template-rows".into(), none()));
+                out.push(("grid-template-areas".into(), none()));
+            } else if name == "grid" && parts.len() == 2 && has_flow(&parts[1]) {
+                // <template-rows> / auto-flow [dense] <auto-columns>?
+                let (cols, dense) = strip_flow(&parts[1]);
+                push_flow(out, true, dense);
+                out.push(("grid-auto-columns".into(), if words(&cols).is_empty() { auto() } else { cols }));
+                out.push(("grid-template-rows".into(), parts[0].clone()));
+                out.push(("grid-template-columns".into(), none()));
+                out.push(("grid-template-areas".into(), none()));
+            } else if let Some((areas, rows, cols)) = crate::grid::split_template_with_areas(v) {
+                out.push(("grid-template-areas".into(), areas));
+                out.push(("grid-template-rows".into(), rows));
+                out.push(("grid-template-columns".into(), if cols.is_empty() { none() } else { cols }));
+            } else if parts.len() == 2 {
+                out.push(("grid-template-rows".into(), parts[0].clone()));
+                out.push(("grid-template-columns".into(), parts[1].clone()));
+                out.push(("grid-template-areas".into(), none()));
+            }
+            if name == "grid" && !(parts.len() == 2 && (has_flow(&parts[0]) || has_flow(&parts[1]))) {
+                // The grid shorthand resets the implicit grid too.
+                out.push(("grid-auto-flow".into(), vec![Cv::T(Token::Ident("row".into()))]));
+                out.push(("grid-auto-rows".into(), auto()));
+                out.push(("grid-auto-columns".into(), auto()));
             }
         }
         "place-content" => {
@@ -2341,7 +2440,8 @@ impl<'a> Applier<'a> {
             "flex-wrap" => s.flex_wrap = matches!(id, "wrap" | "wrap-reverse"),
             "justify-content" | "-webkit-box-pack" => {
                 if let Some(a) = parse_align(id) {
-                    s.justify_content = if a == Align::Auto || a == Align::Stretch { Align::Start } else { a };
+                    s.justify_content_normal = a == Align::Auto || a == Align::Stretch;
+                    s.justify_content = if s.justify_content_normal { Align::Start } else { a };
                 }
             }
             "align-items" | "-webkit-box-align" => {
@@ -2512,25 +2612,46 @@ impl<'a> Applier<'a> {
                     s.box_shadow = Some((col, lens[0], lens[1], *lens.get(2).unwrap_or(&0.0)));
                 }
             }
-            "grid-template-columns" => {
-                // Count tracks, expanding repeat(N, ...).
-                let mut n = 0usize;
-                for c in &w {
-                    match c {
-                        Cv::Func(f, args) if f == "repeat" => {
-                            let parts = comma_split(args);
-                            let count = words(parts[0]).first().and_then(|c| match c {
-                                Cv::T(Token::Number(n)) => Some(*n as usize),
-                                _ => None,
-                            });
-                            let per = parts.get(1).map_or(1, |p| words(p).len().max(1));
-                            n += count.unwrap_or(3) * per;
-                        }
-                        Cv::Block('[', _) => {}
-                        _ => n += 1,
-                    }
+            "grid-template-columns" | "grid-template-rows" => {
+                let tl = crate::grid::parse_track_list(v, &|c| parse_len(c, &lctx));
+                let g = Arc::make_mut(s.grid.get_or_insert_with(Default::default));
+                if name == "grid-template-columns" { g.columns = tl } else { g.rows = tl }
+            }
+            "grid-template-areas" => {
+                let a = crate::grid::parse_areas(v);
+                Arc::make_mut(s.grid.get_or_insert_with(Default::default)).areas = a;
+            }
+            "grid-auto-columns" | "grid-auto-rows" => {
+                let t = crate::grid::parse_auto_tracks(v, &|c| parse_len(c, &lctx)).unwrap_or_default();
+                let g = Arc::make_mut(s.grid.get_or_insert_with(Default::default));
+                if name == "grid-auto-columns" { g.auto_columns = t } else { g.auto_rows = t }
+            }
+            "grid-auto-flow" => {
+                let ids: Vec<String> = w.iter().filter_map(|c| c.ident()).map(|i| i.to_ascii_lowercase()).collect();
+                let g = Arc::make_mut(s.grid.get_or_insert_with(Default::default));
+                g.flow_column = ids.iter().any(|i| i == "column");
+                g.dense = ids.iter().any(|i| i == "dense");
+            }
+            "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
+                let l = crate::grid::parse_line(v);
+                let p = Arc::make_mut(s.grid_place.get_or_insert_with(Default::default));
+                match name {
+                    "grid-row-start" => p.row.0 = l,
+                    "grid-row-end" => p.row.1 = l,
+                    "grid-column-start" => p.col.0 = l,
+                    _ => p.col.1 = l,
                 }
-                s.grid_columns = n.min(64);
+            }
+            "justify-items" => {
+                // `legacy` and friends: the alignment keyword in them.
+                if let Some(a) = w.iter().filter_map(|c| c.ident()).find_map(|i| parse_align(&i.to_ascii_lowercase()).filter(|_| i != "legacy")) {
+                    s.justify_items = a;
+                }
+            }
+            "justify-self" => {
+                if let Some(a) = parse_align(id) {
+                    s.justify_self = a;
+                }
             }
             _ => {}
         }
@@ -2553,6 +2674,33 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         if n.contains("top") { 0 } else if n.contains("right") { 1 } else if n.contains("bottom") { 2 } else { 3 }
     };
     match name {
+        "grid-template-columns" | "grid-template-rows" | "grid-template-areas" | "grid-auto-columns" | "grid-auto-rows" | "grid-auto-flow" => {
+            let from = src.grid.as_deref().cloned().unwrap_or_default();
+            let g = Arc::make_mut(s.grid.get_or_insert_with(Default::default));
+            match name {
+                "grid-template-columns" => g.columns = from.columns,
+                "grid-template-rows" => g.rows = from.rows,
+                "grid-template-areas" => g.areas = from.areas,
+                "grid-auto-columns" => g.auto_columns = from.auto_columns,
+                "grid-auto-rows" => g.auto_rows = from.auto_rows,
+                _ => {
+                    g.flow_column = from.flow_column;
+                    g.dense = from.dense;
+                }
+            }
+        }
+        "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
+            let from = src.grid_place.as_deref().cloned().unwrap_or_default();
+            let p = Arc::make_mut(s.grid_place.get_or_insert_with(Default::default));
+            match name {
+                "grid-row-start" => p.row.0 = from.row.0,
+                "grid-row-end" => p.row.1 = from.row.1,
+                "grid-column-start" => p.col.0 = from.col.0,
+                _ => p.col.1 = from.col.1,
+            }
+        }
+        "justify-items" => s.justify_items = src.justify_items,
+        "justify-self" => s.justify_self = src.justify_self,
         "display" => s.display = src.display,
         "position" => s.position = src.position,
         "float" => s.float = src.float,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Box tree construction: styled DOM -> `LayoutBox` tree.
 
+use crate::values::Len;
 use std::sync::Arc;
 
 use crate::dom::{Document, NodeData, NodeId};
@@ -61,7 +62,21 @@ fn is_replaced_element(name: &str) -> bool {
 }
 
 fn is_form_control(name: &str) -> bool {
-    matches!(name, "input" | "select" | "textarea")
+    matches!(name, "input" | "select" | "textarea" | "progress" | "meter")
+}
+
+/// Browsers' default accent colour for checked boxes, sliders and bars.
+const ACCENT: Color = Color::rgb(0x00, 0x75, 0xff);
+
+/// `#rgb` / `#rrggbb` (the value format of `<input type=color>`).
+fn parse_hex_color(v: &str) -> Option<Color> {
+    let h = v.trim().strip_prefix('#')?;
+    let d = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
+    match h.len() {
+        6 => Some(Color::rgb(d(0, 2)?, d(2, 2)?, d(4, 2)?)),
+        3 => Some(Color::rgb(d(0, 1)? * 17, d(1, 1)? * 17, d(2, 1)? * 17)),
+        _ => None,
+    }
 }
 
 fn to_roman(mut n: u32, upper: bool) -> String {
@@ -724,6 +739,7 @@ impl<'a> Builder<'a> {
         let el = self.doc.element(node).unwrap();
         let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
         let style = b.style.clone();
+        let native = !style.appearance_none;
         b.inline_level = b.style.display.is_inline_level() || b.style.display == Display::Inline;
         let mut ts = (*style).clone();
         ts.display = Display::Inline;
@@ -731,24 +747,45 @@ impl<'a> Builder<'a> {
         ts.text_decoration = Default::default();
         let mut text = String::new();
         let mut placeholder = false;
+        let mut extra: Vec<Item> = Vec::new();
+        let num = |n: &str| el.attr(n).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
         match name {
+            "progress" | "meter" => {
+                let (min, max) = if name == "meter" { (num("min").unwrap_or(0.0), num("max").unwrap_or(1.0)) } else { (0.0, num("max").filter(|m| *m > 0.0).unwrap_or(1.0)) };
+                let frac = num("value").map(|v| ((v - min) / (max - min).max(f32::EPSILON)).clamp(0.0, 1.0));
+                let frac = if name == "meter" { Some(frac.unwrap_or(0.0)) } else { frac };
+                let color = if name == "meter" { Color::rgb(0x00, 0xa5, 0x5a) } else { ACCENT };
+                if native {
+                    b.widget = Some(Widget::Bar { frac, color });
+                }
+                text = "\u{200b}".into();
+                ts.font_size = 1.0;
+                ts.line_height = LineHeight::Px(1.0);
+            }
             "input" => match ty.as_str() {
                 "checkbox" | "radio" => {
-                    if el.attr("checked").is_some() {
-                        text = if ty == "checkbox" { "✓".into() } else { "●".into() };
+                    let checked = el.attr("checked").is_some();
+                    if native && checked {
                         let mut s2 = (*style).clone();
-                        s2.font_size = 11.0;
-                        s2.line_height = LineHeight::Px(13.0);
-                        s2.text_align = TextAlign::Center;
+                        if ty == "checkbox" {
+                            s2.background_color = ACCENT;
+                            s2.border_color = [Some(ACCENT); 4];
+                            text = "✓".into();
+                            s2.color = Color::WHITE;
+                            let inner = s2.height.filter(|h| !h.has_pct()).map_or(13.0, |h| h.px - s2.border_width[0] - s2.border_width[2]).max(1.0);
+                            s2.font_size = (inner * 0.95).max(8.0);
+                            s2.font_weight = 700;
+                            s2.line_height = LineHeight::Px(inner);
+                            s2.text_align = TextAlign::Center;
+                        } else {
+                            s2.border_color = [Some(ACCENT); 4];
+                            b.widget = Some(Widget::RadioDot(ACCENT));
+                        }
                         let s2 = Arc::new(s2);
                         b.style = s2.clone();
                         ts = (*s2).clone();
                         ts.display = Display::Inline;
-                    }
-                    if ty == "radio" {
-                        let mut s3 = (*b.style).clone();
-                        s3.border_radius = [crate::values::Len::pct(50.0); 4];
-                        b.style = Arc::new(s3);
+                        ts.white_space = WhiteSpace::Pre;
                     }
                 }
                 "submit" | "button" | "reset" => {
@@ -761,12 +798,53 @@ impl<'a> Builder<'a> {
                     s2.text_align = TextAlign::Center;
                     b.style = Arc::new(s2);
                 }
-                "color" | "range" | "file" | "image" => {}
+                "range" => {
+                    let (min, max) = (num("min").unwrap_or(0.0), num("max").unwrap_or(100.0));
+                    let v = num("value").unwrap_or((min + max) / 2.0);
+                    let frac = if max > min { ((v - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
+                    if native {
+                        b.widget = Some(Widget::Range { frac, color: ACCENT });
+                    }
+                }
+                "color" => {
+                    let c = el.attr("value").and_then(parse_hex_color).unwrap_or(Color::BLACK);
+                    b.widget = Some(Widget::Swatch(c));
+                }
+                "file" => {
+                    // A "Browse…" button followed by the file name.
+                    let mut bs = ComputedStyle::inherit_from(&style);
+                    bs.display = Display::InlineBlock;
+                    bs.padding = [Len::px(1.0), Len::px(6.0), Len::px(1.0), Len::px(6.0)];
+                    bs.margin[1] = Some(Len::px(5.0));
+                    bs.border_width = [1.0; 4];
+                    bs.border_style = [BorderStyle::Solid; 4];
+                    bs.border_color = [Some(Color::rgb(0x76, 0x76, 0x76)); 4];
+                    bs.border_radius = [Len::px(3.0); 4];
+                    bs.background_color = Color::rgb(0xef, 0xef, 0xef);
+                    bs.white_space = WhiteSpace::Pre;
+                    let bs = Arc::new(bs);
+                    let mut btn = LayoutBox::new(BoxKind::Block, Some(node), bs.clone());
+                    btn.inline_level = true;
+                    let mut bts = (*bs).clone();
+                    bts.display = Display::Inline;
+                    let bitems = vec![Item::Text(if el.attr("multiple").is_some() { "Browse…".into() } else { "Browse…".into() }, Arc::new(bts), node)];
+                    let ifc = self.build_ifc(&bs, bitems, &mut btn.children);
+                    btn.ifc = Some(Box::new(ifc));
+                    extra.push(Item::Atomic(btn));
+                    text = if el.attr("multiple").is_some() { "No files selected." } else { "No file selected." }.into();
+                    let mut s2 = (*style).clone();
+                    s2.border_width = [0.0; 4];
+                    s2.background_color = Color::TRANSPARENT;
+                    s2.padding = [Len::px(0.0); 4];
+                    s2.width = None;
+                    b.style = Arc::new(s2);
+                }
+                "image" => {}
                 _ => {
                     if let Some(v) = el.attr("value").filter(|v| !v.is_empty()) {
                         text = if ty == "password" { "•".repeat(v.chars().count()) } else { v.to_owned() };
                     } else if let Some(p) = el.attr("placeholder") {
-                        text = p.to_owned();
+                        text = p.replace(['\n', '\r'], "");
                         placeholder = true;
                     }
                     let mut s2 = (*b.style).clone();
@@ -775,22 +853,46 @@ impl<'a> Builder<'a> {
                 }
             },
             "select" => {
-                let opts = self.doc.elements_by_tag("option");
-                let mine: Vec<NodeId> = opts.into_iter().filter(|o| {
-                    let mut p = self.doc.parent_element(*o);
-                    while let Some(x) = p {
-                        if x == node {
-                            return true;
-                        }
-                        p = self.doc.parent_element(x);
+                let mine: Vec<NodeId> = self.doc.descendants(node).into_iter().filter(|&o| self.doc.tag_name(o) == Some("option")).collect();
+                let label = |o: NodeId| {
+                    let e = self.doc.element(o);
+                    let t = self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ");
+                    if t.is_empty() { e.and_then(|e| e.attr("label")).unwrap_or("").to_owned() } else { t }
+                };
+                let is_sel = |o: &NodeId| self.doc.element(*o).map_or(false, |e| e.attr("selected").is_some());
+                let multiple = el.attr("multiple").is_some();
+                let size = el.attr("size").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(if multiple { 4 } else { 1 });
+                if size > 1 || multiple {
+                    // A list box: every option on its own line.
+                    text = mine.iter().map(|&o| label(o)).collect::<Vec<_>>().join("\n");
+                    // Whole rows: a fixed line height the box height is made of.
+                    ts.line_height = LineHeight::Px((ts.font_size * 1.25).round());
+                    let selected: Vec<usize> = mine.iter().enumerate().filter(|(_, o)| is_sel(o)).map(|(i, _)| i).collect();
+                    b.widget = Some(Widget::ListBox { selected });
+                    let mut s2 = (*style).clone();
+                    s2.overflow = Overflow::Hidden;
+                    s2.overflow_y = Overflow::Hidden;
+                    s2.line_height = ts.line_height;
+                    if s2.height.is_none() {
+                        let lh = match ts.line_height { LineHeight::Px(p) => p, LineHeight::Number(n) => n * ts.font_size, _ => ts.font_size * 1.2 };
+                        let pad = s2.padding[0].px + s2.padding[2].px + s2.border_width[0] + s2.border_width[2];
+                        s2.height = Some(Len::px((size as f32 * lh + pad).round()));
+                        s2.box_sizing_border = true;
                     }
-                    false
-                }).collect();
-                let sel = mine.iter().find(|o| self.doc.element(**o).map_or(false, |e| e.attr("selected").is_some())).or(mine.first());
-                if let Some(o) = sel {
-                    text = self.doc.text_content(*o).split_whitespace().collect::<Vec<_>>().join(" ");
+                    b.style = Arc::new(s2);
+                } else {
+                    let sel = mine.iter().rev().find(|o| is_sel(o)).or(mine.first());
+                    if let Some(&o) = sel {
+                        text = label(o);
+                    }
+                    let mut s2 = (*style).clone();
+                    s2.overflow = Overflow::Hidden;
+                    if native {
+                        b.widget = Some(Widget::SelectArrow);
+                        s2.padding[1].px += 16.0;
+                    }
+                    b.style = Arc::new(s2);
                 }
-                text.push_str("  ▾");
             }
             "textarea" => {
                 text = self.doc.text_content(node);
@@ -807,13 +909,23 @@ impl<'a> Builder<'a> {
             _ => {}
         }
         if placeholder {
-            ts.color = Color::rgb(0x75, 0x75, 0x75);
+            if let Some(ps) = self.styles.placeholder.get(&node) {
+                let ws = ts.white_space;
+                ts = (**ps).clone();
+                ts.display = Display::Inline;
+                ts.white_space = ws;
+            } else {
+                ts.color = Color::rgb(0x75, 0x75, 0x75);
+            }
         }
         // Height for single-line controls: one line of text.
-        if text.is_empty() {
+        if text.is_empty() && extra.is_empty() {
             text = "\u{200b}".into();
         }
-        let items = vec![Item::Text(text, Arc::new(ts), node)];
+        let mut items = extra;
+        if !text.is_empty() {
+            items.push(Item::Text(text, Arc::new(ts), node));
+        }
         let ifc = self.build_ifc(&b.style.clone(), items, &mut b.children);
         b.ifc = Some(Box::new(ifc));
     }

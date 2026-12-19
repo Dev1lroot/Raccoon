@@ -688,6 +688,12 @@ pub struct AttrSel {
 pub enum PseudoClass {
     /// The element shown fullscreen (Fullscreen API).
     Fullscreen,
+    FocusWithin,
+    PlaceholderShown,
+    ReadOnly,
+    ReadWrite,
+    Required,
+    Optional,
     FirstChild,
     LastChild,
     OnlyChild,
@@ -720,6 +726,8 @@ pub enum PseudoElement {
     Before,
     After,
     Marker,
+    Placeholder,
+    Selection,
     Unsupported,
 }
 
@@ -904,7 +912,9 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                             "before" => Some(PseudoElement::Before),
                             "after" => Some(PseudoElement::After),
                             "marker" => Some(PseudoElement::Marker),
-                            "first-line" | "first-letter" | "selection" | "placeholder"
+                            "placeholder" | "-webkit-input-placeholder" | "-moz-placeholder" => Some(PseudoElement::Placeholder),
+                            "selection" | "-moz-selection" => Some(PseudoElement::Selection),
+                            "first-line" | "first-letter"
                             | "backdrop" | "file-selector-button" => Some(PseudoElement::Unsupported),
                             _ if is_element => Some(PseudoElement::Unsupported),
                             _ => None,
@@ -924,7 +934,13 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                                 "hover" => PseudoClass::Hover,
                                 "fullscreen" | "-webkit-full-screen" | "-moz-full-screen" | "-webkit-full-screen-ancestor" => PseudoClass::Fullscreen,
                                 "active" => PseudoClass::Active,
-                                "focus" | "focus-visible" | "focus-within" => PseudoClass::Focus,
+                                "focus" | "focus-visible" | "-moz-focusring" => PseudoClass::Focus,
+                                "focus-within" => PseudoClass::FocusWithin,
+                                "placeholder-shown" | "-moz-placeholder-shown" => PseudoClass::PlaceholderShown,
+                                "read-only" | "-moz-read-only" => PseudoClass::ReadOnly,
+                                "read-write" | "-moz-read-write" => PseudoClass::ReadWrite,
+                                "required" => PseudoClass::Required,
+                                "optional" => PseudoClass::Optional,
                                 "root" => PseudoClass::Root,
                                 "empty" => PseudoClass::Empty,
                                 "checked" => PseudoClass::Checked,

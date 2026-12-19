@@ -314,6 +314,16 @@ pub struct ComputedStyle {
     pub text_overflow_ellipsis: bool,
     pub object_fit_cover: bool,
     pub object_fit_contain: bool,
+    /// `outline`: width, style (`auto` paints as solid), colour (None =
+    /// currentColor) and offset.
+    pub outline_width: f32,
+    pub outline_style: BorderStyle,
+    pub outline_auto: bool,
+    pub outline_color: Option<Color>,
+    pub outline_offset: f32,
+    /// `appearance: none` (also the -webkit-/-moz- forms): form controls
+    /// drop their native look (select arrow, check marks).
+    pub appearance_none: bool,
     /// The translation part of `transform` / `translate` (x, y); percentages
     /// refer to the box's own border box. Other transform functions are
     /// not applied.
@@ -399,6 +409,12 @@ impl Default for ComputedStyle {
             text_overflow_ellipsis: false,
             object_fit_cover: false,
             object_fit_contain: false,
+            outline_width: 3.0,
+            outline_style: BorderStyle::None,
+            outline_auto: false,
+            outline_color: None,
+            outline_offset: 0.0,
+            appearance_none: false,
             translate: None,
             box_shadow: None,
             grid_columns: 0,
@@ -533,6 +549,7 @@ pub struct Cascade {
     by_tag: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
     pub has_hover_rules: bool,
+    pub has_selection_rules: bool,
     /// Some selector depends on siblings (`+`, `~`, `:nth-child`, `:empty`…),
     /// so a change can restyle elements next to it.
     pub has_sibling_rules: bool,
@@ -557,6 +574,7 @@ impl Cascade {
             by_tag: HashMap::new(),
             universal: Vec::new(),
             has_hover_rules: false,
+            has_selection_rules: false,
             has_sibling_rules: false,
         };
         let mut order = 0u32;
@@ -570,6 +588,9 @@ impl Cascade {
                 for sel in &rule.selectors {
                     if sel.pseudo_element == Some(PseudoElement::Unsupported) {
                         continue;
+                    }
+                    if sel.pseudo_element == Some(PseudoElement::Selection) {
+                        c.has_selection_rules = true;
                     }
                     if sel.compounds.iter().any(|cp| cp.pseudos.iter().any(|p| matches!(p, PseudoClass::Hover))) {
                         c.has_hover_rules = true;
@@ -791,6 +812,38 @@ impl<'a> Matcher<'a> {
             PseudoClass::Visited => false,
             PseudoClass::Hover => self.state.hover.contains(&id),
             PseudoClass::Fullscreen => self.state.fullscreen == Some(id),
+            PseudoClass::FocusWithin => {
+                let mut n = self.state.focus;
+                while let Some(x) = n {
+                    if x == id {
+                        return true;
+                    }
+                    n = self.doc.node(x).parent;
+                }
+                false
+            }
+            PseudoClass::PlaceholderShown => {
+                matches!(el.name.as_str(), "input" | "textarea")
+                    && el.attr("placeholder").is_some()
+                    && if el.name == "textarea" { self.doc.node(id).children.is_empty() } else { el.attr("value").map_or(true, str::is_empty) }
+            }
+            PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
+                let rw = match el.name.as_str() {
+                    "textarea" => el.attr("readonly").is_none() && el.attr("disabled").is_none(),
+                    "input" => {
+                        matches!(
+                            el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(),
+                            "text" | "search" | "url" | "tel" | "email" | "password" | "number" | "date" | "time" | "datetime-local" | "month" | "week" | ""
+                        ) && el.attr("readonly").is_none() && el.attr("disabled").is_none()
+                    }
+                    _ => el.attr("contenteditable").map_or(false, |v| !v.eq_ignore_ascii_case("false")),
+                };
+                rw == matches!(p, PseudoClass::ReadWrite)
+            }
+            PseudoClass::Required | PseudoClass::Optional => {
+                let form = matches!(el.name.as_str(), "input" | "select" | "textarea");
+                form && (el.attr("required").is_some() == matches!(p, PseudoClass::Required))
+            }
             PseudoClass::Active => self.state.active == Some(id),
             PseudoClass::Focus => self.state.focus == Some(id),
             PseudoClass::Root => self.doc.parent_element(id).is_none(),
@@ -826,6 +879,11 @@ pub struct Styles {
     pub before: HashMap<NodeId, Arc<ComputedStyle>>,
     pub after: HashMap<NodeId, Arc<ComputedStyle>>,
     pub marker: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// `::placeholder` of inputs and textareas with a placeholder.
+    pub placeholder: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// `::selection` colours (background, text) of elements a rule sets
+    /// them on; descendants inherit them.
+    pub selection: HashMap<NodeId, (Color, Option<Color>)>,
 }
 
 impl Styles {
@@ -1101,6 +1159,38 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
                     out.push((format!("border-{s}-{prop}"), vec![vals[i].clone()]));
                 }
             }
+        }
+        "outline" => {
+            let mut width = Cv::T(Token::Ident("medium".into()));
+            let mut style = Cv::T(Token::Ident("none".into()));
+            let mut color = Cv::T(Token::Ident("currentcolor".into()));
+            if w.len() == 1 && w[0].ident().map_or(false, |i| matches!(i.to_ascii_lowercase().as_str(), "inherit" | "initial" | "unset" | "revert")) {
+                width = w[0].clone();
+                style = w[0].clone();
+                color = w[0].clone();
+            } else {
+                for c in &w {
+                    if let Some(id) = c.ident() {
+                        let l = id.to_ascii_lowercase();
+                        if l == "auto" || parse_border_style(&l).is_some() {
+                            style = (*c).clone();
+                            continue;
+                        }
+                        if matches!(l.as_str(), "thin" | "medium" | "thick") {
+                            width = (*c).clone();
+                            continue;
+                        }
+                    }
+                    if parse_color(c).is_some() {
+                        color = (*c).clone();
+                    } else {
+                        width = (*c).clone();
+                    }
+                }
+            }
+            out.push(("outline-width".into(), vec![width]));
+            out.push(("outline-style".into(), vec![style]));
+            out.push(("outline-color".into(), vec![color]));
         }
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "border-block"
         | "border-inline" | "border-block-start" | "border-block-end" | "border-inline-start"
@@ -2203,6 +2293,39 @@ impl<'a> Applier<'a> {
             }
             "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => s.masked = id != "none",
             "cursor" => s.cursor_pointer = id == "pointer",
+            "appearance" | "-webkit-appearance" | "-moz-appearance" => s.appearance_none = id == "none",
+            "outline-width" => {
+                s.outline_width = match id {
+                    "thin" => 1.0,
+                    "medium" => 3.0,
+                    "thick" => 5.0,
+                    _ => match len(first) {
+                        Some(l) => l.px.max(0.0),
+                        None => return,
+                    },
+                };
+            }
+            "outline-style" => {
+                if id == "auto" {
+                    s.outline_auto = true;
+                    s.outline_style = BorderStyle::Solid;
+                } else if let Some(bs) = parse_border_style(id) {
+                    s.outline_auto = false;
+                    s.outline_style = bs;
+                }
+            }
+            "outline-color" => {
+                if id == "invert" {
+                    s.outline_color = None;
+                } else if let Some(c) = parse_color(first) {
+                    s.outline_color = c;
+                }
+            }
+            "outline-offset" => {
+                if let Some(l) = len(first) {
+                    s.outline_offset = l.px;
+                }
+            }
             "text-overflow" => s.text_overflow_ellipsis = id == "ellipsis",
             "object-fit" => {
                 s.object_fit_cover = id == "cover";
@@ -2310,6 +2433,14 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
             s.overflow = src.overflow;
         }
         "vertical-align" => s.vertical_align = src.vertical_align,
+        "outline-width" => s.outline_width = src.outline_width,
+        "outline-style" => {
+            s.outline_style = src.outline_style;
+            s.outline_auto = src.outline_auto;
+        }
+        "outline-color" => s.outline_color = src.outline_color,
+        "outline-offset" => s.outline_offset = src.outline_offset,
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => s.appearance_none = src.appearance_none,
         _ => {}
     }
 }
@@ -2353,6 +2484,8 @@ impl<'a> StyleEngine<'a> {
             before: HashMap::new(),
             after: HashMap::new(),
             marker: HashMap::new(),
+            placeholder: HashMap::new(),
+            selection: HashMap::new(),
         };
         let root_parent = ComputedStyle::default();
         let mut cand = Vec::new();
@@ -2380,6 +2513,12 @@ impl<'a> StyleEngine<'a> {
                     }
                     if let Some(p) = o.marker.get(&id) {
                         styles.marker.insert(id, p.clone());
+                    }
+                    if let Some(p) = o.placeholder.get(&id) {
+                        styles.placeholder.insert(id, p.clone());
+                    }
+                    if let Some(p) = o.selection.get(&id) {
+                        styles.selection.insert(id, *p);
                     }
                     styles.nodes[id.idx()] = Some(prev.clone());
                     for &c in self.doc.node(id).children.iter().rev() {
@@ -2419,6 +2558,17 @@ impl<'a> StyleEngine<'a> {
                 if ps.content.as_ref().map_or(false, |c| !c.is_empty()) && ps.display != Display::None {
                     let map = if pe == PseudoElement::Before { &mut styles.before } else { &mut styles.after };
                     map.insert(id, Arc::new(ps));
+                }
+            }
+            if matches!(el.name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some() {
+                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Placeholder), &mut cand);
+                styles.placeholder.insert(id, Arc::new(ps));
+            }
+            if self.cascade.has_selection_rules {
+                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Selection), &mut cand);
+                if !ps.background_color.is_transparent() || ps.color != style.color {
+                    let fg = (ps.color != style.color).then_some(ps.color);
+                    styles.selection.insert(id, (ps.background_color, fg));
                 }
             }
             styles.nodes[id.idx()] = Some(style.clone());

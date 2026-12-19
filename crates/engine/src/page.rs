@@ -935,6 +935,27 @@ impl Page {
         needs
     }
 
+    /// Keyboard focus moved: restyle for `:focus` / `:focus-within`.
+    pub fn set_focus_state(&mut self, node: Option<NodeId>) {
+        let old = self.state.focus;
+        if old == node {
+            return;
+        }
+        self.state.focus = node;
+        // The focused elements and their ancestors (:focus-within), with
+        // their subtrees for descendant selectors.
+        for start in [old, node].into_iter().flatten() {
+            let mut n = Some(start);
+            while let Some(x) = n {
+                if self.doc.element(x).is_some() {
+                    self.mark(x, if x == start { style::RESTYLE_SUBTREE } else { style::RESTYLE_SELF });
+                }
+                n = self.doc.node(x).parent;
+            }
+        }
+        self.layout_changed();
+    }
+
     /// Show `node` fullscreen (or none): it matches :fullscreen and the
     /// UA style lays it over the whole viewport.
     pub fn set_fullscreen(&mut self, node: Option<NodeId>) {

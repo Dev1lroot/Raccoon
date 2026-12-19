@@ -465,6 +465,9 @@ impl<'a> Painter<'a> {
             }
             self.paint_flow(c, opacity, deferred, clips, false);
         }
+        if b.widget.is_some() {
+            self.paint_widget(b, opacity);
+        }
         self.paint_lines(b, opacity);
         for &i in &inline_children {
             let c = &b.children[i];
@@ -476,6 +479,89 @@ impl<'a> Painter<'a> {
         if clip {
             self.out.push(DisplayItem::PopClip);
             clips.pop();
+        }
+        self.paint_outline(b, opacity);
+    }
+
+    fn paint_outline(&mut self, b: &LayoutBox, opacity: f32) {
+        let s = &b.style;
+        if matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) || s.visibility_hidden {
+            return;
+        }
+        let w = if s.outline_auto { 2.0 } else { s.outline_width };
+        if w <= 0.0 {
+            return;
+        }
+        let color = if s.outline_auto && s.outline_color.is_none() { Color::rgb(0x00, 0x5f, 0xcc) } else { s.outline_color.unwrap_or(s.color) };
+        let color = color.with_alpha_mul(opacity);
+        if color.a == 0 {
+            return;
+        }
+        let bb = b.border_box();
+        let grow = s.outline_offset + w;
+        let rect = Rect::new(bb.x - grow, bb.y - grow, bb.w + 2.0 * grow, bb.h + 2.0 * grow);
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let radii = radii_of(b, &bb).map(|r| if r > 0.0 { (r + grow).max(0.0) } else { 0.0 });
+        self.out.push(DisplayItem::Ring { rect, color, radii, width: w });
+    }
+
+    /// Native parts of form controls.
+    fn paint_widget(&mut self, b: &LayoutBox, opacity: f32) {
+        let Some(w) = &b.widget else { return };
+        if b.style.visibility_hidden {
+            return;
+        }
+        let cb = b.content;
+        let pb = b.padding_box();
+        let rect = |out: &mut Vec<DisplayItem>, r: Rect, c: Color, rad: f32| {
+            out.push(DisplayItem::Rect { rect: r, color: c.with_alpha_mul(opacity), radii: [rad; 4], blur: 0.0 });
+        };
+        match w {
+            Widget::SelectArrow => {
+                // A small filled triangle centred in the last 16px.
+                let cx = (pb.right() - 10.0).round();
+                let cy = (pb.y + pb.h / 2.0 - 2.0).round();
+                let c = b.style.color;
+                for i in 0..4 {
+                    let half = 3.5 - i as f32;
+                    rect(&mut self.out, Rect::new(cx - half, cy + i as f32, half * 2.0, 1.0), c, 0.0);
+                }
+            }
+            Widget::RadioDot(c) => {
+                let bb = b.border_box();
+                let d = (bb.w.min(bb.h) * 0.5).max(3.0);
+                rect(&mut self.out, Rect::new(bb.x + (bb.w - d) / 2.0, bb.y + (bb.h - d) / 2.0, d, d), *c, d / 2.0);
+            }
+            Widget::Bar { frac, color } => {
+                let h = cb.h;
+                rect(&mut self.out, cb, Color::rgb(0xe3, 0xe3, 0xe6), h / 2.0);
+                let f = frac.unwrap_or(0.3).clamp(0.0, 1.0);
+                if f > 0.0 {
+                    rect(&mut self.out, Rect::new(cb.x, cb.y, (cb.w * f).max(h.min(cb.w * f * 4.0)), h), *color, h / 2.0);
+                }
+            }
+            Widget::Range { frac, color } => {
+                let th = 4.0;
+                let ty = cb.y + (cb.h - th) / 2.0;
+                let d = cb.h.min(16.0).max(8.0);
+                let span = (cb.w - d).max(0.0);
+                let tx = cb.x + d / 2.0 + span * frac.clamp(0.0, 1.0);
+                rect(&mut self.out, Rect::new(cb.x, ty, cb.w, th), Color::rgb(0xcf, 0xcf, 0xd8), th / 2.0);
+                rect(&mut self.out, Rect::new(cb.x, ty, tx - cb.x, th), *color, th / 2.0);
+                rect(&mut self.out, Rect::new(tx - d / 2.0, cb.y + (cb.h - d) / 2.0, d, d), *color, d / 2.0);
+            }
+            Widget::Swatch(c) => {
+                rect(&mut self.out, cb, *c, 0.0);
+            }
+            Widget::ListBox { selected } => {
+                for &i in selected {
+                    if let Some(l) = b.lines.get(i) {
+                        rect(&mut self.out, Rect::new(pb.x, l.rect.y, pb.w, l.rect.h), Color::rgb(0xce, 0xce, 0xce), 0.0);
+                    }
+                }
+            }
         }
     }
 

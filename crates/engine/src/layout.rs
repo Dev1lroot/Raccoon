@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::dom::NodeId;
 use crate::font::{FaceId, FontContext, LineMetrics, ShapedGlyph};
 use crate::style::*;
-use crate::values::Len;
+use crate::values::{Color, Len};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
@@ -166,9 +166,28 @@ pub struct LineBox {
     pub frags: Vec<Frag>,
 }
 
+/// The native part of a form control that paint draws itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Widget {
+    /// The drop-down arrow of a `<select>`, in the right padding.
+    SelectArrow,
+    /// The dot of a checked radio button.
+    RadioDot(Color),
+    /// `<progress>`/`<meter>`: filled fraction (None: indeterminate).
+    Bar { frac: Option<f32>, color: Color },
+    /// `<input type=range>`: thumb position.
+    Range { frac: f32, color: Color },
+    /// `<input type=color>`: the chosen colour.
+    Swatch(Color),
+    /// A `<select size>` list box: highlighted rows (line indices).
+    ListBox { selected: Vec<usize> },
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutBox {
     pub kind: BoxKind,
+    /// Natively drawn control parts (see [`Widget`]).
+    pub widget: Option<Widget>,
     pub node: Option<NodeId>,
     pub style: Arc<ComputedStyle>,
     pub children: Vec<LayoutBox>,
@@ -214,6 +233,7 @@ impl LayoutBox {
     pub fn new(kind: BoxKind, node: Option<NodeId>, style: Arc<ComputedStyle>) -> LayoutBox {
         LayoutBox {
             kind,
+            widget: None,
             node,
             style,
             children: Vec::new(),

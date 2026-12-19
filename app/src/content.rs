@@ -2176,7 +2176,11 @@ impl Content {
         if old == n {
             return;
         }
-        doc.borrow_mut().focus = n;
+        {
+            let mut d = doc.borrow_mut();
+            d.focus = n;
+            d.page.set_focus_state(n);
+        }
         let editing = n.is_some();
         if editing != self.editing {
             self.editing = editing;
@@ -3321,7 +3325,10 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         d.media.get(id).and_then(|p| p.last_error.clone()).map(|(c, m)| format!("{c}:{m}")).unwrap_or_else(|| "3:".into())
     });
     def!("setFocus", |d, id: i64| -> () {
-        let n = if id < 0 { None } else { d.valid(id).filter(|&n| is_editable(&d, n)) };
+        // :focus follows any focused element; typing goes to text fields.
+        let any = if id < 0 { None } else { d.valid(id) };
+        d.page.set_focus_state(any);
+        let n = any.filter(|&n| is_editable(&d, n));
         if d.focus != n {
             d.focus = n;
             d.out.push(Update::Editing(n.is_some()));

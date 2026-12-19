@@ -363,7 +363,7 @@ struct UrlResolver {
 }
 
 impl Resolver for UrlResolver {
-    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str) -> rquickjs::Result<String> {
+    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str, _attrs: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<String> {
         {
             let map = self.imports.borrow();
             if let Some((_, to)) = map.iter().find(|(k, _)| k == name) {
@@ -393,7 +393,7 @@ struct UrlLoader {
 }
 
 impl ModLoader for UrlLoader {
-    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _attrs: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
         let url = Url::parse(name).map_err(|_| rquickjs::Error::new_loading(name))?;
         let req = raccoon_net::Request {
             url,
@@ -1640,19 +1640,19 @@ impl Content {
             }
         });
         // Microtasks (promise reactions) belong to the same task.
-        loop {
-            match js.rt.execute_pending_job() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    let msg = e.0.with(|ctx| describe_error(&ctx, rquickjs::Error::Exception));
-                    errors.push(msg);
-                    if js.guard.timed_out.get() {
+        let guard = &js.guard;
+        js.ctx.with(|ctx| loop {
+            match ctx.drain_jobs() {
+                Ok(()) => break,
+                Err(_) => {
+                    // The job's exception is still pending; describe_error takes it.
+                    errors.push(describe_error(&ctx, rquickjs::Error::Exception));
+                    if guard.timed_out.get() {
                         break;
                     }
                 }
             }
-        }
+        });
         let timed_out = js.guard.timed_out.get();
         js.guard.deadline.set(Instant::now() + Duration::from_secs(3600));
         let oom = errors.iter().any(|e| e.contains("out of memory"));
@@ -2392,6 +2392,17 @@ fn css_color(c: raccoon_engine::Color) -> String {
     }
 }
 
+/// A length as getComputedStyle reports it (percentages kept as such).
+fn css_len(l: raccoon_engine::values::Len) -> String {
+    if l.pct == 0.0 {
+        format!("{}px", l.px)
+    } else if l.px == 0.0 {
+        format!("{}%", l.pct)
+    } else {
+        format!("calc({}% + {}px)", l.pct, l.px)
+    }
+}
+
 fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
     d.ensure_layout();
     let Some(s) = d.page.computed_style(node).cloned() else {
@@ -2416,7 +2427,30 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
         "box-sizing" => (if s.box_sizing_border { "border-box" } else { "content-box" }).into(),
         "width" => rect().map_or("auto".into(), |r| format!("{}px", r.w)),
         "height" => rect().map_or("auto".into(), |r| format!("{}px", r.h)),
-        "transform" | "animation-name" | "filter" | "clip-path" => "none".into(),
+        "top" | "right" | "bottom" | "left" => {
+            let i = ["top", "right", "bottom", "left"].iter().position(|p| *p == prop).unwrap_or(0);
+            match s.inset[i] {
+                None => "auto".into(),
+                Some(l) => css_len(l),
+            }
+        }
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            let i = ["margin-top", "margin-right", "margin-bottom", "margin-left"].iter().position(|p| *p == prop).unwrap_or(0);
+            s.margin[i].map_or("0px".into(), css_len)
+        }
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            let i = ["padding-top", "padding-right", "padding-bottom", "padding-left"].iter().position(|p| *p == prop).unwrap_or(0);
+            css_len(s.padding[i])
+        }
+        "min-width" => css_len(s.min_width),
+        "min-height" => css_len(s.min_height),
+        "max-width" => s.max_width.map_or("none".into(), css_len),
+        "max-height" => s.max_height.map_or("none".into(), css_len),
+        "transform" => match (s.translate, rect()) {
+            (Some((x, y)), Some(r)) => format!("matrix(1, 0, 0, 1, {}, {})", x.resolve(r.w), y.resolve(r.h)),
+            _ => "none".into(),
+        },
+        "animation-name" | "filter" | "clip-path" => "none".into(),
         "pointer-events" => "auto".into(),
         "transition-duration" | "animation-duration" => "0s".into(),
         "line-height" => "normal".into(),
@@ -2867,7 +2901,9 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     });
     def!("mediaAppend", |d, id: u32, idx: u32, data: rquickjs::TypedArray<'js, u8>| -> String {
         let Some(p) = d.media.get(id) else { return "no player".into() };
-        let Some(bytes) = data.as_bytes() else { return "detached buffer".into() };
+        // SAFETY: no JavaScript runs while `bytes` is borrowed: `append`
+        // only copies into the demuxer, and the log line reads lengths.
+        let Some(bytes) = (unsafe { data.as_bytes() }) else { return "detached buffer".into() };
         let r = p.append(idx as usize, bytes);
         mlog!("player {id}: append {} bytes to {idx} -> {r:?}; buffered {:?}", bytes.len(), p.source_buffered(idx as usize));
         match r {

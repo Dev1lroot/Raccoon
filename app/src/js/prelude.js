@@ -185,7 +185,13 @@
     get ownerDocument() { return G.document; }
     get isConnected() { return H.connected(this._id); }
     get textContent() { return H.text(this._id); }
-    set textContent(v) { H.setText(this._id, v == null ? "" : String(v)); changed("childList", this); }
+    set textContent(v) {
+      const t = this.nodeType;
+      // On Text/Comment nodes this replaces the data (DOM §4.4): a
+      // characterData mutation, which e.g. Polymer's microtask queue uses.
+      if (t === 3 || t === 8) { H.setText(this._id, v == null ? "" : String(v)); changed("characterData", this); return; }
+      H.setText(this._id, v == null ? "" : String(v)); changed("childList", this);
+    }
     get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? H.text(this._id) : null; }
     set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8) { H.setText(this._id, String(v)); changed("characterData", this); } }
     hasChildNodes() { return H.children(this._id).length > 0; }

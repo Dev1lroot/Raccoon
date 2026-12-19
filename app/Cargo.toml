@@ -25,7 +25,7 @@ raccoon-engine = { path = "../crates/engine" }
 raccoon-net = { path = "../crates/net" }
 raccoon-gfx = { path = "../crates/gfx", default-features = false }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
-rquickjs = { version = "0.9", features = ["loader", "classes", "properties"] }
+rquickjs = { version = "0.15", features = ["loader", "classes", "properties"] }
 getrandom = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chacha20poly1305 = "0.10"

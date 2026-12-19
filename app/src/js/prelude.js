@@ -2326,6 +2326,54 @@
   Object.assign(extraInterfaces, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming,
     PerformanceTiming, PerformanceNavigation, EventCounts, Performance });
   extraInterfaces.ShadowRoot = DocumentFragment;
+  let TRUSTED_TYPES = null;
+  // Trusted Types: policies wrap strings; sinks accept the wrappers through toString.
+  {
+    const TT_KEY = {};
+    const trusted = (name) => {
+      const C = { [name]: class {
+        constructor(key, v) { if (key !== TT_KEY) throw new TypeError("Illegal constructor."); this.__rc_v = v; }
+        toString() { if (!(this instanceof C)) throw new TypeError("'toString' called on an object that does not implement interface " + name + "."); return this.__rc_v; }
+        toJSON() { return this.__rc_v; }
+      } }[name];
+      return C;
+    };
+    const TrustedHTML = trusted("TrustedHTML"), TrustedScript = trusted("TrustedScript"), TrustedScriptURL = trusted("TrustedScriptURL");
+    class TrustedTypePolicy {
+      constructor(key, name, rules) { if (key !== TT_KEY) throw new TypeError("Illegal constructor."); this.__rc_name = name; this.__rc_rules = rules; }
+      get name() { return this.__rc_name; }
+      createHTML(s, ...a) { return this.__rc_make("createHTML", TrustedHTML, s, a); }
+      createScript(s, ...a) { return this.__rc_make("createScript", TrustedScript, s, a); }
+      createScriptURL(s, ...a) { return this.__rc_make("createScriptURL", TrustedScriptURL, s, a); }
+    }
+    Object.defineProperty(TrustedTypePolicy.prototype, "__rc_make", { value(m, C, s, a) {
+      const f = this.__rc_rules && this.__rc_rules[m];
+      if (typeof f !== "function") throw new TypeError("Policy " + this.__rc_name + "'s TrustedTypePolicyOptions." + m + " callback is missing.");
+      const v = f(String(s), ...a);
+      return new C(TT_KEY, v === undefined || v === null ? "" : String(v));
+    } });
+    const POLICIES = new Map();
+    const EMPTY_HTML = new TrustedHTML(TT_KEY, ""), EMPTY_SCRIPT = new TrustedScript(TT_KEY, "");
+    class TrustedTypePolicyFactory {
+      constructor(key) { if (key !== TT_KEY) throw new TypeError("Illegal constructor."); }
+      createPolicy(name, rules) {
+        if (arguments.length < 1) throw new TypeError("TrustedTypePolicyFactory.createPolicy: At least 1 argument required, but only 0 passed");
+        const p = new TrustedTypePolicy(TT_KEY, String(name), Object.assign({}, rules));
+        if (String(name) === "default" && !POLICIES.has("default")) POLICIES.set("default", p);
+        return p;
+      }
+      isHTML(v) { return v instanceof TrustedHTML; }
+      isScript(v) { return v instanceof TrustedScript; }
+      isScriptURL(v) { return v instanceof TrustedScriptURL; }
+      get emptyHTML() { return EMPTY_HTML; }
+      get emptyScript() { return EMPTY_SCRIPT; }
+      getAttributeType() { return null; }
+      getPropertyType() { return null; }
+      get defaultPolicy() { return POLICIES.get("default") || null; }
+    }
+    Object.assign(extraInterfaces, { TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory });
+    TRUSTED_TYPES = new TrustedTypePolicyFactory(TT_KEY);
+  }
   extraInterfaces.NodeFilter = Object.assign(extraInterfaces.NodeFilter, { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128 });
   for (const n of Object.keys(extraInterfaces)) {
     if (!(n in G)) Object.defineProperty(G, n, { value: extraInterfaces[n], writable: true, configurable: true, enumerable: false });
@@ -2449,13 +2497,11 @@
     createImageBitmap: [1, () => Promise.reject(new DOMException("The object is in an invalid state.", "InvalidStateError"))],
   };
   const WINDOW_ATTRS = {
-    navigation: () => null, event: () => CURRENT_EVENT, clientInformation: () => G.navigator, external: () => EXTERNAL,
+    event: () => CURRENT_EVENT, clientInformation: () => G.navigator, external: () => EXTERNAL,
     mozInnerScreenX: () => G.screenX || 0, mozInnerScreenY: () => G.screenY || 0,
     scrollMaxX: () => Math.max(0, (G.document.documentElement ? G.document.documentElement.scrollWidth : 0) - G.innerWidth),
     scrollMaxY: () => Math.max(0, (G.document.documentElement ? G.document.documentElement.scrollHeight : 0) - G.innerHeight),
-    fullScreen: () => false, InstallTrigger: () => undefined, cookieStore: () => null, originAgentCluster: () => false,
-    documentPictureInPicture: () => null, pushManager: () => null, speechSynthesis: () => null, caches: () => null,
-    scheduler: () => null, trustedTypes: () => null,
+    fullScreen: () => false, originAgentCluster: () => false, trustedTypes: () => TRUSTED_TYPES,
   };
   const EXTERNAL = { AddSearchProvider() {}, IsSearchProviderInstalled() { return 0; } };
   function shapeWindow() {

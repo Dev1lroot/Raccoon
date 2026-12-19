@@ -359,7 +359,7 @@
     appendChild(c) { return this.insertBefore(c, null); }
     insertBefore(c, ref) {
       if (c instanceof DocumentFragment) { for (const k of c.childNodes) this.insertBefore(k, ref); return c; }
-      if (!H.insert(this.__rc_id, idOf(c), ref ? idOf(ref) : -1)) throw new DOMException("HierarchyRequestError", "HierarchyRequestError");
+      if (!H.insert(this.__rc_id, idOf(c), ref ? idOf(ref) : -1)) throw new DOMException("Node.insertBefore: Cannot insert node here", "HierarchyRequestError");
       afterInsert(c);
       changed("childList", this, { added: c });
       return c;
@@ -581,7 +581,7 @@
     focus() { if (G.document.__rc_focus !== this) { H.setFocus(this.__rc_id); focusTo(this); } }
     blur() { if (G.document.__rc_focus === this) { H.setFocus(-1); focusTo(null); } }
     click() { this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); }
-    attachShadow() { const f = G.document.createDocumentFragment(); this.shadowRoot = null; return f; }
+    attachShadow() { return G.document.createDocumentFragment(); }
     animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, finish() {}, addEventListener() {}, onfinish: null }; }
     getAnimations() { return []; }
     requestFullscreen() { return Promise.reject(new Error("not supported")); }
@@ -2516,13 +2516,72 @@
     "toString", "validity", "checkValidity", "reportValidity", "setCustomValidity", "willValidate", "validationMessage", "labels", "form",
     "value", "name", "disabled", "type", "autocomplete", "required", "placeholder", "readOnly", "maxLength", "minLength", "selectionStart",
     "selectionEnd", "selectionDirection", "select", "setSelectionRange", "setRangeText", "defaultValue"]);
+  // Results of members we don't implement, keyed "Interface.member" or "member". Firefox's
+  // promise-returning methods return promises here too.
+  const notAllowed = () => Promise.reject(new DOMException("The request is not allowed by the user agent or the platform in the current context.", "NotAllowedError"));
+  const notSupported = () => Promise.reject(new DOMException("Operation is not supported", "NotSupportedError"));
   const METHOD_RESULTS = {
     getAnimations: () => [], checkVisibility: () => true, getClientRects: () => [], hasPointerCapture: () => false,
     checkValidity: () => true, reportValidity: () => true, canPlayType: () => "", isDefaultNamespace: () => false,
+    lookupNamespaceURI: () => null, lookupPrefix: () => null,
     getBoxQuads: () => [], toJSON() { const o = {}; for (const k in this) if (typeof this[k] !== "function") o[k] = this[k]; return o; },
+    "Document.hasStorageAccess": () => Promise.resolve(true), "Document.requestStorageAccess": () => Promise.resolve(),
+    "Document.exitPictureInPicture": () => Promise.reject(new DOMException("No picture-in-picture element", "InvalidStateError")),
+    "Document.queryCommandEnabled": () => false, "Document.queryCommandIndeterm": () => false, "Document.queryCommandState": () => false,
+    "Document.queryCommandValue": () => "", "Document.createAttribute"(n) { return new Attr(null, String(n).toLowerCase(), ""); },
+    "Document.createAttributeNS"(ns, n) { return new Attr(null, String(n), ""); },
+    "Document.getElementsByTagNameNS"(ns, n) { return this.getElementsByTagName(n); },
+    "Element.getElementsByTagNameNS"(ns, n) { return this.getElementsByTagName(n); },
+    "Element.hasAttributeNS"(ns, n) { return this.hasAttribute(n); },
+    "Element.getAttributeNodeNS"(ns, n) { return this.getAttributeNode ? this.getAttributeNode(n) : null; },
+    "Element.mozMatchesSelector"(s) { return this.matches(s); },
+    "Element.getHTML"() { return this.innerHTML; }, "Element.setHTMLUnsafe"(h) { this.innerHTML = h; }, "Element.setHTML"(h) { this.innerHTML = h; },
+    "Element.setAttributeNode"(a) { const old = this.getAttributeNode ? this.getAttributeNode(a.name) : null; this.setAttribute(a.name, a.value); return old; },
+    "Element.removeAttributeNode"(a) { this.removeAttribute(a.name); return a; },
+    "Element.requestPointerLock": () => Promise.resolve(),
+    "CharacterData.substringData"(o, c) { return this.data.substr(o, c); },
+    "CharacterData.insertData"(o, d) { this.data = this.data.slice(0, o) + d + this.data.slice(o); },
+    "CharacterData.deleteData"(o, c) { this.data = this.data.slice(0, o) + this.data.slice(o + c); },
+    "CharacterData.replaceData"(o, c, d) { this.data = this.data.slice(0, o) + d + this.data.slice(o + c); },
+    "DocumentFragment.querySelector"(s) { for (const c of this.children || []) { if (c.matches(s)) return c; const r = c.querySelector(s); if (r) return r; } return null; },
+    "DocumentFragment.querySelectorAll"(s) { const out = []; for (const c of this.children || []) { if (c.matches(s)) out.push(c); out.push(...c.querySelectorAll(s)); } return out; },
+    "DocumentFragment.getElementById"(id) { return METHOD_RESULTS["DocumentFragment.querySelector"].call(this, "#" + CSS.escape(String(id))); },
+    "DocumentFragment.append"(...n) { for (const x of n) this.appendChild(typeof x === "string" ? G.document.createTextNode(x) : x); },
+    "DocumentFragment.prepend"(...n) { const f = this.firstChild; for (const x of n) this.insertBefore(typeof x === "string" ? G.document.createTextNode(x) : x, f); },
+    "DocumentFragment.replaceChildren"(...n) { while (this.firstChild) this.removeChild(this.firstChild); METHOD_RESULTS["DocumentFragment.append"].apply(this, n); },
+    "HTMLSelectElement.item"(i) { return this.options ? this.options[i] || null : null; },
+    "HTMLSelectElement.add"(o, b) { this.insertBefore(o, typeof b === "number" ? (this.options[b] || null) : b || null); },
+    "HTMLDialogElement.requestClose"() { this.close(); },
+    "Clipboard.read": notAllowed, "Clipboard.readText": notAllowed, "Clipboard.write": notAllowed, "Clipboard.writeText": notAllowed,
+    "CredentialsContainer.create": notSupported, "CredentialsContainer.get": notSupported, "CredentialsContainer.store": notSupported,
+    "CredentialsContainer.preventSilentAccess": () => Promise.resolve(),
+    "LockManager.request"(name, o, cb) { const f = typeof o === "function" ? o : cb; return Promise.resolve().then(() => f && f({ name: String(name), mode: "exclusive" })); },
+    "LockManager.query": () => Promise.resolve({ held: [], pending: [] }),
+    "MediaDevices.enumerateDevices": () => Promise.resolve([]), "MediaDevices.getUserMedia": notAllowed, "MediaDevices.getDisplayMedia": notAllowed,
+    "MediaDevices.selectAudioOutput": notAllowed, "MediaDevices.getSupportedConstraints": () => ({}),
+    "Navigator.requestMediaKeySystemAccess": notSupported, "Navigator.requestMIDIAccess": notAllowed, "Navigator.getGamepads": () => [],
+    "Navigator.javaEnabled": () => false, "Navigator.taintEnabled": () => false, "Navigator.sendBeacon": () => true, "Navigator.getAutoplayPolicy": () => "allowed",
+    "Permissions.query"(d) { return Promise.resolve({ name: d && d.name, state: "prompt", onchange: null, addEventListener() {}, removeEventListener() {} }); },
+    "ServiceWorkerContainer.getRegistration": () => Promise.resolve(undefined), "ServiceWorkerContainer.getRegistrations": () => Promise.resolve([]),
+    "ServiceWorkerContainer.register": () => Promise.reject(new DOMException("The operation is insecure.", "SecurityError")),
+    "StorageManager.estimate": () => Promise.resolve({ usage: 0, quota: 10737418240 }), "StorageManager.persist": () => Promise.resolve(false),
+    "StorageManager.persisted": () => Promise.resolve(false), "StorageManager.getDirectory": () => Promise.reject(new DOMException("Security error when calling GetDirectory", "SecurityError")),
+    "SubtleCrypto.decrypt": notSupported, "SubtleCrypto.deriveBits": notSupported, "SubtleCrypto.deriveKey": notSupported, "SubtleCrypto.digest": notSupported,
+    "SubtleCrypto.encrypt": notSupported, "SubtleCrypto.exportKey": notSupported, "SubtleCrypto.generateKey": notSupported, "SubtleCrypto.importKey": notSupported,
+    "SubtleCrypto.sign": notSupported, "SubtleCrypto.unwrapKey": notSupported, "SubtleCrypto.verify": notSupported, "SubtleCrypto.wrapKey": notSupported,
+    "WakeLock.request": notAllowed, "ScreenOrientation.lock": notSupported, "FontFaceSet.load": () => Promise.resolve([]), "FontFaceSet.check": () => true,
+    "FontFaceSet.has": () => false, "FontFaceSet.forEach"() {}, "FontFaceSet.entries": () => [][Symbol.iterator](), "FontFaceSet.values": () => [][Symbol.iterator](), "FontFaceSet.keys": () => [][Symbol.iterator](),
+    "Headers.getSetCookie": () => [], "Range.toString": () => "", "Selection.toString": () => "", "Range.getClientRects": () => [],
+    "Range.getBoundingClientRect": () => new DOMRect(0, 0, 0, 0), "Selection.getRangeAt": () => { throw new DOMException("Selection.getRangeAt: 0 is out of range", "IndexSizeError"); },
+    "Range.cloneRange"() { return Object.create(Object.getPrototypeOf(this)); }, "Range.cloneContents": () => G.document.createDocumentFragment(),
+    "Range.extractContents": () => G.document.createDocumentFragment(), "Range.createContextualFragment"(h) { const t = G.document.createElement("template"); t.innerHTML = h; return t.content; },
+    "Range.isPointInRange": () => false, "Range.intersectsNode": () => false, "Range.comparePoint": () => 0, "Range.compareBoundaryPoints": () => 0,
+    "Selection.containsNode": () => false,
   };
   const shapeAttr = { get: Element.prototype.getAttribute, has: Element.prototype.hasAttribute, set: Element.prototype.setAttribute, del: Element.prototype.removeAttribute };
   let SHAPED = false;
+  const SHAPE_STUBS = [];
+  H.shapeStubs = () => SHAPE_STUBS.join(" ");
   function shapeInterfaces(only) {
     const named = (f, n, len) => { Object.defineProperty(f, "name", { value: n, configurable: true }); Object.defineProperty(f, "length", { value: len, configurable: true }); return f; };
     const protoOf = n => { const C = G[n]; return typeof C === "function" && C.prototype ? C.prototype : null; };
@@ -2550,22 +2609,19 @@
     for (const [name, , members] of IFACE_TABLE) ffMembers.set(name, new Set(members.map(m => m[0])));
     if (!only) {
     // 1. Real classes for interfaces that are missing or share another's class.
-    const seen = new Map();
-    for (const n of Object.getOwnPropertyNames(G)) {
-      const C = G[n];
-      if (typeof C === "function" && C.prototype && /^[A-Z]/.test(n) && !seen.has(C)) seen.set(C, n);
-    }
     for (const [name, parent] of IFACE_TABLE) {
       const C = G[name];
-      const aliased = typeof C === "function" && seen.get(C) !== name && seen.has(C);
+      // Another interface's class under this name (HTMLDocument: Document, ...).
+      const aliased = typeof C === "function" && C.name !== name;
       if (typeof C === "function" && !aliased) continue;
       if (aliased && Array.prototype.isPrototypeOf(C.prototype)) continue;
       const Parent = parent ? G[parent] : null;
       if (parent && typeof Parent !== "function") continue;
       const illegal = /^(HTML|SVG).*Element$|^(DOMStringMap|ValidityState|AbstractRange|XMLHttpRequestEventTarget|StyleSheetList|FontFaceSet|WakeLock|HTMLDocument)$/.test(name);
-      const N = Parent
-        ? (illegal ? { [name]: class extends Parent { constructor() { throw new TypeError("Illegal constructor."); } } }[name] : { [name]: class extends Parent {} }[name])
-        : (illegal ? { [name]: class { constructor() { throw new TypeError("Illegal constructor."); } } }[name] : { [name]: class {} }[name]);
+      // Illegal to construct directly; subclasses' super() calls still work.
+      let N;
+      if (Parent) N = { [name]: class extends Parent { constructor(...a) { if (illegal && new.target === N) throw new TypeError("Illegal constructor."); super(...a); } } }[name];
+      else N = { [name]: class { constructor() { if (illegal && new.target === N) throw new TypeError("Illegal constructor."); } } }[name];
       Object.defineProperty(G, name, { value: N, writable: true, configurable: true, enumerable: false });
     }
     // 2. Firefox's inheritance, keeping the members Firefox has that we only got from the old chain.
@@ -2616,9 +2672,10 @@
         const fail = (what) => new TypeError("'" + what + "' called on an object that does not implement interface " + name + ".");
         if (kind === "v") { Object.defineProperty(P, k, { value: resolve({}, def, k), enumerable: true }); continue; }
         if (kind === "f") {
-          const r = METHOD_RESULTS[k];
+          const r = METHOD_RESULTS[name + "." + k] || METHOD_RESULTS[k];
           const f = named({ [k](...a) { if (!P.isPrototypeOf(this)) throw fail(k); return r ? r.apply(this, a) : undefined; } }[k], k, def);
           Object.defineProperty(P, k, { value: f, writable: true, enumerable: en !== 0, configurable: true });
+          SHAPE_STUBS.push(name + "." + k);
           continue;
         }
         const attr = k.toLowerCase();

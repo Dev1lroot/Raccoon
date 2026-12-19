@@ -8952,6 +8952,22 @@ static void js_debug_throw_value(JSContext *ctx, JSValueConst v)
         fprintf(stderr, "raccoon[qjs-throwv]: %s at %.60s:%d:%d\n", desc, topfn ? topfn : "?", line, col);
         JS_FreeCString(ctx, topfn);
     }
+    if (getenv("RACCOON_QJS_THROW_STACK")) {
+        int depth = 0;
+        for (sf = ctx->rt->current_stack_frame; sf && depth < 12; sf = sf->prev_frame, depth++) {
+            JSFunctionBytecode *b = JS_GetFunctionBytecode(sf->cur_func);
+            const char *fn, *name;
+            int l = -1, c = 0;
+            if (!b) { fprintf(stderr, "    #%d [native]\n", depth); continue; }
+            fn = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
+            name = JS_AtomToCString(ctx, b->func_name);
+            if (sf->cur_pc)
+                l = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, &c);
+            fprintf(stderr, "    #%d %s @ %.90s:%d:%d\n", depth, name ? name : "?", fn ? fn : "?", l, c);
+            JS_FreeCString(ctx, fn);
+            JS_FreeCString(ctx, name);
+        }
+    }
 }
 
 /* Raccoon: RACCOON_QJS_WATCH_PROP=<name> prints a stack whenever code from

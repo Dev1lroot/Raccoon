@@ -352,7 +352,10 @@
       // On Text/Comment nodes this replaces the data (DOM §4.4): a
       // characterData mutation, which e.g. Polymer's microtask queue uses.
       if (t === 3 || t === 8) { H.setText(this.__rc_id, v == null ? "" : String(v)); changed("characterData", this); return; }
-      H.setText(this.__rc_id, v == null ? "" : String(v)); changed("childList", this);
+      const gone = ceChildrenLeaving(this);
+      H.setText(this.__rc_id, v == null ? "" : String(v));
+      ceLeft(gone);
+      changed("childList", this);
     }
     get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? H.text(this.__rc_id) : null; }
     set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8) { H.setText(this.__rc_id, String(v)); changed("characterData", this); } }
@@ -362,7 +365,13 @@
     appendChild(c) { return this.insertBefore(c, null); }
     insertBefore(c, ref) {
       if (c instanceof DocumentFragment) { for (const k of c.childNodes) this.insertBefore(k, ref); return c; }
+      // Moving a node first removes it from where it is (DOM §4.2.3):
+      // custom elements in it get disconnectedCallback before
+      // connectedCallback, and the old parent gets its mutation record.
+      const old = c.parentNode, was = CE.size && old !== null && c.isConnected;
       if (!H.insert(this.__rc_id, idOf(c), ref ? idOf(ref) : -1)) throw new DOMException("Node.insertBefore: Cannot insert node here", "HierarchyRequestError");
+      if (was) ceConnected(c, false);
+      if (old) changed("childList", old, { removed: c });
       afterInsert(c);
       changed("childList", this, { added: c });
       return c;
@@ -402,7 +411,7 @@
     get lastElementChild() { const c = H.children(this.__rc_id).filter(i => H.nodeType(i) === 1); return c.length ? wrap(c[c.length - 1]) : null; },
     append(...n) { for (const x of n) this.appendChild(toNode(x)); },
     prepend(...n) { const f = this.firstChild; for (const x of n) this.insertBefore(toNode(x), f); },
-    replaceChildren(...n) { for (const c of this.childNodes) this.removeChild(c); this.append(...n); },
+    replaceChildren(...n) { for (const c of Array.from(this.childNodes)) this.removeChild(c); this.append(...n); },
     querySelector(s) { const r = H.query(this.__rc_id, String(s), true); if (r === null) throw new DOMException(qsContext(this, "querySelector") + ": '" + s + "' is not a valid selector", "SyntaxError"); return r.length ? wrap(r[0]) : null; },
     querySelectorAll(s) { const r = H.query(this.__rc_id, String(s), false); if (r === null) throw new DOMException(qsContext(this, "querySelectorAll") + ": '" + s + "' is not a valid selector", "SyntaxError"); return list(r); },
     getElementsByTagName(t) { return list(H.query(this.__rc_id, t === "*" ? "*" : String(t).replace(/[^\w-]/g, ""), false) || []); },
@@ -546,7 +555,7 @@
     removeAttributeNS(_, n) { this.removeAttribute(n); }
     toggleAttribute(n, f) { const has = this.hasAttribute(n); const want = f === undefined ? !has : !!f; if (want && !has) this.setAttribute(n, ""); else if (!want && has) this.removeAttribute(n); return want; }
     get innerHTML() { return H.html(this.__rc_id, false); }
-    set innerHTML(v) { H.setHTML(this.__rc_id, String(v == null ? "" : v)); afterInsert(this, true); changed("childList", this); }
+    set innerHTML(v) { const gone = ceChildrenLeaving(this); H.setHTML(this.__rc_id, String(v == null ? "" : v)); ceLeft(gone); afterInsert(this, true); changed("childList", this); }
     get outerHTML() { return H.html(this.__rc_id, true); }
     set outerHTML(v) { const p = this.parentNode; if (!p) return; const t = G.document.createElement("template"); t.innerHTML = v; const f = t.content; p.insertBefore(f, this); this.remove(); }
     insertAdjacentHTML(pos, html) {
@@ -607,6 +616,9 @@
   // Custom elements.
   const CE = new Map(), CE_BY_CTOR = new Map(), CE_WAIT = new Map();
   let UPGRADING = -1;
+  // Node ids of custom elements that have been constructed (by upgrade or
+  // by their constructor), so each is constructed only once.
+  const UPGRADED = new Set();
   // The wrapper being upgraded: scripts may already hold it, so it keeps
   // its identity (only its prototype changes), as in browsers.
   let UPGRADE_OBJ = null;
@@ -636,8 +648,7 @@
     for (const id of ids) {
       const def = CE.get(H.nodeName(id));
       if (!def) continue;
-      const w = WRAP.get(id);
-      if (!w || !(w instanceof def.C)) upgrade(id, def);
+      if (!UPGRADED.has(id)) upgrade(id, def);
     }
   }
   function upgradeOnly(id, def) {
@@ -650,12 +661,19 @@
     UPGRADE_OBJ = null;
     if (!el || el.__rc_id !== id) { el = WRAP.get(id) || Object.create(def.C.prototype); Object.setPrototypeOf(el, def.C.prototype); el.__rc_id = id; }
     WRAP.set(id, el);
+    UPGRADED.add(id);
     return el;
   }
   function ceCall(el, cb, ...args) {
     const f = el && el[cb];
     if (typeof f === "function") { try { f.apply(el, args); } catch (e) { reportError(e); } }
   }
+  // Children about to be dropped by textContent/innerHTML: the connected
+  // ones get disconnectedCallback once they are gone (ceLeft).
+  function ceChildrenLeaving(p) {
+    return CE.size && p.isConnected ? Array.from(p.childNodes) : null;
+  }
+  function ceLeft(gone) { if (gone) for (const c of gone) ceConnected(c, false); }
   function ceConnected(node, on) {
     const ids = node.nodeType === 1 ? [node.__rc_id] : [];
     if (node.nodeType === 1 || node.nodeType === 11) ids.push(...H.descendantElements(node.__rc_id));
@@ -663,7 +681,7 @@
       const def = CE.get(H.nodeName(id));
       if (!def) continue;
       const w = WRAP.get(id);
-      if (!w || !(w instanceof def.C)) {
+      if (!UPGRADED.has(id)) {
         // Not upgraded yet: connecting upgrades it (which runs its
         // connectedCallback); disconnecting a plain element does nothing.
         if (on) ceCall(upgrade(id, def), "connectedCallback");
@@ -680,6 +698,7 @@
         const old = UPGRADE_OBJ;
         UPGRADE_OBJ = null; UPGRADING = -1;
         Object.setPrototypeOf(old, new.target.prototype);
+        UPGRADED.add(old.__rc_id);
         return old;
       }
       if (UPGRADING >= 0) { this.__rc_id = UPGRADING; UPGRADING = -1; }
@@ -689,6 +708,7 @@
         this.__rc_id = H.createElement(name, false);
       }
       WRAP.set(this.__rc_id, this);
+      UPGRADED.add(this.__rc_id);
     }
     attachInternals() { return { setFormValue() {}, setValidity() {}, states: new Set(), form: null, labels: [], checkValidity: () => true, reportValidity: () => true }; }
     get title() { return this.getAttribute("title") || ""; } set title(v) { this.setAttribute("title", v); }

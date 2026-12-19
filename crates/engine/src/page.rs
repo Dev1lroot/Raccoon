@@ -405,6 +405,9 @@ impl Page {
         if regen {
             // External sheets with media attributes: filter at the sheet level.
             let mut sheets: Vec<(Origin, &Stylesheet)> = vec![(Origin::UserAgent, style::ua_stylesheet())];
+            if self.doc.quirks() {
+                sheets.push((Origin::UserAgent, style::quirks_stylesheet()));
+            }
             let ext_media: HashMap<String, MediaQueryList> = self
                 .slots
                 .iter()

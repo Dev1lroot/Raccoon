@@ -181,6 +181,9 @@ pub enum Widget {
     Swatch(Color),
     /// A `<select size>` list box: highlighted rows (line indices).
     ListBox { selected: Vec<usize> },
+    /// A `<fieldset>` whose child `legend` sits on its top border; layout
+    /// fills in where the border line runs (`line_y`) and the gap in it.
+    Fieldset { legend: usize, line_y: f32, gap: (f32, f32) },
     /// A text field being edited: the caret (line, x from the line's text
     /// start) and selected spans (line, x0, x1).
     Edit { caret: (usize, f32), sel: Vec<(usize, f32, f32)>, single_line: bool },
@@ -191,6 +194,8 @@ pub struct LayoutBox {
     pub kind: BoxKind,
     /// Natively drawn control parts (see [`Widget`]).
     pub widget: Option<Widget>,
+    /// Buttons: content is centred vertically in a taller box.
+    pub center_v: bool,
     pub node: Option<NodeId>,
     pub style: Arc<ComputedStyle>,
     pub children: Vec<LayoutBox>,
@@ -237,6 +242,7 @@ impl LayoutBox {
         LayoutBox {
             kind,
             widget: None,
+            center_v: false,
             node,
             style,
             children: Vec::new(),
@@ -633,7 +639,10 @@ impl LayoutBox {
                 if self.ifc.is_some() {
                     self.layout_inline(ctx, floats, child_abs, definite_h)
                 } else {
-                    self.layout_block_children(ctx, floats, child_abs, definite_h)
+                    match self.widget {
+                        Some(Widget::Fieldset { legend, .. }) if legend < self.children.len() => self.layout_fieldset(ctx, floats, child_abs, definite_h, legend),
+                        _ => self.layout_block_children(ctx, floats, child_abs, definite_h),
+                    }
                 }
             }
         };
@@ -649,6 +658,12 @@ impl LayoutBox {
             h = (bh - self.padding.v() - self.border.v()).max(0.0);
         }
         self.content.h = h.max(0.0);
+        if self.center_v && self.content.h > content_h + 0.5 && !matches!(self.kind, BoxKind::Flex | BoxKind::Grid) {
+            let dy = ((self.content.h - content_h) / 2.0).floor();
+            crate::scroll::shift_content(self, 0.0, dy);
+            self.first_baseline = self.first_baseline.map(|b| b + dy);
+            self.last_baseline = self.last_baseline.map(|b| b + dy);
+        }
         // Absolutely positioned descendants laid out before this box's
         // height was known: redo those that depend on it (top + bottom,
         // bottom alone, percentages of the height).
@@ -1254,6 +1269,27 @@ impl LayoutBox {
     // Flexbox
     // -----------------------------------------------------------------
 
+    /// A fieldset's rendered legend straddles the top border; the content
+    /// starts below whichever is taller (HTML §15.3.13).
+    fn layout_fieldset(&mut self, ctx: &mut LayoutCtx, floats: &mut FloatCtx, abs: AbsCb, definite_h: Option<f32>, k: usize) -> f32 {
+        let mut lg = self.children.remove(k);
+        let top = self.content.y - self.padding.t - self.border.t;
+        lg.layout(ctx, Constraint { x: self.content.x, y: top, cb_w: self.content.w, cb_h: None, width: WidthMode::Shrink, height: None }, None, abs);
+        let mb = lg.margin_box();
+        lg.translate(self.content.x - mb.x, top - mb.y);
+        let lh = mb.h;
+        let bt = self.border.t;
+        let extra = (lh - bt).max(0.0);
+        self.padding.t += extra;
+        self.content.y += extra;
+        let line_y = top + extra / 2.0;
+        let mb = lg.margin_box();
+        let h = self.layout_block_children(ctx, floats, abs, definite_h.map(|h| (h - extra).max(0.0)));
+        self.children.insert(k, lg);
+        self.widget = Some(Widget::Fieldset { legend: k, line_y, gap: (mb.x, mb.right()) });
+        h
+    }
+
     fn layout_flex(&mut self, ctx: &mut LayoutCtx, definite_h: Option<f32>, abs: AbsCb, cb_h: Option<f32>) -> f32 {
         let s = self.style.clone();
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
@@ -1605,9 +1641,22 @@ impl LayoutBox {
                 (0.0, 0.0)
             };
             let total_h = definite_h.unwrap_or(used);
+            // Auto margins on the main axis take the free space first
+            // (CSS Flexbox §8.1); justify-content then has none left.
+            let n_auto: usize = placed.iter().map(|(i, _)| children[*i].style.margin[0].is_none() as usize + children[*i].style.margin[2].is_none() as usize).sum();
+            let (start, between) = if free > 0.0 && n_auto > 0 { (0.0, 0.0) } else { (start, between) };
+            let auto_share = if free > 0.0 && n_auto > 0 { free / n_auto as f32 } else { 0.0 };
+            let mut auto_acc = 0.0;
             for (n, (i, py)) in placed.iter().enumerate() {
                 let ch = &mut children[*i];
                 let cs = ch.style.clone();
+                if cs.margin[0].is_none() {
+                    auto_acc += auto_share;
+                }
+                let py = &(py + auto_acc);
+                if cs.margin[2].is_none() {
+                    auto_acc += auto_share;
+                }
                 let mb = ch.margin_box();
                 let align = if cs.align_self == Align::Auto { s.align_items } else { cs.align_self };
                 let cx = if cs.margin[1].is_none() && cs.margin[3].is_none() {

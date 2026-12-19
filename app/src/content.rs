@@ -3773,6 +3773,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             d.sync_edit();
         }
     });
+    def!("quirks", |d| -> bool { d.page.doc.quirks() });
     def!("pageSelection", |d| -> String {
         // Text fields: their own selection.
         if let Some(n) = d.focus {

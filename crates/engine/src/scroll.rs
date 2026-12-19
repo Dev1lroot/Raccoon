@@ -75,7 +75,7 @@ fn extent(b: &LayoutBox, right: &mut f32, bottom: &mut f32) {
 }
 
 /// Move the content of `b` (not its own box) by (dx, dy).
-fn shift_content(b: &mut LayoutBox, dx: f32, dy: f32) {
+pub(crate) fn shift_content(b: &mut LayoutBox, dx: f32, dy: f32) {
     for l in &mut b.lines {
         l.rect.x += dx;
         l.rect.y += dy;

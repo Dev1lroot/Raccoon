@@ -82,7 +82,10 @@ impl<'a> Painter<'a> {
         if s.visibility_hidden || s.masked {
             return;
         }
-        let bb = b.border_box();
+        let mut bb = b.border_box();
+        if let Some(Widget::Fieldset { line_y, .. }) = &b.widget {
+            bb = Rect::new(bb.x, *line_y, bb.w, (bb.bottom() - line_y).max(0.0));
+        }
         if bb.w <= 0.0 && bb.h <= 0.0 {
             return;
         }
@@ -128,6 +131,28 @@ impl<'a> Painter<'a> {
                 }
                 BackgroundImage::None => {}
             }
+        }
+        if let Some(Widget::Fieldset { line_y, gap, .. }) = &b.widget {
+            // The border runs through the legend's middle, with a gap.
+            let r = Rect::new(bb.x, *line_y, bb.w, bb.bottom() - line_y);
+            let w = [b.border.t, b.border.r, b.border.b, b.border.l];
+            let col = |i: usize| {
+                let c = s.border_color[i].unwrap_or(s.color);
+                let c = if matches!(s.border_style[i], BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset) { shade(c, 0.75) } else { c };
+                c.with_alpha_mul(opacity)
+            };
+            let mut push = |rect: Rect, c: Color| {
+                if rect.w > 0.0 && rect.h > 0.0 && !matches!(s.border_style[0], BorderStyle::None | BorderStyle::Hidden) {
+                    self.out.push(DisplayItem::Rect { rect, color: c, radii: [0.0; 4], blur: 0.0 });
+                }
+            };
+            let (g0, g1) = (gap.0.max(r.x), gap.1.min(r.right()));
+            push(Rect::new(r.x, r.y, (g0 - r.x).max(0.0), w[0]), col(0));
+            push(Rect::new(g1, r.y, (r.right() - g1).max(0.0), w[0]), col(0));
+            push(Rect::new(r.right() - w[1], r.y, w[1], r.h), col(1));
+            push(Rect::new(r.x, r.bottom() - w[2], r.w, w[2]), col(2));
+            push(Rect::new(r.x, r.y, w[3], r.h), col(3));
+            return;
         }
         self.paint_border(b, &bb, radii, opacity);
     }
@@ -608,6 +633,7 @@ impl<'a> Painter<'a> {
                     rect(&mut self.out, Rect::new((sx + caret.1).round(), line.rect.y, 1.0, h), b.style.color, 0.0);
                 }
             }
+            Widget::Fieldset { .. } => {}
             Widget::ListBox { selected } => {
                 for &i in selected {
                     if let Some(l) = b.lines.get(i) {

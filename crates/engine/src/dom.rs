@@ -92,6 +92,43 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Quirks mode (HTML §13.2.6.4.1): no doctype, or a legacy one.
+    /// Limited-quirks doctypes count as standards mode here.
+    pub fn quirks(&self) -> bool {
+        let dt = self.nodes[0].children.iter().find_map(|&c| match &self.nodes[c.idx()].data {
+            NodeData::Doctype(d) => Some(d.to_ascii_lowercase()),
+            _ => None,
+        });
+        let Some(d) = dt else { return true };
+        let d = d.trim();
+        let name = d.split_whitespace().next().unwrap_or("");
+        if name != "html" {
+            return true;
+        }
+        let quoted: Vec<&str> = d.split(|c| c == '"' || c == '\'').skip(1).step_by(2).collect();
+        let (public, system) = if d.contains(" public") { (quoted.first().copied(), quoted.get(1).copied()) } else { (None, quoted.first().copied()) };
+        if system == Some("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+            return true;
+        }
+        let Some(p) = public else { return false };
+        const LEGACY: &[&str] = &[
+            "+//silmaril//dtd html pro v0r11 19970101//", "-//as//dtd html 3.0 aswedit + extensions//",
+            "-//advasoft ltd//dtd html 3.0 aswedit + extensions//", "-//ietf//dtd html 2.0", "-//ietf//dtd html 3",
+            "-//ietf//dtd html level ", "-//ietf//dtd html strict", "-//ietf//dtd html//", "-//metrius//dtd metrius presentational//",
+            "-//microsoft//dtd internet explorer ", "-//netscape comm. corp.//dtd html//", "-//netscape comm. corp.//dtd strict html//",
+            "-//o'reilly and associates//dtd html ", "-//sq//dtd html 2.0 hotmetal + extensions//",
+            "-//softquad software//dtd hotmetal pro ", "-//softquad//dtd hotmetal pro ", "-//spyglass//dtd html 2.0 extended//",
+            "-//sun microsystems corp.//dtd hotjava html//", "-//sun microsystems corp.//dtd hotjava strict html//",
+            "-//w3c//dtd html 3 1995-03-24//", "-//w3c//dtd html 3.2", "-//w3c//dtd html 4.0 frameset//",
+            "-//w3c//dtd html 4.0 transitional//", "-//w3c//dtd html experimental 19960712//", "-//w3c//dtd html experimental 970421//",
+            "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html 3.0//", "-//webtechs//dtd mozilla html 2.0//", "-//webtechs//dtd mozilla html//",
+        ];
+        if matches!(p, "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3c/dtd html 4.0 transitional/en" | "html") || LEGACY.iter().any(|l| p.starts_with(l)) {
+            return true;
+        }
+        system.is_none() && (p.starts_with("-//w3c//dtd html 4.01 frameset//") || p.starts_with("-//w3c//dtd html 4.01 transitional//"))
+    }
+
     pub fn new() -> Self {
         Document {
             nodes: vec![Node { parent: None, children: Vec::new(), data: NodeData::Document }],

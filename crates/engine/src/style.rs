@@ -2735,6 +2735,17 @@ impl<'a> StyleEngine<'a> {
     }
 }
 
+/// Extra UA rules for quirks-mode documents.
+pub fn quirks_stylesheet() -> &'static Stylesheet {
+    static Q: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
+    Q.get_or_init(|| {
+        css::parse_stylesheet(
+            "table { font-size: medium; font-weight: normal; font-style: normal; line-height: normal; white-space: normal; }\n\
+             form { margin-bottom: 1em; }\n",
+        )
+    })
+}
+
 pub fn ua_stylesheet() -> &'static Stylesheet {
     static UA: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
     UA.get_or_init(|| css::parse_stylesheet(include_str!("ua.css")))

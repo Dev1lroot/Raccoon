@@ -194,6 +194,24 @@ pub struct FontContext {
     blobs: HashMap<FaceId, Option<Arc<Vec<u8>>>>,
 }
 
+/// The system's preferred family for sans-serif (0), serif (1) and
+/// monospace (2), asked of fontconfig once.
+fn system_generic(i: usize) -> Option<&'static str> {
+    static FAMS: std::sync::OnceLock<[Option<String>; 3]> = std::sync::OnceLock::new();
+    let fams = FAMS.get_or_init(|| {
+        let ask = |g: &str| -> Option<String> {
+            if !cfg!(unix) || cfg!(target_os = "macos") || cfg!(target_os = "android") {
+                return None;
+            }
+            let out = std::process::Command::new("fc-match").args(["-f", "%{family[0]}", g]).stderr(std::process::Stdio::null()).output().ok()?;
+            let f = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+            (!f.is_empty()).then_some(f)
+        };
+        [ask("sans-serif"), ask("serif"), ask("monospace")]
+    });
+    fams[i].as_deref()
+}
+
 const SANS: &[&str] = &[
     "Liberation Sans", "Arial", "DejaVu Sans", "Noto Sans", "Roboto", "Segoe UI", "Ubuntu",
     "Droid Sans", "FreeSans",
@@ -397,20 +415,35 @@ impl FontContext {
         for fam in families {
             let lower = fam.to_ascii_lowercase();
             let list: Vec<&str> = match lower.as_str() {
-                "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif"
-                | "helvetica" | "helvetica neue" | "arial" | "verdana" | "tahoma" | "segoe ui"
-                | "roboto" => {
+                // Generic families: the system's choice (fontconfig), as
+                // other browsers on Linux use.
+                "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => {
+                    let mut l: Vec<&str> = system_generic(0).into_iter().collect();
+                    l.extend_from_slice(SANS);
+                    l
+                }
+                "serif" | "ui-serif" => {
+                    let mut l: Vec<&str> = system_generic(1).into_iter().collect();
+                    l.extend_from_slice(SERIF);
+                    l
+                }
+                "monospace" | "ui-monospace" => {
+                    let mut l: Vec<&str> = system_generic(2).into_iter().collect();
+                    l.extend_from_slice(MONO);
+                    l
+                }
+                // Named fonts: metric-compatible substitutes first.
+                "helvetica" | "helvetica neue" | "arial" | "verdana" | "tahoma" | "segoe ui" | "roboto" => {
                     let mut l = vec![fam.as_str()];
                     l.extend_from_slice(SANS);
                     l
                 }
-                "serif" | "ui-serif" | "times" | "times new roman" | "georgia" => {
+                "times" | "times new roman" | "georgia" => {
                     let mut l = vec![fam.as_str()];
                     l.extend_from_slice(SERIF);
                     l
                 }
-                "monospace" | "ui-monospace" | "courier" | "courier new" | "menlo" | "monaco"
-                | "consolas" | "sfmono-regular" => {
+                "courier" | "courier new" | "menlo" | "monaco" | "consolas" | "sfmono-regular" => {
                     let mut l = vec![fam.as_str()];
                     l.extend_from_slice(MONO);
                     l

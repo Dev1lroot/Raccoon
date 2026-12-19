@@ -1592,7 +1592,7 @@
     get domain() { return G.location.hostname; }
     get referrer() { return H.referrer(); }
     get readyState() { return H.readyState(); }
-    get compatMode() { return "CSS1Compat"; }
+    get compatMode() { return H.quirks() ? "BackCompat" : "CSS1Compat"; }
     get characterSet() { return "UTF-8"; } get charset() { return "UTF-8"; } get inputEncoding() { return "UTF-8"; }
     get contentType() { return "text/html"; }
     get defaultView() { return G; }

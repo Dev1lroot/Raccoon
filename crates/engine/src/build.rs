@@ -230,8 +230,13 @@ impl<'a> Builder<'a> {
         }
         if is_form_control(&name) {
             self.build_form_control(&mut b, node, &name);
+            if name == "input" {
+                let ty = self.doc.element(node).and_then(|e| e.attr("type")).unwrap_or("").to_ascii_lowercase();
+                b.center_v = matches!(ty.as_str(), "submit" | "button" | "reset" | "file" | "color");
+            }
             return b;
         }
+        b.center_v = name == "button";
         if matches!(kind, BoxKind::Flex | BoxKind::Grid) {
             self.build_flex_items(&mut b, node);
             return b;
@@ -244,6 +249,12 @@ impl<'a> Builder<'a> {
         self.collect_children(node, &mut items);
         self.pseudo(node, false, &mut items);
         self.finish(&mut b, items);
+        if name == "fieldset" {
+            let k = b.children.iter().position(|c| c.node.map_or(false, |n| self.doc.tag_name(n) == Some("legend")) && !c.style.is_out_of_flow() && !c.inline_level);
+            if let Some(k) = k {
+                b.widget = Some(Widget::Fieldset { legend: k, line_y: 0.0, gap: (0.0, 0.0) });
+            }
+        }
         b
     }
 

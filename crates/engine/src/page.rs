@@ -31,6 +31,16 @@ impl ImageSizes for ImageTable {
     }
 }
 
+/// Fetch state of an image element's source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageState {
+    /// No source, or not requested (e.g. `display: none`).
+    None,
+    Pending,
+    Loaded,
+    Failed,
+}
+
 pub struct Page {
     pub url: Url,
     pub base: Url,
@@ -40,6 +50,7 @@ pub struct Page {
     sheet_cache: HashMap<String, Option<Stylesheet>>,
     requested_sheets: HashSet<String>,
     requested_images: HashSet<String>,
+    failed_images: HashSet<String>,
     pub images: ImageTable,
     pub state: ElementState,
     cascade: Option<(Cascade, (u32, u32), u64)>,
@@ -204,6 +215,7 @@ impl Page {
             sheet_cache: HashMap::new(),
             requested_sheets: HashSet::new(),
             requested_images: HashSet::new(),
+            failed_images: HashSet::new(),
             images: ImageTable::default(),
             state: ElementState::default(),
             cascade: None,
@@ -537,6 +549,36 @@ impl Page {
     }
 
     /// Natural size of an `<img>` element's loaded image.
+    /// Record that `url` could not be fetched or decoded.
+    pub fn set_image_failed(&mut self, url: &Url) {
+        self.failed_images.insert(url.to_string());
+    }
+
+    /// Load state of an `<img>`: what `HTMLImageElement.complete` and the
+    /// load/error events report.
+    pub fn image_state(&self, node: NodeId) -> ImageState {
+        let Some(url) = self.doc.element(node).and_then(img_src).and_then(|s| resolve(&self.base, &s)) else { return ImageState::None };
+        let key = url.as_str();
+        if self.images.image_size(key).is_some() {
+            ImageState::Loaded
+        } else if self.failed_images.contains(key) {
+            ImageState::Failed
+        } else if self.requested_images.contains(key) {
+            ImageState::Pending
+        } else {
+            ImageState::None
+        }
+    }
+
+    /// The `<img>` elements whose source is `url`.
+    pub fn img_nodes_for(&self, url: &Url) -> Vec<NodeId> {
+        self.doc
+            .elements_by_tag("img")
+            .into_iter()
+            .filter(|&n| self.doc.element(n).and_then(img_src).and_then(|s| resolve(&self.base, &s)).map_or(false, |u| u == *url))
+            .collect()
+    }
+
     pub fn natural_image_size(&self, node: NodeId) -> Option<(f32, f32)> {
         let e = self.doc.element(node)?;
         let src = img_src(e)?;

@@ -517,8 +517,26 @@
     toString() { return this.href; }
   }
   reflect(HTMLAnchorElement, ["target", "rel", "download", "hreflang", "type"]);
+  // Image load state: 0 none, 1 pending, 2 loaded, 3 failed.
+  const IMG_FIRED = new WeakMap();
+  function imgEvent(el, ok) {
+    const src = el.getAttribute("src") || "";
+    if (IMG_FIRED.get(el) === src) return;
+    IMG_FIRED.set(el, src);
+    const ev = new Event(ok ? "load" : "error");
+    ev.isTrusted = true;
+    el.dispatchEvent(ev);
+  }
+  G.__rcImageDone = function (ids, ok) { for (const id of ids) { const el = wrap(id); if (el) imgEvent(el, ok); } };
+  // A source that is already loaded (or failed) still fires its event.
+  function imgCheckCached(el) {
+    setTimeout(() => {
+      const s = H.imageState(el._id);
+      if (s === 2 || s === 3) imgEvent(el, s === 2);
+    }, 0);
+  }
   class HTMLImageElement extends HTMLElement {
-    get complete() { return true; }
+    get complete() { return H.imageState(this._id) !== 1; }
     get naturalWidth() { return H.imageSize(this._id)[0]; }
     get naturalHeight() { return H.imageSize(this._id)[1]; }
     get width() { return this.offsetWidth || this.naturalWidth; } set width(v) { this.setAttribute("width", v); }
@@ -803,6 +821,7 @@
     const tag = el.localName;
     if (tag === "link" && (name === "href" || name === "rel" || name === "media")) H.stylesChanged();
     else if (tag === "script" && name === "src") H.scriptInserted(el._id);
+    else if (tag === "img" && (name === "src" || name === "srcset")) imgCheckCached(el);
   }
 
   // ---------------------------------------------------------------------

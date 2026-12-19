@@ -942,9 +942,24 @@ impl Content {
                     return;
                 }
                 self.pending_images = self.pending_images.saturating_sub(1);
-                if let (Some(img), Some(doc)) = (image, &self.doc) {
-                    doc.borrow_mut().page.set_image_size(&url, img.natural.0, img.natural.1);
-                    self.need_frame = true;
+                let Some(doc) = self.doc.clone() else { return };
+                let ok = image.is_some();
+                match image {
+                    Some(img) => doc.borrow_mut().page.set_image_size(&url, img.natural.0, img.natural.1),
+                    None => doc.borrow_mut().page.set_image_failed(&url),
+                }
+                self.need_frame = true;
+                // <img> load/error events (pages such as YouTube keep images
+                // hidden until `load`).
+                if self.js.is_some() {
+                    let nodes: Vec<f64> = doc.borrow().page.img_nodes_for(&url).into_iter().map(|n| n.0 as f64).collect();
+                    if !nodes.is_empty() {
+                        self.call_js(move |ctx| {
+                            let f: Function = ctx.globals().get("__rcImageDone")?;
+                            f.call::<_, Value>((nodes, ok))?;
+                            Ok(())
+                        });
+                    }
                 }
             }
             LoadEvent::Script { id, url, text } => {
@@ -2672,6 +2687,15 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         match d.valid(id) {
             Some(n) => computed_value(&mut d, n, &prop),
             None => String::new(),
+        }
+    });
+    def!("imageState", |d, id: i64| -> i32 {
+        use raccoon_engine::page::ImageState;
+        match d.valid(id).map(|n| d.page.image_state(n)) {
+            Some(ImageState::Pending) => 1,
+            Some(ImageState::Loaded) => 2,
+            Some(ImageState::Failed) => 3,
+            _ => 0,
         }
     });
     def!("imageSize", |d, id: i64| -> Vec<f64> {

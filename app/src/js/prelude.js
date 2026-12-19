@@ -1092,8 +1092,23 @@
     toJSON() { return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom }; }
     static fromRect(r) { r = r || {}; return new DOMRect(r.x, r.y, r.width, r.height); }
   }
+  const DOMEXCEPTION_CODES = { INDEX_SIZE_ERR: 1, DOMSTRING_SIZE_ERR: 2, HIERARCHY_REQUEST_ERR: 3, WRONG_DOCUMENT_ERR: 4,
+    INVALID_CHARACTER_ERR: 5, NO_DATA_ALLOWED_ERR: 6, NO_MODIFICATION_ALLOWED_ERR: 7, NOT_FOUND_ERR: 8, NOT_SUPPORTED_ERR: 9,
+    INUSE_ATTRIBUTE_ERR: 10, INVALID_STATE_ERR: 11, SYNTAX_ERR: 12, INVALID_MODIFICATION_ERR: 13, NAMESPACE_ERR: 14,
+    INVALID_ACCESS_ERR: 15, VALIDATION_ERR: 16, TYPE_MISMATCH_ERR: 17, SECURITY_ERR: 18, NETWORK_ERR: 19, ABORT_ERR: 20,
+    URL_MISMATCH_ERR: 21, QUOTA_EXCEEDED_ERR: 22, TIMEOUT_ERR: 23, INVALID_NODE_TYPE_ERR: 24, DATA_CLONE_ERR: 25 };
+  // Legacy `code` for each named exception (WebIDL §2.8.1).
+  const DOMEXCEPTION_NAME_CODES = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
+    NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
+    SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17,
+    SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23,
+    InvalidNodeTypeError: 24, DataCloneError: 25 };
   class DOMException extends Error {
-    constructor(message, name) { super(message); this.name = name || "Error"; this.code = 0; }
+    constructor(message, name) {
+      super(message === undefined ? "" : String(message));
+      this.name = name === undefined ? "Error" : String(name);
+      this.code = DOMEXCEPTION_NAME_CODES[this.name] || 0;
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -1946,8 +1961,42 @@
   // native code for the platform's own functions (they happen to be written
   // in JS here) and interface prototypes carry their names, so that
   // Object.prototype.toString gives "[object Navigator]" as in browsers.
+  // WebIDL constants live on the interface object and on its prototype
+  // (so `node.ELEMENT_NODE` works), read-only and non-configurable.
+  const WEBIDL_CONSTANTS = {
+    Node: { ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6,
+      PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12,
+      DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8,
+      DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 },
+    Event: { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 },
+    KeyboardEvent: { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 },
+    XMLHttpRequest: { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 },
+    FileReader: { EMPTY: 0, LOADING: 1, DONE: 2 },
+    WebSocket: { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 },
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+    HTMLMediaElement: { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+      HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 },
+    MediaError: { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 },
+    Range: { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 },
+    CSSRule: { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7,
+      KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14 },
+    DOMException: DOMEXCEPTION_CODES,
+  };
+  function defineWebIdlConstants() {
+    for (const name in WEBIDL_CONSTANTS) {
+      const I = G[name];
+      if (typeof I !== "function") continue;
+      for (const [k, v] of Object.entries(WEBIDL_CONSTANTS[name])) {
+        for (const o of [I, I.prototype]) {
+          if (!o) continue;
+          try { Object.defineProperty(o, k, { value: v, writable: false, enumerable: true, configurable: false }); } catch (e) {}
+        }
+      }
+    }
+  }
   G.__rcSealNatives = function () {
     delete G.__rcSealNatives;
+    defineWebIdlConstants();
     PLATFORM_GLOBALS = Reflect.ownKeys(G).filter(k => typeof k === "string" && !k.startsWith("__rc"));
     markNatives(G);
     for (const n of ["document", "navigator", "location", "history", "screen", "performance", "localStorage", "sessionStorage",

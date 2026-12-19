@@ -77,17 +77,47 @@ pub fn set_level(l: Level) {
     LEVEL.store(l as u8, Ordering::Relaxed);
 }
 
+/// The Firefox version we present: Firefox ships every four weeks, so
+/// count releases from a known one (162, December 2026). A fixed number
+/// would fall further behind every month and make us stand out (servers
+/// treat very old browsers as suspect).
+pub fn firefox_version() -> u32 {
+    // 2026-12-08, days since the Unix epoch.
+    const ANCHOR_DAY: u64 = 20_795;
+    const ANCHOR_VERSION: u32 = 162;
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(ANCHOR_DAY);
+    ANCHOR_VERSION + (today.saturating_sub(ANCHOR_DAY) / 28) as u32
+}
+
 /// Sites gate their markup on the User-Agent, so like other independent
 /// engines we present a Gecko-compatible token followed by our own product.
-#[cfg(target_os = "android")]
-const NATIVE_UA: &str = concat!("Mozilla/5.0 (Android 14; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
-#[cfg(windows)]
-const NATIVE_UA: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
-#[cfg(not(any(windows, target_os = "android")))]
-const NATIVE_UA: &str = concat!("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
+fn native_ua() -> &'static str {
+    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        let v = firefox_version();
+        let platform = if cfg!(target_os = "android") {
+            "Android 14; Mobile"
+        } else if cfg!(windows) {
+            "Windows NT 10.0; Win64; x64"
+        } else {
+            "X11; Linux x86_64"
+        };
+        let gecko = if cfg!(target_os = "android") { format!("{v}.0") } else { "20100101".to_owned() };
+        format!("Mozilla/5.0 ({platform}; rv:{v}.0) Gecko/{gecko} Firefox/{v}.0 Raccoon/{}", env!("CARGO_PKG_VERSION"))
+    })
+}
 
-/// The most common desktop configuration: Firefox ESR on Windows 10.
-pub const DISGUISE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+/// The most common desktop configuration: current Firefox on Windows 10.
+pub fn disguise_ua() -> &'static str {
+    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        let v = firefox_version();
+        format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{v}.0) Gecko/20100101 Firefox/{v}.0")
+    })
+}
 
 /// What scripts and servers are told about the machine.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,7 +138,7 @@ pub struct Fingerprint {
 pub fn fingerprint() -> Fingerprint {
     if level() == Level::Ultra {
         Fingerprint {
-            user_agent: DISGUISE_UA,
+            user_agent: disguise_ua(),
             platform: "Win32",
             oscpu: "Windows NT 10.0; Win64; x64",
             screen: Some((1920, 1080)),
@@ -120,7 +150,7 @@ pub fn fingerprint() -> Fingerprint {
         }
     } else {
         Fingerprint {
-            user_agent: NATIVE_UA,
+            user_agent: native_ua(),
             platform: if cfg!(windows) { "Win32" } else if cfg!(target_os = "android") { "Linux armv81" } else { "Linux x86_64" },
             oscpu: if cfg!(windows) { "Windows NT 10.0; Win64; x64" } else { "Linux x86_64" },
             screen: None,

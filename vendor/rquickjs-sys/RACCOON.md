@@ -37,3 +37,25 @@ Firefox names it: `<caller file> line <caller line> > eval` (or
 
 `build.rs` now also declares `rerun-if-changed=quickjs`; upstream it only
 watches environment variables, so edits to the C sources were not rebuilt.
+
+## Firefox-compatible errors
+
+- **Expression decompiler** (`js_decompile_fault`): when a property access
+  on `null`/`undefined` or a call of a non-function fails, the current
+  function's bytecode is replayed up to the faulting instruction to recover
+  the source text of the operand, so messages read like Firefox's:
+  `can't access property "y", o.x is undefined`, `o.m is not a function`,
+  `g is not a constructor`. Builtins that reject a callback name the value
+  (`1 is not a function`).
+- **Error locations**: errors get own `fileName`, `lineNumber` and
+  `columnNumber` data properties ahead of `message`; `new Error(msg, file,
+  line)` is honoured. Frames of the browser's own JavaScript (evaluated as
+  `eval_script`) are left out of stacks and locations, like native frames.
+- **Columns**: a call is reported at its callee (`m` in `o.m()`, `(` in
+  `f()`, `new` in `new C()`), and the tokenizer now gives punctuators their
+  own column (upstream gave `(` the column of the preceding identifier).
+- Native accessors print as `function name() { [native code] }` without
+  the `get `/`set ` prefix.
+- Debugging aids: `RACCOON_QJS_THROW_LOG=<substring>` prints every engine
+  error raised in matching code; `RACCOON_QJS_EVAL_LOG=<substring>` prints
+  the source given to `eval`/`Function` from matching callers.

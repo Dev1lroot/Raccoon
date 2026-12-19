@@ -237,8 +237,8 @@
     append(...n) { for (const x of n) this.appendChild(toNode(x)); },
     prepend(...n) { const f = this.firstChild; for (const x of n) this.insertBefore(toNode(x), f); },
     replaceChildren(...n) { for (const c of this.childNodes) this.removeChild(c); this.append(...n); },
-    querySelector(s) { const r = H.query(this._id, String(s), true); if (r === null) throw new DOMException("Invalid selector: " + s, "SyntaxError"); return r.length ? wrap(r[0]) : null; },
-    querySelectorAll(s) { const r = H.query(this._id, String(s), false); if (r === null) throw new DOMException("Invalid selector: " + s, "SyntaxError"); return list(r); },
+    querySelector(s) { const r = H.query(this._id, String(s), true); if (r === null) throw new DOMException(qsContext(this, "querySelector") + ": '" + s + "' is not a valid selector", "SyntaxError"); return r.length ? wrap(r[0]) : null; },
+    querySelectorAll(s) { const r = H.query(this._id, String(s), false); if (r === null) throw new DOMException(qsContext(this, "querySelectorAll") + ": '" + s + "' is not a valid selector", "SyntaxError"); return list(r); },
     getElementsByTagName(t) { return list(H.query(this._id, t === "*" ? "*" : String(t).replace(/[^\w-]/g, ""), false) || []); },
     getElementsByClassName(c) { const sel = String(c).trim().split(/\s+/).filter(Boolean).map(x => "." + CSS.escape(x)).join(""); return sel ? list(H.query(this._id, sel, false) || []) : new NodeList(); },
   };
@@ -399,7 +399,7 @@
     insertAdjacentText(pos, text) { this.insertAdjacentElement(pos, G.document.createTextNode(text)); }
     get nextElementSibling() { return wrap(H.sibling(this._id, 1, true)); }
     get previousElementSibling() { return wrap(H.sibling(this._id, -1, true)); }
-    matches(s) { const r = H.matches(this._id, String(s)); if (r === null) throw new DOMException("Invalid selector: " + s, "SyntaxError"); return r; }
+    matches(s) { const r = H.matches(this._id, String(s)); if (r === null) throw new DOMException(qsContext(this, "matches") + ": '" + s + "' is not a valid selector", "SyntaxError"); return r; }
     webkitMatchesSelector(s) { return this.matches(s); }
     closest(s) { let n = this; while (n && n.nodeType === 1) { if (n.matches(s)) return n; n = n.parentNode; } return null; }
     getBoundingClientRect() { const r = H.rect(this._id); return new DOMRect(r[0] - G.scrollX, r[1] - G.scrollY, r[2], r[3]); }
@@ -694,8 +694,9 @@
   // Firefox has no Error.stackTraceLimit / Error.prepareStackTrace (V8's).
   // The engine keeps the limit once set, so set it and remove both.
   function firefoxErrors(E) {
-    try { E.stackTraceLimit = 50; } catch (e) {}
-    delete E.stackTraceLimit;
+    // Firefox: Error.stackTraceLimit = 128 as a plain data property
+    try { E.stackTraceLimit = 128; } catch (e) {}
+    try { Object.defineProperty(E, "stackTraceLimit", { value: 128, writable: true, enumerable: true, configurable: true }); } catch (e) {}
     delete E.prepareStackTrace;
   }
   firefoxErrors(G.Error);
@@ -783,7 +784,7 @@
   const NATIVE = new WeakSet();
   const realToString = Function.prototype.toString;
   const nativeToString = function toString() {
-    if (NATIVE.has(this)) return "function " + (typeof this.name === "string" ? this.name : "") + "() {\n    [native code]\n}";
+    if (NATIVE.has(this)) return "function " + (typeof this.name === "string" ? this.name.replace(/^[gs]et /, "") : "") + "() {\n    [native code]\n}";
     return realToString.call(this);
   };
   NATIVE.add(nativeToString);
@@ -1103,12 +1104,47 @@
     SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17,
     SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23,
     InvalidNodeTypeError: 24, DataCloneError: 25 };
+  function qsContext(node, method) {
+    const t = node && node.nodeType;
+    return (t === 9 ? "Document" : t === 11 ? "DocumentFragment" : "Element") + "." + method;
+  }
+  // Firefox's DOMException has no own properties: everything is a getter
+  // on the prototype, the error's location included.
+  const DOMEX = new WeakMap();
+  const ERROR_STACK = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
   class DOMException extends Error {
     constructor(message, name) {
-      super(message === undefined ? "" : String(message));
-      this.name = name === undefined ? "Error" : String(name);
-      this.code = DOMEXCEPTION_NAME_CODES[this.name] || 0;
+      super();
+      const d = {
+        message: message === undefined ? "" : String(message),
+        name: name === undefined ? "Error" : String(name),
+        fileName: this.fileName || "", lineNumber: this.lineNumber || 0, columnNumber: this.columnNumber || 0,
+      };
+      d.code = DOMEXCEPTION_NAME_CODES[d.name] || 0;
+      delete this.fileName; delete this.lineNumber; delete this.columnNumber;
+      DOMEX.set(this, d);
     }
+  }
+  {
+    const field = (k, dflt) => function () { const d = DOMEX.get(this); return d ? d[k] : dflt; };
+    const getters = {
+      name: field("name", ""), message: field("message", ""), code: field("code", 0),
+      result: function () { const d = DOMEX.get(this); return d && d.code ? 0x80530000 + d.code : 0; },
+      filename: field("fileName", ""), lineNumber: field("lineNumber", 0), columnNumber: field("columnNumber", 0),
+      data: function () { return null; },
+    };
+    for (const k in getters) {
+      Object.defineProperty(getters[k], "name", { value: "get " + k });
+      Object.defineProperty(DOMException.prototype, k, { get: getters[k], enumerable: true, configurable: true });
+    }
+    if (ERROR_STACK && ERROR_STACK.get) {
+      Object.defineProperty(DOMException.prototype, "stack", {
+        get: function stack() { return ERROR_STACK.get.call(this); },
+        set: function stack(v) { if (ERROR_STACK.set) ERROR_STACK.set.call(this, v); },
+        enumerable: true, configurable: true,
+      });
+    }
+    Object.defineProperty(DOMException, "length", { value: 0 });
   }
 
   // ---------------------------------------------------------------------
@@ -1587,7 +1623,7 @@
   // structuredClone: the types pages actually post (no functions, no DOM).
   function structuredClone(v, seen = new Map()) {
     if (typeof v !== "object" || v === null) {
-      if (typeof v === "function" || typeof v === "symbol") throw new DOMException("could not be cloned", "DataCloneError");
+      if (typeof v === "function" || typeof v === "symbol") throw new DOMException((typeof v === "function" ? "Function" : "The") + " object could not be cloned.", "DataCloneError");
       return v;
     }
     if (seen.has(v)) return seen.get(v);
@@ -1600,7 +1636,7 @@
     else if (v instanceof Map) { out = new Map(); seen.set(v, out); for (const [k, x] of v) out.set(structuredClone(k, seen), structuredClone(x, seen)); return out; }
     else if (v instanceof Set) { out = new Set(); seen.set(v, out); for (const x of v) out.add(structuredClone(x, seen)); return out; }
     else if (v instanceof Error) { out = new v.constructor(v.message); out.name = v.name; }
-    else if (v instanceof Node) throw new DOMException("could not be cloned", "DataCloneError");
+    else if (v instanceof Node) throw new DOMException((typeof v === "function" ? "Function" : "The") + " object could not be cloned.", "DataCloneError");
     else {
       out = Array.isArray(v) ? [] : {};
       seen.set(v, out);
@@ -1613,8 +1649,8 @@
   class File extends Blob { constructor(p, n, o) { super(p, o); this.name = n; this.lastModified = Date.now(); } }
   class FormData { constructor() { this._l = []; } append(k, v) { this._l.push([k, v]); } get(k) { const e = this._l.find(x => x[0] === k); return e ? e[1] : null; } getAll(k) { return this._l.filter(x => x[0] === k).map(x => x[1]); } has(k) { return this._l.some(x => x[0] === k); } set(k, v) { this.delete(k); this.append(k, v); } delete(k) { this._l = this._l.filter(x => x[0] !== k); } entries() { return this._l[Symbol.iterator](); } [Symbol.iterator]() { return this.entries(); } forEach(f) { this._l.forEach(([k, v]) => f(v, k, this)); } }
   const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  function btoa(s) { s = String(s); let o = ""; for (let i = 0; i < s.length; i += 3) { const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2); if (a > 255 || b > 255 || c > 255) throw new DOMException("Invalid character", "InvalidCharacterError"); const n = (a << 16) | ((b || 0) << 8) | (c || 0); o += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + (i + 1 < s.length ? B64[(n >> 6) & 63] : "=") + (i + 2 < s.length ? B64[n & 63] : "="); } return o; }
-  function atob(s) { s = String(s).replace(/[\s=]/g, ""); let o = ""; let buf = 0, bits = 0; for (const ch of s) { const v = B64.indexOf(ch); if (v < 0) throw new DOMException("Invalid character", "InvalidCharacterError"); buf = (buf << 6) | v; bits += 6; if (bits >= 8) { bits -= 8; o += String.fromCharCode((buf >> bits) & 255); } } return o; }
+  function btoa(s) { s = String(s); let o = ""; for (let i = 0; i < s.length; i += 3) { const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2); if (a > 255 || b > 255 || c > 255) throw new DOMException("String contains an invalid character", "InvalidCharacterError"); const n = (a << 16) | ((b || 0) << 8) | (c || 0); o += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + (i + 1 < s.length ? B64[(n >> 6) & 63] : "=") + (i + 2 < s.length ? B64[n & 63] : "="); } return o; }
+  function atob(s) { s = String(s).replace(/[\s=]/g, ""); let o = ""; let buf = 0, bits = 0; for (const ch of s) { const v = B64.indexOf(ch); if (v < 0) throw new DOMException("String contains an invalid character", "InvalidCharacterError"); buf = (buf << 6) | v; bits += 6; if (bits >= 8) { bits -= 8; o += String.fromCharCode((buf >> bits) & 255); } } return o; }
 
   class Storage {
     constructor(kind) { this._k = kind; }

@@ -8449,6 +8449,63 @@ static bool can_store_error_stack(JSValueConst obj)
 
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
+/* Raccoon: the browser's own JavaScript (its DOM implementation) is
+   evaluated under the name "eval_script". Like native code in Firefox, it
+   never shows in stack traces or error locations. */
+static bool js_is_internal_code(JSContext *ctx, JSFunctionBytecode *b)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+
+    if (!b || b->filename == JS_ATOM_NULL)
+        return false;
+    return !strcmp(JS_AtomGetStr(ctx, buf, sizeof(buf), b->filename), "eval_script");
+}
+
+/* Raccoon: Firefox gives every error own fileName, lineNumber and
+   columnNumber data properties, defined ahead of "message". */
+static void js_error_set_location(JSContext *ctx, JSValueConst obj,
+                                  JSAtom file_atom, const char *file_str,
+                                  int line, int col)
+{
+    JSValue msg = JS_UNDEFINED, file;
+    JSPropertyDescriptor desc;
+    int has_msg;
+    JSValue saved = JS_GetException(ctx);
+
+    if (JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(obj), JS_ATOM_fileName) > 0) {
+        js_free_desc(ctx, &desc);
+        goto out; /* new Error(msg, file, line) or already set */
+    }
+    has_msg = JS_GetOwnPropertyInternal(ctx, &desc, JS_VALUE_GET_OBJ(obj), JS_ATOM_message);
+    if (has_msg > 0) {
+        if (desc.flags & JS_PROP_GETSET) {
+            js_free_desc(ctx, &desc);
+            has_msg = 0;
+        } else {
+            msg = desc.value;
+            JS_FreeValue(ctx, desc.getter);
+            JS_FreeValue(ctx, desc.setter);
+            JS_DeleteProperty(ctx, obj, JS_ATOM_message, 0);
+        }
+    }
+    if (file_atom != JS_ATOM_NULL)
+        file = JS_AtomToString(ctx, file_atom);
+    else
+        file = JS_NewString(ctx, file_str ? file_str : "");
+    JS_DefinePropertyValue(ctx, obj, JS_ATOM_fileName, file,
+                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValue(ctx, obj, JS_ATOM_lineNumber, js_int32(line < 0 ? 0 : line),
+                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValue(ctx, obj, JS_ATOM_columnNumber, js_int32(col < 0 ? 0 : col),
+                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    if (has_msg > 0)
+        JS_DefinePropertyValue(ctx, obj, JS_ATOM_message, msg,
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+ out:
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_Throw(ctx, saved);
+}
+
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
@@ -8466,6 +8523,11 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     uint32_t i;
     double d;
     int stack_trace_limit;
+    /* Raccoon: where the error happened, for Firefox's own fileName,
+       lineNumber and columnNumber properties */
+    JSAtom loc_atom = JS_ATOM_NULL;
+    bool have_loc = filename != NULL;
+    int loc_line = line_num, loc_col = col_num;
 
     rt = ctx->rt;
     if (rt->in_build_stack_trace)
@@ -8551,6 +8613,18 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         if (js_class_has_bytecode(p->class_id)) {
             b = p->u.func.function_bytecode;
             backtrace_barrier = b->backtrace_barrier;
+            if (js_is_internal_code(ctx, b) && !backtrace_barrier)
+                continue;
+            if (!have_loc && b->filename != JS_ATOM_NULL) {
+                have_loc = true;
+                loc_atom = JS_DupAtom(ctx, b->filename);
+                if (sf->cur_pc) {
+                    loc_line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, &loc_col);
+                } else {
+                    loc_line = b->line_num;
+                    loc_col = b->col_num;
+                }
+            }
         }
 
         if (has_prepare) {
@@ -8646,6 +8720,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         p = JS_VALUE_GET_OBJ(error_obj);
         JS_FreeValue(ctx, p->u.object_data);
         p->u.object_data = stack;
+        if (have_loc)
+            js_error_set_location(ctx, error_obj, loc_atom, filename, loc_line, loc_col);
     } else if (can_add_backtrace(error_obj)) {
         /* DOMException and the like keep an own "stack" data property */
         JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
@@ -8654,6 +8730,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         JS_FreeValue(ctx, stack);
     }
 
+    JS_FreeAtom(ctx, loc_atom);
     JS_FreeValue(ctx, error_obj);
     rt->in_build_stack_trace = false;
 }
@@ -8703,12 +8780,55 @@ JS_MakeError(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
 }
 
 /* fmt and arguments may be pure ASCII or UTF-8 encoded contents */
+/* Raccoon debugging aid: RACCOON_QJS_THROW_LOG=<substring> prints every
+   error the engine itself raises (TypeError, ReferenceError, ...) while
+   running code whose file name contains <substring>. */
+static void js_debug_throw_log(JSContext *ctx, JSErrorEnum error_num,
+                               const char *fmt, va_list ap)
+{
+    static int checked;
+    static const char *filter;
+    JSStackFrame *sf;
+    char msg[256];
+
+    if (!checked) {
+        filter = getenv("RACCOON_QJS_THROW_LOG");
+        checked = 1;
+    }
+    if (!filter)
+        return;
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        JSFunctionBytecode *b = JS_GetFunctionBytecode(sf->cur_func);
+        const char *fn;
+        int line = -1, col = 0;
+
+        if (!b)
+            continue;
+        fn = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
+        if (fn && strstr(fn, filter)) {
+            va_list ap2;
+            va_copy(ap2, ap);
+            vsnprintf(msg, sizeof(msg), fmt, ap2);
+            va_end(ap2);
+            if (sf->cur_pc)
+                line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, &col);
+            static const char *const names[] = { "EvalError", "RangeError", "ReferenceError", "SyntaxError",
+                "TypeError", "URIError", "InternalError", "AggregateError", "SuppressedError", "Error" };
+            fprintf(stderr, "raccoon[qjs-throw]: %s: %s at %s:%d:%d\n",
+                    (unsigned)error_num < countof(names) ? names[error_num] : "Error", msg, fn, line, col);
+        }
+        JS_FreeCString(ctx, fn);
+        break;
+    }
+}
+
 static JSValue JS_PRINTF_FORMAT_ATTR(4, 0)
 JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
                JS_PRINTF_FORMAT const char *fmt, va_list ap)
 {
     JSValue obj;
 
+    js_debug_throw_log(ctx, error_num, fmt, ap);
     obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
     if (unlikely(JS_IsException(obj))) {
         /* out of memory: throw JS_NULL to avoid recursing */
@@ -8795,6 +8915,10 @@ static int JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowTypeErrorOrFalse(JSContext *ctx, 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
 #endif // __GNUC__
+/* Raccoon: Firefox (SpiderMonkey) wording for common errors. */
+static int js_decompile_fault(JSContext *ctx, char *buf, size_t size);
+static JSValue js_throw_prop_access(JSContext *ctx, JSAtom prop, bool is_null);
+
 static JSValue JS_ThrowTypeErrorAtom(JSContext *ctx, const char *fmt, JSAtom atom)
 {
     char buf[ATOM_GET_STR_BUF_SIZE];
@@ -8844,7 +8968,10 @@ static JSValue JS_ThrowTypeErrorNotAConstructor(JSContext *ctx,
 {
     JSObject *p;
     JSAtom name;
+    char expr[96];
 
+    if (js_decompile_fault(ctx, expr, sizeof(expr)) == OP_call_constructor)
+        return JS_ThrowTypeError(ctx, "%s is not a constructor", expr);
     if (JS_TAG_OBJECT != JS_VALUE_GET_TAG(func_obj))
         goto fini;
     p = JS_VALUE_GET_OBJ(func_obj);
@@ -8860,6 +8987,12 @@ fini:
 
 static JSValue JS_ThrowTypeErrorNotAFunction(JSContext *ctx)
 {
+    char expr[96];
+    int op = js_decompile_fault(ctx, expr, sizeof(expr));
+    if (op == OP_call_constructor)
+        return JS_ThrowTypeError(ctx, "%s is not a constructor", expr);
+    if (op >= 0)
+        return JS_ThrowTypeError(ctx, "%s is not a function", expr);
     return JS_ThrowTypeError(ctx, "not a function");
 }
 
@@ -9384,9 +9517,9 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
     if (unlikely(tag != JS_TAG_OBJECT)) {
         switch(tag) {
         case JS_TAG_NULL:
-            return JS_ThrowTypeErrorAtom(ctx, "cannot read property '%s' of null", prop);
+            return js_throw_prop_access(ctx, prop, true);
         case JS_TAG_UNDEFINED:
-            return JS_ThrowTypeErrorAtom(ctx, "cannot read property '%s' of undefined", prop);
+            return js_throw_prop_access(ctx, prop, false);
         case JS_TAG_EXCEPTION:
             return JS_EXCEPTION;
         case JS_TAG_STRING:
@@ -10318,11 +10451,7 @@ JSValue JS_GetPropertyValue(JSContext *ctx, JSValueConst this_obj,
         JS_FreeValue(ctx, prop);
         if (unlikely(atom == JS_ATOM_NULL))
             return JS_EXCEPTION;
-        if (tag == JS_TAG_NULL) {
-            JS_ThrowTypeErrorAtom(ctx, "cannot read property '%s' of null", atom);
-        } else {
-            JS_ThrowTypeErrorAtom(ctx, "cannot read property '%s' of undefined", atom);
-        }
+        js_throw_prop_access(ctx, atom, tag == JS_TAG_NULL);
         JS_FreeAtom(ctx, atom);
         return JS_EXCEPTION;
     }
@@ -10827,13 +10956,13 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
         if (JS_IsObject(obj)) {
             goto primitive_receiver;
         }
-        JS_ThrowTypeErrorAtom(ctx, "cannot set property '%s' of null", prop);
+        js_throw_prop_access(ctx, prop, true);
         goto fail;
     case JS_TAG_UNDEFINED:
         if (JS_IsObject(obj)) {
             goto primitive_receiver;
         }
-        JS_ThrowTypeErrorAtom(ctx, "cannot set property '%s' of undefined", prop);
+        js_throw_prop_access(ctx, prop, false);
         goto fail;
     case JS_TAG_OBJECT:
         p = JS_VALUE_GET_OBJ(this_obj);
@@ -22787,6 +22916,499 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
     opcode_info[(op) >= OP_TEMP_START ? \
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
 
+/* Raccoon: a small decompiler for error messages. Firefox names the
+   faulting expression ("o.a is undefined", "f is not a function"); to do
+   the same, replay the stack effects of the current function's bytecode
+   from its start up to the faulting instruction, tracking the source text
+   each stack slot came from. Only runs when such an error is thrown. */
+#define JS_DC_SLOT 96
+
+typedef struct JSDCSlot {
+    char s[JS_DC_SLOT];
+} JSDCSlot;
+
+typedef struct JSDCSnap {
+    uint32_t pos;
+    int sp;
+    JSDCSlot *st;
+} JSDCSnap;
+
+static const char js_dc_unknown[] = "(intermediate value)";
+
+/* the way Firefox prints a primitive value in an error message */
+static bool js_dc_value_text(JSContext *ctx, char *buf, size_t size, JSValueConst v)
+{
+    switch (JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_UNDEFINED: snprintf(buf, size, "undefined"); return true;
+    case JS_TAG_NULL: snprintf(buf, size, "null"); return true;
+    case JS_TAG_BOOL: snprintf(buf, size, "%s", JS_VALUE_GET_BOOL(v) ? "true" : "false"); return true;
+    case JS_TAG_INT: snprintf(buf, size, "%d", JS_VALUE_GET_INT(v)); return true;
+    case JS_TAG_FLOAT64: {
+        JSValue s = JS_ToString(ctx, v);
+        const char *c = JS_IsException(s) ? NULL : JS_ToCString(ctx, s);
+        JS_FreeValue(ctx, s);
+        if (!c) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return false;
+        }
+        snprintf(buf, size, "%s", c);
+        JS_FreeCString(ctx, c);
+        return true;
+    }
+    case JS_TAG_STRING: {
+        const char *c = JS_ToCString(ctx, v);
+        if (!c) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            return false;
+        }
+        snprintf(buf, size, "\"%s\"", c);
+        JS_FreeCString(ctx, c);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static void js_dc_name(JSContext *ctx, JSDCSlot *d, JSAtom name)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    const char *str;
+
+    if (name == JS_ATOM_NULL) {
+        snprintf(d->s, JS_DC_SLOT, "%s", js_dc_unknown);
+        return;
+    }
+    str = JS_AtomGetStr(ctx, buf, sizeof(buf), name);
+    /* compiler temporaries look like "<ret>" */
+    snprintf(d->s, JS_DC_SLOT, "%s", str[0] == '<' ? js_dc_unknown : str);
+}
+
+static bool js_dc_is_ident(const char *s)
+{
+    if (!*s || (*s >= '0' && *s <= '9'))
+        return false;
+    for (; *s; s++) {
+        unsigned char c = *s;
+        if (!(c == '_' || c == '$' || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80))
+            return false;
+    }
+    return true;
+}
+
+/* "base.name", "base[0]" or 'base["a-b"]' */
+static void js_dc_member(JSContext *ctx, JSDCSlot *d, const char *base, JSAtom prop)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    char tmp[JS_DC_SLOT * 2];
+
+    if (__JS_AtomIsTaggedInt(prop)) {
+        snprintf(tmp, sizeof(tmp), "%s[%u]", base, __JS_AtomToUInt32(prop));
+    } else {
+        const char *name = JS_AtomGetStr(ctx, buf, sizeof(buf), prop);
+        if (js_dc_is_ident(name))
+            snprintf(tmp, sizeof(tmp), "%s.%s", base, name);
+        else
+            snprintf(tmp, sizeof(tmp), "%s['%s']", base, name);
+    }
+    snprintf(d->s, JS_DC_SLOT, "%s", tmp);
+}
+
+static void js_dc_const(JSContext *ctx, JSDCSlot *d, JSValueConst v)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+
+    switch (JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_INT:
+        snprintf(d->s, JS_DC_SLOT, "%d", JS_VALUE_GET_INT(v));
+        break;
+    case JS_TAG_FLOAT64:
+        snprintf(d->s, JS_DC_SLOT, "%.17g", JS_VALUE_GET_FLOAT64(v));
+        break;
+    case JS_TAG_STRING: {
+        JSAtom a = JS_ValueToAtom(ctx, v);
+        if (a == JS_ATOM_NULL) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            snprintf(d->s, JS_DC_SLOT, "%s", js_dc_unknown);
+        } else {
+            snprintf(d->s, JS_DC_SLOT, "'%s'", JS_AtomGetStr(ctx, buf, sizeof(buf), a));
+            JS_FreeAtom(ctx, a);
+        }
+        break;
+    }
+    default:
+        snprintf(d->s, JS_DC_SLOT, "%s", js_dc_unknown);
+        break;
+    }
+}
+
+/* Decompile the operand of the instruction that is failing in the current
+   frame: the object of a property access or the callee of a call. Returns
+   the opcode, or -1 if it cannot tell. */
+static int js_decompile_fault(JSContext *ctx, char *buf, size_t size)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSFunctionBytecode *b;
+    const uint8_t *bc;
+    uint32_t target, pos, len;
+    JSDCSlot *st = NULL, tmp;
+    JSDCSnap snaps[32];
+    int nsnaps = 0, sp = 0, cap, i, result = -1;
+    bool dead = false;
+
+    if (!sf || !sf->cur_pc)
+        return -1;
+    b = JS_GetFunctionBytecode(sf->cur_func);
+    if (!b || !b->byte_code_buf)
+        return -1;
+    bc = b->byte_code_buf;
+    len = b->byte_code_len;
+    if (sf->cur_pc <= bc || sf->cur_pc > bc + len)
+        return -1;
+    target = sf->cur_pc - bc - 1;
+    cap = b->stack_size + 8;
+    st = js_malloc_rt(ctx->rt, sizeof(JSDCSlot) * cap);
+    if (!st)
+        return -1;
+
+#define DC_PUSH_STR(str) do { if (sp >= cap) goto done; snprintf(st[sp++].s, JS_DC_SLOT, "%s", (str)); } while (0)
+#define DC_TOP(n) (st[sp - 1 - (n)])
+
+    for (pos = 0; pos < len; ) {
+        uint8_t op = bc[pos];
+        const JSOpCode *oi;
+        int n_pop, n_push, idx;
+        int32_t diff;
+        uint32_t jump = UINT32_MAX;
+        bool uncond = false;
+
+        if (op == 0 || op >= OP_COUNT)
+            goto done;
+        oi = &short_opcode_info(op);
+        if (pos + oi->size > len)
+            goto done;
+        /* after an unconditional jump, resume with the stack recorded
+           for this position by an earlier branch */
+        if (dead) {
+            for (i = 0; i < nsnaps; i++) {
+                if (snaps[i].pos == pos) {
+                    memcpy(st, snaps[i].st, sizeof(JSDCSlot) * snaps[i].sp);
+                    sp = snaps[i].sp;
+                    break;
+                }
+            }
+            dead = false;
+        } else {
+            /* a join point: slots that differ between the paths are
+               unknown, as in Firefox */
+            for (i = 0; i < nsnaps; i++) {
+                if (snaps[i].pos == pos && snaps[i].sp == sp) {
+                    int k;
+                    for (k = 0; k < sp; k++)
+                        if (strcmp(st[k].s, snaps[i].st[k].s))
+                            snprintf(st[k].s, JS_DC_SLOT, "%s", js_dc_unknown);
+                }
+            }
+        }
+        n_pop = oi->n_pop;
+        n_push = oi->n_push;
+        if (oi->fmt == OP_FMT_npop || oi->fmt == OP_FMT_npop_u16)
+            n_pop += get_u16(bc + pos + 1);
+        else if (oi->fmt == OP_FMT_npopx)
+            n_pop += op - OP_call0;
+
+        if (pos <= target && target < pos + oi->size) {
+            int depth = -1;
+            switch (op) {
+            case OP_get_field: case OP_get_field2: case OP_get_length:
+                depth = 0; break;
+            case OP_get_array_el: case OP_get_array_el2: case OP_put_field:
+                depth = 1; break;
+            case OP_put_array_el:
+                depth = 2; break;
+            case OP_call: case OP_tail_call: case OP_call0: case OP_call1:
+            case OP_call2: case OP_call3: case OP_call_constructor:
+                depth = n_pop - 1; break;
+            case OP_call_method: case OP_tail_call_method:
+                depth = n_pop - 2; break;
+            default:
+                break;
+            }
+            if (depth >= 0 && depth < sp) {
+                snprintf(buf, size, "%s", DC_TOP(depth).s);
+                result = op;
+            }
+            goto done;
+        }
+        if (sp < n_pop)
+            goto done;
+
+        switch (op) {
+        case OP_get_loc: case OP_get_loc_check:
+            idx = get_u16(bc + pos + 1);
+            goto get_loc;
+        case OP_get_loc8:
+            idx = bc[pos + 1];
+            goto get_loc;
+        case OP_get_loc0: case OP_get_loc1: case OP_get_loc2: case OP_get_loc3:
+            idx = op - OP_get_loc0;
+        get_loc:
+            if (sp >= cap) goto done;
+            if (b->vardefs && idx < b->var_count)
+                js_dc_name(ctx, &st[sp++], b->vardefs[b->arg_count + idx].var_name);
+            else
+                DC_PUSH_STR(js_dc_unknown);
+            break;
+        case OP_get_loc0_loc1:
+            for (idx = 0; idx < 2; idx++) {
+                if (sp >= cap) goto done;
+                if (b->vardefs && idx < b->var_count)
+                    js_dc_name(ctx, &st[sp++], b->vardefs[b->arg_count + idx].var_name);
+                else
+                    DC_PUSH_STR(js_dc_unknown);
+            }
+            break;
+        case OP_get_arg:
+            idx = get_u16(bc + pos + 1);
+            goto get_arg;
+        case OP_get_arg0: case OP_get_arg1: case OP_get_arg2: case OP_get_arg3:
+            idx = op - OP_get_arg0;
+        get_arg:
+            if (sp >= cap) goto done;
+            if (b->vardefs && idx < b->arg_count)
+                js_dc_name(ctx, &st[sp++], b->vardefs[idx].var_name);
+            else
+                DC_PUSH_STR(js_dc_unknown);
+            break;
+        case OP_get_var_ref: case OP_get_var_ref_check:
+            idx = get_u16(bc + pos + 1);
+            goto get_var_ref;
+        case OP_get_var_ref0: case OP_get_var_ref1: case OP_get_var_ref2: case OP_get_var_ref3:
+            idx = op - OP_get_var_ref0;
+        get_var_ref:
+            if (sp >= cap) goto done;
+            if (b->closure_var && idx < b->closure_var_count)
+                js_dc_name(ctx, &st[sp++], b->closure_var[idx].var_name);
+            else
+                DC_PUSH_STR(js_dc_unknown);
+            break;
+        case OP_get_var: case OP_get_var_undef:
+            if (sp >= cap) goto done;
+            js_dc_name(ctx, &st[sp++], get_u32(bc + pos + 1));
+            break;
+        case OP_push_this: DC_PUSH_STR("this"); break;
+        case OP_undefined: DC_PUSH_STR("undefined"); break;
+        case OP_null: DC_PUSH_STR("null"); break;
+        case OP_push_true: DC_PUSH_STR("true"); break;
+        case OP_push_false: DC_PUSH_STR("false"); break;
+        case OP_push_empty_string: DC_PUSH_STR("''"); break;
+        case OP_push_minus1: case OP_push_0: case OP_push_1: case OP_push_2:
+        case OP_push_3: case OP_push_4: case OP_push_5: case OP_push_6: case OP_push_7:
+            if (sp >= cap) goto done;
+            snprintf(st[sp++].s, JS_DC_SLOT, "%d", (int)op - OP_push_0);
+            break;
+        case OP_push_i8:
+            if (sp >= cap) goto done;
+            snprintf(st[sp++].s, JS_DC_SLOT, "%d", (int8_t)bc[pos + 1]);
+            break;
+        case OP_push_i16:
+            if (sp >= cap) goto done;
+            snprintf(st[sp++].s, JS_DC_SLOT, "%d", (int16_t)get_u16(bc + pos + 1));
+            break;
+        case OP_push_i32:
+            if (sp >= cap) goto done;
+            snprintf(st[sp++].s, JS_DC_SLOT, "%d", (int32_t)get_u32(bc + pos + 1));
+            break;
+        case OP_push_const: case OP_push_const8:
+            idx = op == OP_push_const ? (int)get_u32(bc + pos + 1) : bc[pos + 1];
+            if (sp >= cap) goto done;
+            if (idx < b->cpool_count)
+                js_dc_const(ctx, &st[sp++], b->cpool[idx]);
+            else
+                DC_PUSH_STR(js_dc_unknown);
+            break;
+        case OP_push_atom_value: {
+            char abuf[ATOM_GET_STR_BUF_SIZE];
+            if (sp >= cap) goto done;
+            snprintf(st[sp++].s, JS_DC_SLOT, "'%s'",
+                     JS_AtomGetStr(ctx, abuf, sizeof(abuf), get_u32(bc + pos + 1)));
+            break;
+        }
+        case OP_get_field:
+            tmp = DC_TOP(0);
+            js_dc_member(ctx, &DC_TOP(0), tmp.s, get_u32(bc + pos + 1));
+            break;
+        case OP_get_field2:
+            if (sp >= cap) goto done;
+            tmp = DC_TOP(0);
+            sp++;
+            js_dc_member(ctx, &DC_TOP(0), tmp.s, get_u32(bc + pos + 1));
+            break;
+        case OP_get_length:
+            tmp = DC_TOP(0);
+            snprintf(DC_TOP(0).s, JS_DC_SLOT, "%.80s.length", tmp.s);
+            break;
+        case OP_get_array_el: {
+            char t2[JS_DC_SLOT * 2 + 4];
+            snprintf(t2, sizeof(t2), "%s[%s]", DC_TOP(1).s, DC_TOP(0).s);
+            sp--;
+            snprintf(DC_TOP(0).s, JS_DC_SLOT, "%s", t2);
+            break;
+        }
+        case OP_get_array_el2: {
+            char t2[JS_DC_SLOT * 2 + 4];
+            snprintf(t2, sizeof(t2), "%s[%s]", DC_TOP(1).s, DC_TOP(0).s);
+            snprintf(DC_TOP(0).s, JS_DC_SLOT, "%s", t2);
+            break;
+        }
+        case OP_call: case OP_tail_call: case OP_call0: case OP_call1:
+        case OP_call2: case OP_call3: case OP_call_method: case OP_tail_call_method: {
+            int callee = (op == OP_call_method || op == OP_tail_call_method) ? n_pop - 2 : n_pop - 1;
+            char t2[JS_DC_SLOT + 8];
+            snprintf(t2, sizeof(t2), "%.80s(%s)", DC_TOP(callee).s, callee > 0 ? "..." : "");
+            sp -= n_pop;
+            if (n_push)
+                DC_PUSH_STR(t2);
+            break;
+        }
+        /* stack shuffles */
+        case OP_drop: sp--; break;
+        case OP_nip: DC_TOP(1) = DC_TOP(0); sp--; break;
+        case OP_nip1: DC_TOP(2) = DC_TOP(1); DC_TOP(1) = DC_TOP(0); sp--; break;
+        case OP_dup: if (sp >= cap) goto done; st[sp] = st[sp - 1]; sp++; break;
+        case OP_dup1: /* a b -> a a b */
+            if (sp >= cap) goto done;
+            st[sp] = st[sp - 1]; st[sp - 1] = st[sp - 2]; sp++; break;
+        case OP_dup2: /* a b -> a b a b */
+            if (sp + 2 > cap) goto done;
+            st[sp] = st[sp - 2]; st[sp + 1] = st[sp - 1]; sp += 2; break;
+        case OP_dup3:
+            if (sp + 3 > cap) goto done;
+            st[sp] = st[sp - 3]; st[sp + 1] = st[sp - 2]; st[sp + 2] = st[sp - 1]; sp += 3; break;
+        case OP_insert2: /* obj a -> a obj a */
+            if (sp >= cap) goto done;
+            st[sp] = st[sp - 1]; st[sp - 1] = st[sp - 2]; st[sp - 2] = st[sp]; sp++; break;
+        case OP_insert3: /* obj prop a -> a obj prop a */
+            if (sp >= cap) goto done;
+            st[sp] = st[sp - 1]; st[sp - 1] = st[sp - 2]; st[sp - 2] = st[sp - 3]; st[sp - 3] = st[sp]; sp++; break;
+        case OP_insert4:
+            if (sp >= cap) goto done;
+            st[sp] = st[sp - 1]; st[sp - 1] = st[sp - 2]; st[sp - 2] = st[sp - 3]; st[sp - 3] = st[sp - 4];
+            st[sp - 4] = st[sp]; sp++; break;
+        case OP_perm3: /* obj a b -> a obj b */
+            tmp = st[sp - 2]; st[sp - 2] = st[sp - 3]; st[sp - 3] = tmp; break;
+        case OP_perm4: /* obj prop a b -> a obj prop b */
+            tmp = st[sp - 2]; st[sp - 2] = st[sp - 3]; st[sp - 3] = st[sp - 4]; st[sp - 4] = tmp; break;
+        case OP_perm5: /* this obj prop a b -> a this obj prop b */
+            tmp = st[sp - 2]; st[sp - 2] = st[sp - 3]; st[sp - 3] = st[sp - 4]; st[sp - 4] = st[sp - 5];
+            st[sp - 5] = tmp; break;
+        case OP_swap: tmp = st[sp - 1]; st[sp - 1] = st[sp - 2]; st[sp - 2] = tmp; break;
+        case OP_swap2: /* a b c d -> c d a b */
+            tmp = st[sp - 1]; st[sp - 1] = st[sp - 3]; st[sp - 3] = tmp;
+            tmp = st[sp - 2]; st[sp - 2] = st[sp - 4]; st[sp - 4] = tmp; break;
+        case OP_rot3l: /* x a b -> a b x */
+            tmp = st[sp - 3]; st[sp - 3] = st[sp - 2]; st[sp - 2] = st[sp - 1]; st[sp - 1] = tmp; break;
+        case OP_rot3r: /* a b x -> x a b */
+            tmp = st[sp - 1]; st[sp - 1] = st[sp - 2]; st[sp - 2] = st[sp - 3]; st[sp - 3] = tmp; break;
+        case OP_rot4l:
+            tmp = st[sp - 4]; st[sp - 4] = st[sp - 3]; st[sp - 3] = st[sp - 2]; st[sp - 2] = st[sp - 1];
+            st[sp - 1] = tmp; break;
+        case OP_rot5l:
+            tmp = st[sp - 5]; st[sp - 5] = st[sp - 4]; st[sp - 4] = st[sp - 3]; st[sp - 3] = st[sp - 2];
+            st[sp - 2] = st[sp - 1]; st[sp - 1] = tmp; break;
+        default:
+            sp -= n_pop;
+            for (i = 0; i < n_push; i++)
+                DC_PUSH_STR(js_dc_unknown);
+            break;
+        }
+
+        /* branches: remember the stack at their targets */
+        switch (op) {
+        case OP_if_false: case OP_if_true: case OP_catch: case OP_gosub:
+            diff = get_u32(bc + pos + 1);
+            jump = pos + 1 + diff;
+            break;
+        case OP_if_false8: case OP_if_true8:
+            jump = pos + 1 + (int8_t)bc[pos + 1];
+            break;
+        case OP_goto:
+            diff = get_u32(bc + pos + 1);
+            jump = pos + 1 + diff;
+            uncond = true;
+            break;
+        case OP_goto16:
+            jump = pos + 1 + (int16_t)get_u16(bc + pos + 1);
+            uncond = true;
+            break;
+        case OP_goto8:
+            jump = pos + 1 + (int8_t)bc[pos + 1];
+            uncond = true;
+            break;
+        case OP_return: case OP_return_undef: case OP_return_async:
+        case OP_throw: case OP_throw_error: case OP_ret:
+        case OP_tail_call: case OP_tail_call_method:
+            uncond = true;
+            break;
+        default:
+            break;
+        }
+        if (jump != UINT32_MAX && jump > pos && op != OP_gosub) {
+            /* forget the stacks of targets already passed */
+            int k = 0;
+            for (i = 0; i < nsnaps; i++) {
+                if (snaps[i].pos <= pos)
+                    js_free_rt(ctx->rt, snaps[i].st);
+                else
+                    snaps[k++] = snaps[i];
+            }
+            nsnaps = k;
+        }
+        if (jump != UINT32_MAX && jump > pos && nsnaps < (int)countof(snaps) && op != OP_gosub) {
+            JSDCSlot *copy = js_malloc_rt(ctx->rt, sizeof(JSDCSlot) * (sp ? sp : 1));
+            if (copy) {
+                memcpy(copy, st, sizeof(JSDCSlot) * sp);
+                snaps[nsnaps].pos = jump;
+                snaps[nsnaps].sp = sp;
+                snaps[nsnaps].st = copy;
+                nsnaps++;
+            }
+        }
+        if (uncond)
+            dead = true;
+        pos += oi->size;
+    }
+ done:
+#undef DC_PUSH_STR
+#undef DC_TOP
+    for (i = 0; i < nsnaps; i++)
+        js_free_rt(ctx->rt, snaps[i].st);
+    js_free_rt(ctx->rt, st);
+    return result;
+}
+
+/* "can't access property "x", o.a is undefined" (or "... of null" when
+   the expression is the literal itself), as Firefox words it. */
+static JSValue js_throw_prop_access(JSContext *ctx, JSAtom prop, bool is_null)
+{
+    char pbuf[ATOM_GET_STR_BUF_SIZE + 2], nbuf[ATOM_GET_STR_BUF_SIZE];
+    char expr[JS_DC_SLOT];
+    const char *v = is_null ? "null" : "undefined";
+
+    if (__JS_AtomIsTaggedInt(prop))
+        snprintf(pbuf, sizeof(pbuf), "%u", __JS_AtomToUInt32(prop));
+    else if (!__JS_AtomIsTaggedInt(prop) &&
+             ctx->rt->atom_array[prop]->atom_type == JS_ATOM_TYPE_STRING)
+        snprintf(pbuf, sizeof(pbuf), "\"%s\"", JS_AtomGetStr(ctx, nbuf, sizeof(nbuf), prop));
+    else
+        snprintf(pbuf, sizeof(pbuf), "%s", JS_AtomGetStr(ctx, nbuf, sizeof(nbuf), prop));
+    if (js_decompile_fault(ctx, expr, sizeof(expr)) >= 0 && strcmp(expr, v) != 0 &&
+        strcmp(expr, js_dc_unknown) != 0)
+        return JS_ThrowTypeError(ctx, "can't access property %s, %s is %s", pbuf, expr, v);
+    return JS_ThrowTypeError(ctx, "can't access property %s of %s", pbuf, v);
+}
+
 static void json_free_token(JSParseState *s, JSToken *token) {
     // Only free actual allocated values
     switch(token->val) {
@@ -23430,6 +24052,10 @@ static __exception int next_token(JSParseState *s)
     s->token.col_num = s->col_num;
     s->token.ptr = p;
     s->token.line_start = s->line_start;
+    /* Raccoon: punctuators did not move the mark, so "(" in f(x) got the
+       column of "f" */
+    if (p > s->eol)
+        s->mark = p;
     c = *p;
     switch(c) {
     case 0:
@@ -27407,6 +28033,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     int optional_chaining_label;
     int import_line_num, import_col_num;
     bool accept_lparen = (parse_flags & PF_POSTFIX_CALL) != 0;
+    /* Raccoon: Firefox reports a call at its callee ("f" in f(x), "m" in
+       o.m(x), "new" in new C(x)), not at its last argument */
+    int callee_line = s->token.line_num, callee_col = s->token.col_num;
+    bool callee_member = false;
 
     call_type = FUNC_CALL_NORMAL;
     switch(s->token.val) {
@@ -27729,6 +28359,12 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 
             /* function call */
         parse_func_call:
+            /* a plain call f(x) is reported at its "(" */
+            if (!callee_member && call_type != FUNC_CALL_NEW) {
+                callee_line = s->token.line_num;
+                callee_col = s->token.col_num;
+            }
+            callee_member = false;
             if (next_token(s))
                 return -1;
 
@@ -27903,6 +28539,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 /* drop the index */
                 emit_op(s, OP_drop);
 
+                emit_source_loc_at(s, callee_line, callee_col);
                 /* apply function call */
                 switch(opcode) {
                 case OP_get_field:
@@ -27948,6 +28585,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (next_token(s))
                     return -1;
             emit_func_call:
+                emit_source_loc_at(s, callee_line, callee_col);
                 switch(opcode) {
                 case OP_get_field:
                 case OP_scope_get_private_field:
@@ -27989,6 +28627,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (next_token(s))
                 return -1;
         parse_property:
+            callee_line = s->token.line_num;
+            callee_col = s->token.col_num;
+            callee_member = true;
             if (s->token.val == TOK_PRIVATE_NAME) {
                 /* private class field */
                 if (get_prev_opcode(fd) == OP_get_super) {
@@ -38887,6 +39528,18 @@ static JSValue JS_EvalObjectKind(JSContext *ctx, JSValueConst this_obj,
     if (!str)
         return JS_EXCEPTION;
     js_eval_source_name(ctx, kind, name, sizeof(name));
+    {
+        /* Raccoon debugging aid: RACCOON_QJS_EVAL_LOG=<substring> prints
+           the source given to eval/Function from matching callers. */
+        static int checked;
+        static const char *filter;
+        if (!checked) {
+            filter = getenv("RACCOON_QJS_EVAL_LOG");
+            checked = 1;
+        }
+        if (filter && strstr(name, filter))
+            fprintf(stderr, "raccoon[qjs-eval]: %s <<<%.*s>>>\n", name, (int)min_int(len, 2000), str);
+    }
     ret = JS_EvalInternal(ctx, this_obj, str, len, name, 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
@@ -41239,9 +41892,15 @@ static JSValue js_number_constructor(JSContext *ctx, JSValueConst this_val,
 
 static int check_function(JSContext *ctx, JSValueConst obj)
 {
+    char buf[96];
+
     if (likely(JS_IsFunction(ctx, obj)))
         return 0;
-    JS_ThrowTypeErrorNotAFunction(ctx);
+    /* Raccoon: Firefox names the value, "1 is not a function" */
+    if (js_dc_value_text(ctx, buf, sizeof(buf), obj))
+        JS_ThrowTypeError(ctx, "%s is not a function", buf);
+    else
+        JS_ThrowTypeErrorNotAFunction(ctx);
     return -1;
 }
 
@@ -43290,6 +43949,16 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
         name = JS_GetProperty(ctx, this_val, JS_ATOM_name);
         if (JS_IsUndefined(name))
             name = js_empty_string(ctx->rt);
+        /* Raccoon: Firefox prints accessors without "get "/"set " */
+        if (JS_VALUE_GET_TAG(name) == JS_TAG_STRING) {
+            JSString *p = JS_VALUE_GET_STRING(name);
+            if (p->len > 4 && !p->is_wide_char &&
+                (!memcmp(str8(p), "get ", 4) || !memcmp(str8(p), "set ", 4))) {
+                JSValue tail = js_sub_string(ctx, p, 4, p->len);
+                JS_FreeValue(ctx, name);
+                name = tail;
+            }
+        }
         return JS_ConcatString3(ctx, pref, name, suff);
     }
 }
@@ -43446,6 +44115,22 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
 
     /* skip the Error() function in the backtrace */
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+    /* Raccoon: Firefox's new Error(message, fileName, lineNumber) */
+    if (opts == 1 && argc > 1 && !JS_IsUndefined(argv[1]) &&
+        JS_VALUE_GET_TAG(argv[1]) != JS_TAG_OBJECT) {
+        JSValue file = JS_ToString(ctx, argv[1]);
+        int32_t line = 0;
+        if (JS_IsException(file))
+            goto exception;
+        if (argc > 2 && JS_ToInt32(ctx, &line, argv[2]))
+            line = 0;
+        JS_DefinePropertyValue(ctx, obj, JS_ATOM_fileName, file,
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValue(ctx, obj, JS_ATOM_lineNumber, js_int32(line),
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValue(ctx, obj, JS_ATOM_columnNumber, js_int32(1),
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    }
     return obj;
  exception:
     JS_FreeValue(ctx, obj);

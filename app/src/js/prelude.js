@@ -2132,6 +2132,7 @@
     if (/^pointer/.test(type)) ev = new PointerEvent(type, init);
     else if (/^key/.test(type)) ev = new KeyboardEvent(type, init);
     else if (/^(focus|blur)/.test(type)) ev = new FocusEvent(type, init);
+    else if (type === "input" || type === "beforeinput") ev = new InputEvent(type, Object.assign({ inputType: "insertText" }, init));
     else ev = new Event(type, init);
     ev.__rc_trusted = true;
     if (/^(click|mousedown|mouseup|pointerdown|pointerup|keydown|keyup|touchend)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }

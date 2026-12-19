@@ -2575,6 +2575,7 @@ impl Browser {
     fn key(&mut self, key: &Key, text: Option<&str>, event_loop: &ActiveEventLoop) {
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let alt = self.modifiers.alt_key();
+        let mut forward = false;
         // Global shortcuts.
         match key {
             Key::Character(c) if ctrl => {
@@ -2630,10 +2631,13 @@ impl Browser {
                             self.sync_address();
                         }
                     }
-                    _ => {}
+                    // Other combinations (Ctrl+Z undo, page shortcuts) go to the page.
+                    _ => forward = !self.address.focused && self.page_tab(),
                 }
                 self.request_redraw();
-                return;
+                if !forward {
+                    return;
+                }
             }
             Key::Named(NamedKey::Tab) if ctrl => {
                 if !self.tabs.is_empty() {

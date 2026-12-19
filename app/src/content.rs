@@ -74,6 +74,16 @@ enum Drag {
     Page,
 }
 
+/// One text field's edit history: (value, selection anchor, focus).
+#[derive(Default)]
+struct FieldUndo {
+    undo: Vec<(String, usize, usize)>,
+    redo: Vec<(String, usize, usize)>,
+    /// Kind of the last edit (1 typing, 2 deleting, 3 other) and when.
+    kind: u8,
+    at: Option<Instant>,
+}
+
 #[derive(Debug, Clone)]
 pub enum EditCmd {
     SelectAll,
@@ -676,6 +686,9 @@ struct Content {
     plugins: Arc<Vec<crate::plugins::ActivePlugin>>,
     /// A page text field has focus (reported to the UI).
     editing: bool,
+    /// Undo/redo history of text fields, for the document `undo_doc`.
+    undo: HashMap<NodeId, FieldUndo>,
+    undo_doc: usize,
     last_media_poll: Instant,
     media_playing: bool,
 }
@@ -736,6 +749,8 @@ impl Content {
             referrer: None,
             plugins: Arc::new(Vec::new()),
             editing: false,
+            undo: HashMap::new(),
+            undo_doc: 0,
             last_media_poll: now,
             media_playing: false,
         }
@@ -2750,6 +2765,20 @@ impl Content {
     fn native_edit(&mut self, key: &str, text: Option<&str>, mods: Mods) {
         let Some(doc) = self.doc.clone() else { return };
         let Some(n) = doc.borrow().focus else { return };
+        // History belongs to one document.
+        let doc_key = Rc::as_ptr(&doc) as *const () as usize;
+        if self.undo_doc != doc_key {
+            self.undo.clear();
+            self.undo_doc = doc_key;
+        }
+        if mods.ctrl || mods.meta {
+            let k = key.to_ascii_lowercase();
+            let redo = (k == "z" && mods.shift) || k == "y";
+            if k == "z" || k == "y" {
+                return self.undo_edit(n, redo);
+            }
+        }
+        let sel_before = doc.borrow().field_sel(n);
         let is_textarea = doc.borrow().page.doc.tag_name(n) == Some("textarea");
         let old = field_value(&doc.borrow(), n);
         let mut v: Vec<char> = old.chars().collect();
@@ -2895,6 +2924,32 @@ impl Content {
         }
         let new: String = v.iter().collect();
         let changed = new != old;
+        if changed {
+            // Runs of typed characters (or of deletions) undo together.
+            let kind = match key {
+                "Backspace" | "Delete" => 2,
+                "" => 3,
+                _ if text.is_some() && key != "Enter" => 1,
+                _ => 3,
+            };
+            let h = self.undo.entry(n).or_default();
+            let now = Instant::now();
+            let merge = kind != 3
+                && h.kind == kind
+                && sel_before.0 == sel_before.1
+                && h.at.map_or(false, |t| now.duration_since(t) < Duration::from_millis(1500))
+                && !h.undo.is_empty()
+                && !text.map_or(false, |t| t.chars().all(char::is_whitespace));
+            if !merge {
+                h.undo.push((old.clone(), sel_before.0, sel_before.1));
+                if h.undo.len() > 100 {
+                    h.undo.remove(0);
+                }
+            }
+            h.redo.clear();
+            h.kind = kind;
+            h.at = Some(now);
+        }
         {
             let mut d = doc.borrow_mut();
             if changed {
@@ -2904,7 +2959,43 @@ impl Content {
         }
         self.need_frame = true;
         if changed && self.js.is_some() {
-            self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "input".into(), init: "{\"bubbles\":true,\"composed\":true}".into() });
+            let it = match key {
+                "Backspace" if word => "deleteWordBackward",
+                "Backspace" => "deleteContentBackward",
+                "Delete" if word => "deleteWordForward",
+                "Delete" => "deleteContentForward",
+                "Enter" => "insertLineBreak",
+                "" => "insertFromPaste",
+                _ => "insertText",
+            };
+            let data = match it {
+                "insertText" | "insertFromPaste" => text.map(|t| format!(",\"data\":{}", crate::idb::json_str(t))).unwrap_or_default(),
+                _ => String::new(),
+            };
+            self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "input".into(), init: format!("{{\"bubbles\":true,\"composed\":true,\"inputType\":\"{it}\"{data}}}") });
+        }
+    }
+
+    /// Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y) in a text field.
+    fn undo_edit(&mut self, n: NodeId, redo: bool) {
+        let Some(doc) = self.doc.clone() else { return };
+        let h = self.undo.entry(n).or_default();
+        let Some((value, a, f)) = (if redo { h.redo.pop() } else { h.undo.pop() }) else { return };
+        let cur = field_value(&doc.borrow(), n);
+        let sel = doc.borrow().field_sel(n);
+        if redo { h.undo.push((cur, sel.0, sel.1)) } else { h.redo.push((cur, sel.0, sel.1)) }
+        // The next edit starts a new step.
+        h.kind = 0;
+        {
+            let mut d = doc.borrow_mut();
+            set_field_value(&mut d, n, &value);
+            let len = value.chars().count();
+            d.set_field_sel(n, a.min(len), f.min(len));
+        }
+        self.need_frame = true;
+        if self.js.is_some() {
+            let it = if redo { "historyRedo" } else { "historyUndo" };
+            self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "input".into(), init: format!("{{\"bubbles\":true,\"composed\":true,\"inputType\":\"{it}\"}}") });
         }
     }
 

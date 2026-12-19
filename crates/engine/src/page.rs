@@ -61,6 +61,10 @@ pub struct Page {
     viewport: (f32, f32),
     pub content_height: f32,
     dirty: bool,
+    /// Every element must be restyled at the next layout.
+    full_style: bool,
+    /// Per-node restyle marks (`style::RESTYLE_*`) since the last layout.
+    style_marks: Vec<u8>,
     /// Inline `<svg>` elements as `data:` image URLs.
     svg_urls: HashMap<NodeId, String>,
     /// Scripting enabled (affects `<noscript>`).
@@ -226,6 +230,8 @@ impl Page {
             viewport: (0.0, 0.0),
             content_height: 0.0,
             dirty: true,
+            full_style: true,
+            style_marks: Vec::new(),
             svg_urls: HashMap::new(),
             scripting: false,
             geometry: None,
@@ -335,11 +341,11 @@ impl Page {
 
     pub fn set_image_size(&mut self, url: &Url, w: f32, h: f32) {
         self.images.sizes.insert(url.to_string(), (w, h));
-        self.dirty = true;
+        self.layout_changed();
     }
 
     pub fn invalidate(&mut self) {
-        self.dirty = true;
+        self.dom_changed();
     }
 
     fn author_sheets(&self) -> Vec<&Stylesheet> {
@@ -370,6 +376,7 @@ impl Page {
         if !self.dirty && self.viewport == vp && self.root.is_some() {
             return;
         }
+        let vp_changed = self.viewport != vp;
         self.viewport = vp;
         let env = MediaEnv { width: vp.0, height: vp.1, touch: cfg!(target_os = "android"), dark: false };
         let key = (vp.0 as u32, vp.1 as u32);
@@ -409,7 +416,44 @@ impl Page {
             ctx: StyleContext { root_font_size: 16.0, viewport: vp },
             scripting: self.scripting,
         };
-        let mut styles = engine.compute_all();
+        let t_style = std::time::Instant::now();
+        let full = regen || vp_changed || self.full_style || self.styles.is_none();
+        let mut styles = match (&self.styles, full) {
+            (Some(old), false) => engine.compute_incremental(old, &self.style_marks),
+            _ => engine.compute_all(),
+        };
+        if !full && std::env::var_os("RACCOON_STYLE_VERIFY").is_some() {
+            let all = engine.compute_all();
+            let mut bad = 0;
+            for (i, (a, b)) in all.nodes.iter().zip(styles.nodes.iter()).enumerate() {
+                let same = match (a, b) {
+                    (Some(a), Some(b)) => **a == **b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    bad += 1;
+                    if bad <= 3 {
+                        let n = NodeId(i as u32);
+                        let el = self.doc.element(n);
+                        eprintln!(
+                            "raccoon[style-verify] MISMATCH <{} class={:?}> full={} incr={} mark={}",
+                            el.map_or("?", |e| e.name.as_str()),
+                            el.and_then(|e| e.attr("class")),
+                            a.as_ref().map_or("none".into(), |s| format!("{:?}", s.display)),
+                            b.as_ref().map_or("none".into(), |s| format!("{:?}", s.display)),
+                            self.style_marks.get(i).copied().unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            if bad > 0 {
+                eprintln!("raccoon[style-verify] {bad} mismatches");
+            }
+        }
+        self.full_style = false;
+        self.style_marks.clear();
+        let d_style = t_style.elapsed();
         // Make style-attribute URLs absolute.
         let base = self.base.clone();
         let fix = |s: &mut Arc<style::ComputedStyle>| {
@@ -443,10 +487,13 @@ impl Page {
         self.svg_urls = inline_svgs(&self.doc, &styles);
         let base2 = self.base.clone();
         let resolve_url = move |s: &str| resolve(&base2, s).map(|u| u.to_string());
+        let t_build = std::time::Instant::now();
         let mut root = {
             let mut b = Builder { doc: &self.doc, styles: &styles, fonts, resolve_url: &resolve_url, svg_urls: &self.svg_urls };
             b.build_root()
         };
+        let d_build = t_build.elapsed();
+        let t_layout = std::time::Instant::now();
         // <img> URLs come from attributes (incl. srcset/data-src fallbacks).
         if let Some(r) = root.as_mut() {
             fix_img_urls(r, &self.doc, &self.base);
@@ -454,6 +501,16 @@ impl Page {
             layout::layout_root(r, &mut ctx);
             r.apply_transforms();
             self.content_height = layout::document_height(r).max(vp.1);
+        }
+        if std::env::var_os("RACCOON_LAYOUT_LOG").is_some() {
+            eprintln!(
+                "raccoon[layout-phases] full={full} regen={} style={:.1} build={:.1} layout={:.1} nodes={}",
+                regen,
+                d_style.as_secs_f64() * 1e3,
+                d_build.as_secs_f64() * 1e3,
+                t_layout.elapsed().as_secs_f64() * 1e3,
+                styles.nodes.len()
+            );
         }
         self.styles = Some(styles);
         self.root = root;
@@ -475,11 +532,74 @@ impl Page {
         }
     }
 
-    /// Call after scripts change the DOM.
+    /// Call after scripts change the DOM in ways not described by the
+    /// `note_*` calls: restyles everything.
     pub fn dom_changed(&mut self) {
+        self.full_style = true;
+        self.layout_changed();
+    }
+
+    /// Something changed that needs a new layout but no restyle.
+    pub fn layout_changed(&mut self) {
         self.dirty = true;
         self.display_list = None;
         self.geometry = None;
+    }
+
+    fn mark(&mut self, n: NodeId, kind: u8) {
+        if self.style_marks.len() < self.doc.nodes.len() {
+            self.style_marks.resize(self.doc.nodes.len(), 0);
+        }
+        let m = &mut self.style_marks[n.idx()];
+        *m = (*m).max(kind);
+    }
+
+    fn sibling_rules(&self) -> bool {
+        self.cascade.as_ref().map_or(true, |c| c.0.has_sibling_rules)
+    }
+
+    /// An attribute of `n` changed.
+    pub fn note_attr(&mut self, n: NodeId, name: &str) {
+        self.layout_changed();
+        // Only `n` itself can match differently on its inline style; other
+        // attributes can be in any compound of a selector.
+        let kind = if name == "style" { style::RESTYLE_SELF } else { style::RESTYLE_SUBTREE };
+        self.mark(n, kind);
+        if kind == style::RESTYLE_SUBTREE && self.sibling_rules() {
+            let next: Vec<NodeId> = self.doc.next_element_siblings(n).collect();
+            for s in next {
+                self.mark(s, style::RESTYLE_SELF);
+            }
+        }
+    }
+
+    /// The children of `p` changed; `moved` is a node that was put there
+    /// (it may have had another parent before).
+    pub fn note_children(&mut self, p: NodeId, moved: Option<NodeId>) {
+        self.layout_changed();
+        self.mark(p, style::RESTYLE_SELF);
+        if let Some(m) = moved {
+            self.mark(m, style::RESTYLE_SUBTREE);
+        }
+        if self.sibling_rules() {
+            let kids = self.doc.node(p).children.clone();
+            for c in kids {
+                if self.doc.element(c).is_some() {
+                    self.mark(c, style::RESTYLE_SELF);
+                }
+            }
+        }
+    }
+
+    /// The text of `n` (a text node, or an element's contents) changed.
+    pub fn note_text(&mut self, n: NodeId) {
+        if self.doc.element(n).is_some() {
+            self.note_children(n, None);
+        } else if let Some(p) = self.doc.node(n).parent {
+            self.note_children(p, None);
+        } else {
+            self.layout_changed();
+        }
     }
 
     /// Re-read `<style>`/`<link>` elements after scripts added or changed them.
@@ -719,11 +839,15 @@ impl Page {
         if chain == self.state.hover {
             return false;
         }
-        self.state.hover = chain;
         let needs = self.cascade.as_ref().map_or(false, |c| c.0.has_hover_rules);
         if needs {
-            self.dirty = true;
+            let old = std::mem::take(&mut self.state.hover);
+            for &n in old.iter().filter(|n| !chain.contains(n)).chain(chain.iter().filter(|n| !old.contains(n))) {
+                self.mark(n, style::RESTYLE_SUBTREE);
+            }
+            self.layout_changed();
         }
+        self.state.hover = chain;
         needs
     }
 

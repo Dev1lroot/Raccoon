@@ -85,6 +85,8 @@ pub enum Cmd {
     PopState { url: Url, state: Option<String> },
     PointerMove { x: f32, y: f32 },
     PointerLeave,
+    /// A mouse button went down over the page (the click follows on release).
+    MouseDown { x: f32, y: f32, button: u8, mods: Mods },
     Click { x: f32, y: f32, button: u8, mods: Mods },
     /// `text`: the characters the key produces, if any.
     Key { key: String, code: String, mods: Mods, text: Option<String> },
@@ -220,6 +222,7 @@ enum Task {
     Script(ScriptJob),
     FetchDone { id: u32, result: Result<raccoon_net::Response, String> },
     Event { target: i64, kind: String, init: String },
+    MouseDown { x: f32, y: f32, button: u8, mods: Mods },
     Click { x: f32, y: f32, button: u8, mods: Mods },
     /// `text`: the characters the key produces, if any.
     Key { key: String, code: String, mods: Mods, text: Option<String> },
@@ -280,13 +283,35 @@ impl Doc {
         }
         if self.page.needs_layout() || self.page.root_box().is_none() {
             let (w, h) = self.viewport;
+            let t = std::time::Instant::now();
             self.page.layout(&mut self.fonts, w, h);
+            if std::env::var_os("RACCOON_LAYOUT_LOG").is_some() {
+                eprintln!("raccoon[layout] forced {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
         }
     }
 
     /// Note a DOM change below `node` (restyle, and rescan if it is CSS).
-    fn changed(&mut self, node: NodeId) {
-        self.page.dom_changed();
+    /// An attribute of `node` changed.
+    fn changed_attr(&mut self, node: NodeId, name: &str) {
+        self.page.note_attr(node, name);
+        self.check_sheets(node);
+    }
+
+    /// The children of `node` changed; `moved` was inserted there.
+    fn changed_children(&mut self, node: NodeId, moved: Option<NodeId>) {
+        self.page.note_children(node, moved);
+        self.check_sheets(node);
+    }
+
+    /// The text in `node` changed.
+    fn changed_text(&mut self, node: NodeId) {
+        self.page.note_text(node);
+        self.check_sheets(node);
+    }
+
+    /// A change at `node` may have touched a `<style>` or `<link>`.
+    fn check_sheets(&mut self, node: NodeId) {
         let doc = &self.page.doc;
         let mut n = Some(node);
         for _ in 0..2 {
@@ -500,6 +525,9 @@ struct Content {
     hover_link: Option<Url>,
     last_move: Instant,
     pending_move: Option<(f32, f32)>,
+    /// pointerdown/mousedown already went to the page for the click in
+    /// progress, at this element.
+    mouse_down: Option<Option<NodeId>>,
     last_scroll_event: Instant,
     scroll_event_pending: bool,
     last_stats: Option<JsStats>,
@@ -558,6 +586,7 @@ impl Content {
             hover_link: None,
             last_move: now,
             pending_move: None,
+            mouse_down: None,
             last_scroll_event: now,
             scroll_event_pending: false,
             last_stats: None,
@@ -624,7 +653,7 @@ impl Content {
                     }
                     if d.page.doc.element(node).map_or(false, |e| e.name == "video" && e.attr(raccoon_engine::build::MEDIA_FRAME_ATTR) != Some(&*key)) {
                         d.page.doc.set_attr(node, raccoon_engine::build::MEDIA_FRAME_ATTR, &key);
-                        d.changed(node);
+                        d.changed_attr(node, raccoon_engine::build::MEDIA_FRAME_ATTR);
                     }
                     relayout = true;
                 }
@@ -891,8 +920,15 @@ impl Content {
                 self.pending_move = None;
                 self.set_hover(None, None);
             }
+            Cmd::MouseDown { x, y, button, mods } => {
+                if self.js.is_some() {
+                    self.flush_move();
+                    self.tasks.push_back(Task::MouseDown { x, y, button, mods });
+                }
+            }
             Cmd::Click { x, y, button, mods } => {
                 if self.js.is_some() {
+                    self.flush_move();
                     self.tasks.push_back(Task::Click { x, y, button, mods });
                 } else {
                     self.default_click(x, y, button, mods);
@@ -1547,11 +1583,48 @@ impl Content {
                         Ok(())
                     });
                 }
+                Task::MouseDown { x, y, button, mods } => {
+                    let target = self.doc.as_ref().and_then(|d| {
+                        let d = d.borrow();
+                        element_at(&d, x, y)
+                    });
+                    self.mouse_down = Some(target);
+                    if let Some(t) = target {
+                        self.call_js(move |ctx| {
+                            let f: Function = hook(&ctx, "hookDispatch")?;
+                            let p = (x, y, button, mods);
+                            let pressed = if button == 1 { 4 } else { 1 };
+                            f.call::<_, Value>((t.0, "pointerdown", mouse_init(ctx, p, pressed)?))?;
+                            f.call::<_, Value>((t.0, "mousedown", mouse_init(ctx, p, pressed)?))?;
+                            Ok(())
+                        });
+                    }
+                }
                 Task::Click { x, y, button, mods } => {
                     let target = self.doc.as_ref().and_then(|d| {
                         let d = d.borrow();
                         element_at(&d, x, y)
                     });
+                    let down = self.mouse_down.take();
+                    let down_sent = down.is_some();
+                    // The click goes to the nearest common ancestor of where the
+                    // button went down and where it came up (UI Events §3.5).
+                    let click_target = match (down.flatten(), target) {
+                        (Some(d), Some(u)) => self.doc.as_ref().and_then(|doc| {
+                            let doc = doc.borrow();
+                            let dom = &doc.page.doc;
+                            let mut up_chain = Vec::new();
+                            let mut n = Some(u);
+                            while let Some(x) = n { up_chain.push(x); n = dom.node(x).parent; }
+                            let mut n = Some(d);
+                            while let Some(x) = n {
+                                if up_chain.contains(&x) && dom.element(x).is_some() { return Some(x); }
+                                n = dom.node(x).parent;
+                            }
+                            None
+                        }),
+                        (_, u) => u,
+                    };
                     let mut allowed = true;
                     if let Some(t) = target {
                         let (sy, cx, cy) = (self.scroll_y, x, y);
@@ -1561,13 +1634,17 @@ impl Content {
                         self.call_js(move |ctx| {
                             let f: Function = hook(&ctx, "hookDispatch")?;
                             let p = (cx, cy, button, mods);
-                            f.call::<_, Value>((t.0, "pointerdown", mouse_init(ctx, p, 1)?))?;
-                            f.call::<_, Value>((t.0, "mousedown", mouse_init(ctx, p, 1)?))?;
+                            if !down_sent {
+                                f.call::<_, Value>((t.0, "pointerdown", mouse_init(ctx, p, 1)?))?;
+                                f.call::<_, Value>((t.0, "mousedown", mouse_init(ctx, p, 1)?))?;
+                            }
                             f.call::<_, Value>((t.0, "pointerup", mouse_init(ctx, p, 0)?))?;
                             f.call::<_, Value>((t.0, "mouseup", mouse_init(ctx, p, 0)?))?;
                             let kind = if button == 1 { "auxclick" } else { "click" };
-                            let ok: bool = f.call((t.0, kind, mouse_init(ctx, p, 0)?))?;
-                            r2.set(ok);
+                            if let Some(c) = click_target {
+                                let ok: bool = f.call((c.0, kind, mouse_init(ctx, p, 0)?))?;
+                                r2.set(ok);
+                            }
                             Ok(())
                         });
                         allowed = result.get();
@@ -2382,7 +2459,8 @@ fn set_field_value(d: &mut Doc, n: NodeId, v: &str) {
     } else {
         d.page.doc.set_attr(n, "value", v);
     }
-    d.changed(n);
+    d.changed_text(n);
+    d.changed_attr(n, "value");
 }
 
 /// Fields worth remembering: not one-time codes, card data or searches.
@@ -2687,10 +2765,13 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         if r.map_or(false, |r| d.page.doc.node(r).parent != Some(p)) {
             return false;
         }
+        let old_parent = d.page.doc.node(c).parent;
         let ok = d.page.doc.insert_before(p, c, r);
         if ok {
-            d.changed(p);
-            d.changed(c);
+            if let Some(op) = old_parent.filter(|&op| op != p) {
+                d.changed_children(op, None);
+            }
+            d.changed_children(p, Some(c));
         }
         ok
     });
@@ -2698,7 +2779,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         if let Some(n) = d.valid(id) {
             if let Some(p) = d.page.doc.node(n).parent {
                 d.page.doc.remove(n);
-                d.changed(p);
+                d.changed_children(p, None);
                 if matches!(d.page.doc.tag_name(n), Some("style") | Some("link")) {
                     d.styles_changed = true;
                 }
@@ -2727,7 +2808,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         } else {
             return;
         }
-        d.changed(n);
+        d.changed_text(n);
     });
     def!("attrs", |d, id: i64| -> Vec<Vec<String>> {
         d.valid(id).and_then(|n| d.page.doc.element(n)).map(|e| e.attrs.iter().map(|a| vec![a.name.clone(), a.value.clone()]).collect()).unwrap_or_default()
@@ -2741,7 +2822,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
                 return;
             }
             d.page.doc.set_attr(n, &name, &value);
-            d.changed(n);
+            d.changed_attr(n, &name);
             if d.page.doc.tag_name(n) == Some("link") {
                 d.styles_changed = true;
             }
@@ -2750,7 +2831,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("removeAttr", |d, id: i64, name: String| -> () {
         if let Some(n) = d.valid(id) {
             d.page.doc.remove_attr(n, &name);
-            d.changed(n);
+            d.changed_attr(n, &name);
         }
     });
     def!("html", |d, id: i64, outer: bool| -> String { d.valid(id).map(|n| d.page.doc.serialize(n, outer)).unwrap_or_default() });
@@ -2768,7 +2849,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             let imported = d.page.doc.import(&frag, c);
             d.page.doc.append(n, imported);
         }
-        d.changed(n);
+        d.changed_children(n, None);
     });
     def!("parseDocument", |d, html: String| -> i64 {
         // A separate document for DOMParser/createHTMLDocument: parsed on
@@ -2810,7 +2891,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             let imported = d.page.doc.import(&frag, c);
             d.page.doc.insert_before(parent, imported, reference);
         }
-        d.changed(parent);
+        d.changed_children(parent, None);
         d.styles_changed = true;
     });
 
@@ -2891,7 +2972,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             d.form_values.insert(n, v.clone());
             if d.page.doc.tag_name(n) == Some("input") {
                 d.page.doc.set_attr(n, "value", &v);
-                d.changed(n);
+                d.changed_attr(n, "value");
             }
         }
     });
@@ -2904,7 +2985,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             } else {
                 d.page.doc.remove_attr(n, "checked");
             }
-            d.changed(n);
+            d.changed_attr(n, "checked");
         }
     });
 

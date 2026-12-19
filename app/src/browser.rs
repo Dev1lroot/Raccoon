@@ -1967,6 +1967,23 @@ impl Browser {
         }
     }
 
+    /// The page sees the button go down now; the click follows on release.
+    fn page_mouse_down(&mut self, button: MouseButton) {
+        let (x, y) = self.mouse;
+        let Some(t) = self.tabs.get(self.active) else { return };
+        if t.is_settings() || t.is_unlock() {
+            return;
+        }
+        let c = self.content_rect();
+        let m = self.modifiers;
+        t.content.send(Cmd::MouseDown {
+            x: (x - c.x) / self.scale,
+            y: (y - c.y) / self.scale,
+            button: if button == MouseButton::Middle { 1 } else { 0 },
+            mods: Mods { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() },
+        });
+    }
+
     fn click(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         let (x, y) = self.mouse;
         let hit = self.hit(x, y);
@@ -2441,6 +2458,9 @@ impl ApplicationHandler<UserEvent> for Browser {
                 let hit = self.hit(self.mouse.0, self.mouse.1);
                 match state {
                     ElementState::Pressed => {
+                        if hit == Hit::Content && matches!(button, MouseButton::Left | MouseButton::Middle) {
+                            self.page_mouse_down(button);
+                        }
                         if hit == Hit::Scrollbar && button == MouseButton::Left {
                             if let Some((_, thumb)) = self.scrollbar() {
                                 let off = if thumb.contains(self.mouse.0, self.mouse.1) { self.mouse.1 - thumb.y } else { thumb.h / 2.0 };

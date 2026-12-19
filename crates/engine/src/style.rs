@@ -233,7 +233,7 @@ pub enum ContentItem {
 
 pub type CustomProps = Arc<HashMap<String, Vec<Cv>>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
     pub display: Display,
     pub position: Position,
@@ -514,6 +514,9 @@ pub struct Cascade {
     by_tag: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
     pub has_hover_rules: bool,
+    /// Some selector depends on siblings (`+`, `~`, `:nth-child`, `:empty`…),
+    /// so a change can restyle elements next to it.
+    pub has_sibling_rules: bool,
 }
 
 /// Dynamic element state used for :hover and friends.
@@ -534,6 +537,7 @@ impl Cascade {
             by_tag: HashMap::new(),
             universal: Vec::new(),
             has_hover_rules: false,
+            has_sibling_rules: false,
         };
         let mut order = 0u32;
         for (origin, sheet) in sheets {
@@ -549,6 +553,14 @@ impl Cascade {
                     }
                     if sel.compounds.iter().any(|cp| cp.pseudos.iter().any(|p| matches!(p, PseudoClass::Hover))) {
                         c.has_hover_rules = true;
+                    }
+                    if !c.has_sibling_rules {
+                        let src = &sel.source;
+                        c.has_sibling_rules = src.contains('+')
+                            || src.contains('~')
+                            || src.contains("-child")
+                            || src.contains("-of-type")
+                            || src.contains(":empty");
                     }
                     let idx = c.rules.len();
                     let rm = sel.rightmost();
@@ -2264,6 +2276,10 @@ struct Matched {
     important_pass: bool,
 }
 
+/// Restyle marks for [`StyleEngine::compute_incremental`].
+pub const RESTYLE_SELF: u8 = 1;
+pub const RESTYLE_SUBTREE: u8 = 2;
+
 pub struct StyleEngine<'a> {
     pub doc: &'a Document,
     pub cascade: &'a Cascade,
@@ -2275,6 +2291,18 @@ pub struct StyleEngine<'a> {
 
 impl<'a> StyleEngine<'a> {
     pub fn compute_all(&mut self) -> Styles {
+        self.compute_from(None)
+    }
+
+    /// Restyle only what changed since `old`. `marks[node]` is
+    /// [`RESTYLE_SELF`] (this element's own selectors may match differently)
+    /// or [`RESTYLE_SUBTREE`] (so may every descendant's). Elements left
+    /// alone keep their old style unless their parent's style changed.
+    pub fn compute_incremental(&mut self, old: &Styles, marks: &[u8]) -> Styles {
+        self.compute_from(Some((old, marks)))
+    }
+
+    fn compute_from(&mut self, old: Option<(&Styles, &[u8])>) -> Styles {
         let mut styles = Styles {
             nodes: vec![None; self.doc.nodes.len()],
             before: HashMap::new(),
@@ -2283,25 +2311,58 @@ impl<'a> StyleEngine<'a> {
         };
         let root_parent = ComputedStyle::default();
         let mut cand = Vec::new();
-        // Iterative DFS with parent style handles.
-        let mut stack: Vec<(NodeId, Arc<ComputedStyle>)> = Vec::new();
+        // Iterative DFS: (node, parent style, parent's style changed, inside a dirty subtree).
+        let mut stack: Vec<(NodeId, Arc<ComputedStyle>, bool, bool)> = Vec::new();
         if let Some(html) = self.doc.html_element() {
-            stack.push((html, Arc::new(root_parent)));
+            stack.push((html, Arc::new(root_parent), false, false));
         }
-        while let Some((id, parent_style)) = stack.pop() {
+        while let Some((id, parent_style, parent_changed, in_subtree)) = stack.pop() {
             let Some(el) = self.doc.element(id) else { continue };
             let is_root = self.doc.parent_element(id).is_none();
+            let mark = old.and_then(|(_, m)| m.get(id.idx()).copied()).unwrap_or(0);
+            let subtree = in_subtree || mark == RESTYLE_SUBTREE;
+            let prev = old.and_then(|(o, _)| o.nodes.get(id.idx()).cloned().flatten());
+            if let (Some(prev), Some((o, _))) = (&prev, old) {
+                if !subtree && mark == 0 && !parent_changed {
+                    if is_root {
+                        self.ctx.root_font_size = prev.font_size;
+                    }
+                    if let Some(p) = o.before.get(&id) {
+                        styles.before.insert(id, p.clone());
+                    }
+                    if let Some(p) = o.after.get(&id) {
+                        styles.after.insert(id, p.clone());
+                    }
+                    if let Some(p) = o.marker.get(&id) {
+                        styles.marker.insert(id, p.clone());
+                    }
+                    styles.nodes[id.idx()] = Some(prev.clone());
+                    for &c in self.doc.node(id).children.iter().rev() {
+                        if self.doc.element(c).is_some() {
+                            stack.push((c, prev.clone(), false, false));
+                        }
+                    }
+                    continue;
+                }
+            }
             let mut style = self.compute(id, el, &parent_style, is_root, None, &mut cand);
             if self.scripting && el.name == "noscript" {
                 style.display = Display::None;
             }
             if is_root {
+                if prev.as_ref().map_or(false, |p| p.font_size != style.font_size) {
+                    // `rem` changed: everything below is stale.
+                    return self.compute_from(None);
+                }
                 self.ctx.root_font_size = style.font_size;
             }
             if style.display == Display::None {
                 continue;
             }
-            let style = Arc::new(style);
+            let (style, changed) = match prev {
+                Some(p) if *p == style => (p, false),
+                _ => (Arc::new(style), true),
+            };
             for pe in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
                 let ps = self.compute(id, el, &style, false, Some(pe), &mut cand);
                 if pe == PseudoElement::Marker {
@@ -2318,7 +2379,7 @@ impl<'a> StyleEngine<'a> {
             styles.nodes[id.idx()] = Some(style.clone());
             for &c in self.doc.node(id).children.iter().rev() {
                 if self.doc.element(c).is_some() {
-                    stack.push((c, style.clone()));
+                    stack.push((c, style.clone(), changed, subtree));
                 }
             }
         }

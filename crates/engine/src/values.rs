@@ -391,11 +391,178 @@ pub fn parse_color(c: &Cv) -> Option<Option<Color>> {
                         (a * 255.0).round().clamp(0.0, 255.0) as u8,
                     )))
                 }
+                "light-dark" => {
+                    // The light theme's colour.
+                    let first = args.split(|c| matches!(c, Cv::T(Token::Comma))).next()?;
+                    let c = first.iter().find(|c| !c.is_ws())?;
+                    parse_color(c)
+                }
+                "oklab" | "oklch" | "lab" | "lch" => {
+                    if parts.len() < 3 {
+                        return None;
+                    }
+                    let polar = name.ends_with("ch");
+                    let ok = name.starts_with("ok");
+                    // Lightness: oklab 0..1 (100% = 1), lab 0..100 (100% = 100).
+                    let l = num(parts[0], if ok { 1.0 } else { 100.0 })?;
+                    // Chroma/axis percentages: 100% = 0.4 (ok) / 125 (lab a,b) / 150 (lch C).
+                    let ab_scale = if ok { 0.4 } else if polar { 150.0 } else { 125.0 };
+                    let (a, b) = if polar {
+                        let c = num(parts[1], ab_scale)?;
+                        let h = hue(parts[2])?.to_radians();
+                        (c * h.cos(), c * h.sin())
+                    } else {
+                        (num(parts[1], ab_scale)?, num(parts[2], ab_scale)?)
+                    };
+                    let al = alpha(parts.get(3))?;
+                    let (r, g, bl) = if ok { oklab_to_srgb(l, a, b) } else { lab_to_srgb(l, a, b) };
+                    Some(Some(rgba_f(r, g, bl, al)))
+                }
+                "color" => {
+                    // color(<space> r g b [/ a]); wide gamuts are clamped to sRGB.
+                    let space = parts.first()?.ident()?.to_ascii_lowercase();
+                    let v: Vec<f32> = parts[1..].iter().take(3).map(|c| num(c, 1.0)).collect::<Option<Vec<_>>>()?;
+                    if v.len() < 3 {
+                        return None;
+                    }
+                    let al = alpha(parts.get(4))?;
+                    let (r, g, b) = match space.as_str() {
+                        "srgb-linear" => (gamma(v[0]), gamma(v[1]), gamma(v[2])),
+                        _ => (v[0], v[1], v[2]),
+                    };
+                    Some(Some(rgba_f(r, g, b, al)))
+                }
+                "color-mix" => color_mix(args),
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// A hue: number (degrees) or angle.
+fn hue(c: &Cv) -> Option<f32> {
+    match c {
+        Cv::T(Token::Number(n)) => Some(*n),
+        Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(0.0),
+        Cv::T(Token::Dimension(n, u)) => match u.to_ascii_lowercase().as_str() {
+            "deg" => Some(*n),
+            "rad" => Some(n.to_degrees()),
+            "turn" => Some(n * 360.0),
+            "grad" => Some(n * 0.9),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn rgba_f(r: f32, g: f32, b: f32, a: f32) -> Color {
+    let q = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color::rgba(q(r), q(g), q(b), q(a))
+}
+
+/// Linear-light to sRGB-encoded.
+fn gamma(v: f32) -> f32 {
+    let s = v.signum();
+    let v = v.abs();
+    s * if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn linear(v: f32) -> f32 {
+    let s = v.signum();
+    let v = v.abs();
+    s * if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn oklab_to_srgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
+    let g = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
+    let bl = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
+    (gamma(r), gamma(g), gamma(bl))
+}
+
+fn srgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let (r, g, b) = (linear(r), linear(g), linear(b));
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    (
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    )
+}
+
+/// CIE Lab (D50) to sRGB.
+fn lab_to_srgb(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let e = 216.0 / 24389.0;
+    let k = 24389.0 / 27.0;
+    let inv = |f: f32| if f * f * f > e { f * f * f } else { (116.0 * f - 16.0) / k };
+    let x = inv(fx) * 0.964_22;
+    let y = if l > k * e { fy * fy * fy } else { l / k };
+    let z = inv(fz) * 0.825_21;
+    // D50 → linear sRGB (Bradford-adapted).
+    let r = 3.134_136_9 * x - 1.617_386_3 * y - 0.490_662_2 * z;
+    let g = -0.978_795_47 * x + 1.916_254_6 * y + 0.033_443_99 * z;
+    let bl = 0.071_955_39 * x - 0.228_976_74 * y + 1.405_386_1 * z;
+    (gamma(r), gamma(g), gamma(bl))
+}
+
+/// `color-mix(in <space>, <color> [p%], <color> [p%])`, mixed in Oklab
+/// for the oklab/oklch spaces and in sRGB otherwise.
+fn color_mix(args: &[Cv]) -> Option<Option<Color>> {
+    let parts: Vec<&[Cv]> = args.split(|c| matches!(c, Cv::T(Token::Comma))).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let space: String = parts[0].iter().filter_map(|c| c.ident()).skip(1).next().unwrap_or("srgb").to_ascii_lowercase();
+    let item = |p: &[Cv]| -> Option<(Color, Option<f32>)> {
+        let mut col = None;
+        let mut pct = None;
+        for c in p.iter().filter(|c| !c.is_ws()) {
+            match c {
+                Cv::T(Token::Percentage(v)) => pct = Some(v / 100.0),
+                _ => col = Some(parse_color(c)?.unwrap_or(Color::rgb(0, 0, 0))),
+            }
+        }
+        Some((col?, pct))
+    };
+    let (c1, p1) = item(parts[1])?;
+    let (c2, p2) = item(parts[2])?;
+    let (w1, w2) = match (p1, p2) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (a, 1.0 - a),
+        (None, Some(b)) => (1.0 - b, b),
+        (None, None) => (0.5, 0.5),
+    };
+    let sum = w1 + w2;
+    if sum <= 0.0 {
+        return None;
+    }
+    let (t, alpha_mult) = (w2 / sum, sum.min(1.0));
+    let f = |c: Color| (c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a as f32 / 255.0);
+    let (r1, g1, b1, a1) = f(c1);
+    let (r2, g2, b2, a2) = f(c2);
+    let a = a1 * (1.0 - t) + a2 * t;
+    // Premultiplied interpolation.
+    let mix = |x: f32, y: f32| if a > 0.0 { (x * a1 * (1.0 - t) + y * a2 * t) / a } else { 0.0 };
+    let (r, g, b) = if space.starts_with("ok") {
+        let (l1, aa1, bb1) = srgb_to_oklab(r1, g1, b1);
+        let (l2, aa2, bb2) = srgb_to_oklab(r2, g2, b2);
+        oklab_to_srgb(mix(l1, l2), mix(aa1, aa2), mix(bb1, bb2))
+    } else if space == "srgb-linear" {
+        (gamma(mix(linear(r1), linear(r2))), gamma(mix(linear(g1), linear(g2))), gamma(mix(linear(b1), linear(b2))))
+    } else {
+        (mix(r1, r2), mix(g1, g2), mix(b1, b2))
+    };
+    Some(Some(rgba_f(r, g, b, a * alpha_mult)))
 }
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
@@ -485,5 +652,33 @@ mod tests {
         assert_eq!(parse_color(&v[0]), Some(Some(Color::rgba(0, 255, 0, 136))));
         let v = parse_component_values("hsl(120, 100%, 50%)");
         assert_eq!(parse_color(&v[0]), Some(Some(Color::rgb(0, 255, 0))));
+    }
+}
+
+#[cfg(test)]
+mod color_fn_tests {
+    use super::*;
+
+    fn col(src: &str) -> Color {
+        let cv = crate::css::parse_component_values(src);
+        let c = cv.iter().find(|c| !c.is_ws()).unwrap();
+        parse_color(c).expect(src).expect(src)
+    }
+
+    fn near(c: Color, r: u8, g: u8, b: u8) -> bool {
+        (c.r as i32 - r as i32).abs() <= 2 && (c.g as i32 - g as i32).abs() <= 2 && (c.b as i32 - b as i32).abs() <= 2
+    }
+
+    #[test]
+    fn modern_color_functions() {
+        assert!(near(col("oklch(62.8% 0.2577 29.23)"), 255, 0, 0), "{:?}", col("oklch(62.8% 0.2577 29.23)"));
+        assert!(near(col("oklab(0.628 0.2249 0.1258)"), 255, 0, 0));
+        assert!(near(col("lab(54.29 80.8 69.89)"), 255, 0, 0), "{:?}", col("lab(54.29 80.8 69.89)"));
+        assert!(near(col("lch(54.29 106.84 40.85)"), 255, 0, 0));
+        assert!(near(col("oklch(100% 0 0)"), 255, 255, 255));
+        assert!(near(col("light-dark(#123456, white)"), 0x12, 0x34, 0x56));
+        assert!(near(col("color-mix(in srgb, red 50%, blue)"), 128, 0, 128));
+        assert!(near(col("color(srgb 1 0.5 0)"), 255, 128, 0));
+        assert_eq!(col("oklch(0% 0 0deg/6%)").a, 15);
     }
 }

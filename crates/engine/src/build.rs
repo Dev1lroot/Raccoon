@@ -291,7 +291,7 @@ impl<'a> Builder<'a> {
             }
         };
         push_items(self, before, &mut run, &mut out);
-        let children = self.doc.node(node).children.clone();
+        let children = self.doc.flat_children(node);
         for c in children {
             match &self.doc.node(c).data {
                 NodeData::Text(t) => run.push(Item::Text(t.clone(), parent.clone(), node)),
@@ -461,7 +461,7 @@ impl<'a> Builder<'a> {
 
     fn collect_children(&mut self, node: NodeId, out: &mut Vec<Item>) {
         let parent_style = self.styles.get(node).cloned();
-        let children = self.doc.node(node).children.clone();
+        let children = self.doc.flat_children(node);
         for c in children {
             match &self.doc.node(c).data {
                 NodeData::Text(t) => {
@@ -618,7 +618,7 @@ impl<'a> Builder<'a> {
         let mut captions = Vec::new();
         let mut stray: Vec<NodeId> = Vec::new();
         let table_style = b.style.clone();
-        let children = self.doc.node(node).children.clone();
+        let children = self.doc.flat_children(node);
         let flush_stray = |this: &mut Self, stray: &mut Vec<NodeId>, body: &mut Vec<LayoutBox>| {
             if stray.is_empty() {
                 return;
@@ -652,7 +652,7 @@ impl<'a> Builder<'a> {
                         _ => &mut body,
                     };
                     let mut rows = Vec::new();
-                    for gc in self.doc.node(c).children.clone() {
+                    for gc in self.doc.flat_children(c) {
                         let Some(gs) = self.styles.get(gc).cloned() else { continue };
                         if gs.display == Display::TableRow {
                             let mut r = self.build_box(gc, gs);
@@ -700,7 +700,7 @@ impl<'a> Builder<'a> {
     fn build_row(&mut self, b: &mut LayoutBox, node: NodeId) {
         let row_style = b.style.clone();
         let mut stray = Vec::new();
-        for c in self.doc.node(node).children.clone() {
+        for c in self.doc.flat_children(node) {
             let style = self.styles.get(c).cloned();
             if let Some(st) = style.as_ref().filter(|s| s.display == Display::TableCell) {
                 if !stray.is_empty() {

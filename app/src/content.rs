@@ -3503,7 +3503,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     // --- tree ---------------------------------------------------------
     def!("nodeType", |d, id: i64| -> i32 {
         match d.valid(id).map(|n| &d.page.doc.node(n).data) {
-            Some(NodeData::Element(e)) if e.name == "#fragment" => 11,
+            Some(NodeData::Element(e)) if e.name == "#fragment" || e.name == "#shadow-root" => 11,
             Some(NodeData::Element(_)) => 1,
             Some(NodeData::Text(_)) => 3,
             Some(NodeData::Comment(_)) => 8,
@@ -3552,9 +3552,46 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             if x == NodeId::ROOT {
                 return true;
             }
-            n = d.page.doc.node(x).parent;
+            n = d.page.doc.composed_parent(x);
         }
         false
+    });
+    // --- shadow DOM ------------------------------------------------------
+    // Returns the root, or -2 when the host already has a (non-declarative)
+    // shadow root.
+    def!("attachShadow", |d, host: i64, mode: String| -> i64 {
+        let Some(h) = d.valid(host) else { return -1 };
+        let doc = &mut d.page.doc;
+        let r = if let Some(r) = doc.shadow_root(h) {
+            if doc.element(r).and_then(|e| e.attr("declarative")).is_none() {
+                return -2;
+            }
+            // Attaching over a declarative root empties and reuses it.
+            for c in std::mem::take(&mut doc.node_mut(r).children) {
+                doc.node_mut(c).parent = None;
+            }
+            doc.remove_attr(r, "declarative");
+            r
+        } else {
+            doc.attach_shadow(h)
+        };
+        doc.set_attr(r, "mode", if mode == "closed" { "closed" } else { "open" });
+        d.page.note_attr(h, "shadow");
+        d.styles_changed = true;
+        r.0 as i64
+    });
+    def!("hasShadow", |d| -> bool { !d.page.doc.shadow.is_empty() });
+    def!("shadowRoot", |d, host: i64| -> i64 { d.valid(host).and_then(|h| d.page.doc.shadow_root(h)).map_or(-1, |r| r.0 as i64) });
+    def!("shadowHost", |d, root: i64| -> i64 { d.valid(root).and_then(|r| d.page.doc.shadow_host.get(&r).copied()).map_or(-1, |h| h.0 as i64) });
+    def!("shadowMode", |d, root: i64| -> String { d.valid(root).and_then(|r| d.page.doc.element(r)).and_then(|e| e.attr("mode")).unwrap_or("open").to_owned() });
+    def!("assignedNodes", |d, slot: i64| -> Vec<u32> { d.valid(slot).map(|s| d.page.doc.assigned_nodes(s).into_iter().map(|n| n.0).collect()).unwrap_or_default() });
+    def!("assignedSlot", |d, id: i64| -> i64 { d.valid(id).and_then(|n| d.page.doc.assigned_slot(n)).map_or(-1, |s| s.0 as i64) });
+    def!("setShadowAdoptedCss", |d, root: i64, text: String| -> () {
+        if let Some(r) = d.valid(root) {
+            d.page.doc.set_attr(r, "adopted", &text);
+            d.styles_changed = true;
+            d.page.dom_changed();
+        }
     });
     def!("contains", |d, a: i64, b: i64| -> bool {
         match (d.valid(a), d.valid(b)) {
@@ -3597,7 +3634,21 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     });
     def!("documentElement", |d| -> i64 { d.page.doc.html_element().map_or(-1, |n| n.0 as i64) });
     def!("descendantElements", |d, id: i64| -> Vec<u32> {
-        d.valid(id).map(|n| d.page.doc.descendants(n).into_iter().filter(|&x| x != n && d.page.doc.element(x).is_some()).map(|x| x.0).collect()).unwrap_or_default()
+        // Shadow trees included: connecting a host connects its shadow tree.
+        let Some(n) = d.valid(id) else { return Vec::new() };
+        let doc = &d.page.doc;
+        let mut out = Vec::new();
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            if x != n && doc.element(x).map_or(false, |e| !e.name.starts_with('#')) {
+                out.push(x.0);
+            }
+            stack.extend(doc.node(x).children.iter().rev().copied());
+            if let Some(r) = doc.shadow_root(x) {
+                stack.push(r);
+            }
+        }
+        out
     });
 
     // --- creation & mutation -------------------------------------------

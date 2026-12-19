@@ -83,6 +83,10 @@ pub struct Node {
 #[derive(Debug, Clone)]
 pub struct Document {
     pub nodes: Vec<Node>,
+    /// Shadow roots: host → root, and root → host. A root is a detached
+    /// `#shadow-root` element node whose children are the shadow tree.
+    pub shadow: std::collections::HashMap<NodeId, NodeId>,
+    pub shadow_host: std::collections::HashMap<NodeId, NodeId>,
 }
 
 impl Default for Document {
@@ -132,6 +136,8 @@ impl Document {
     pub fn new() -> Self {
         Document {
             nodes: vec![Node { parent: None, children: Vec::new(), data: NodeData::Document }],
+            shadow: Default::default(),
+            shadow_host: Default::default(),
         }
     }
 
@@ -182,7 +188,147 @@ impl Document {
 
     pub fn parent_element(&self, id: NodeId) -> Option<NodeId> {
         let p = self.nodes[id.idx()].parent?;
-        self.element(p).map(|_| p)
+        self.element(p).filter(|e| !e.name.starts_with('#')).map(|_| p)
+    }
+
+    // ------------------------------------------------------------------
+    // Shadow DOM
+    // ------------------------------------------------------------------
+
+    /// The shadow root of `host`, creating it if there is none.
+    pub fn attach_shadow(&mut self, host: NodeId) -> NodeId {
+        if let Some(&r) = self.shadow.get(&host) {
+            return r;
+        }
+        let root = self.create(NodeData::Element(ElementData::new("#shadow-root".into(), Vec::new())));
+        self.shadow.insert(host, root);
+        self.shadow_host.insert(root, host);
+        root
+    }
+
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        if self.shadow.is_empty() {
+            return None;
+        }
+        self.shadow.get(&host).copied()
+    }
+
+    /// The shadow root `id` is in (None for the document tree or a
+    /// detached subtree).
+    pub fn containing_shadow_root(&self, id: NodeId) -> Option<NodeId> {
+        if self.shadow_host.is_empty() {
+            return None;
+        }
+        let mut cur = id;
+        while let Some(p) = self.nodes[cur.idx()].parent {
+            cur = p;
+        }
+        self.shadow_host.contains_key(&cur).then_some(cur)
+    }
+
+    /// Parent across shadow boundaries: a shadow root's parent is its host.
+    pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
+        match self.nodes[id.idx()].parent {
+            Some(p) => Some(p),
+            None => self.shadow_host.get(&id).copied(),
+        }
+    }
+
+    /// The light-DOM nodes assigned to `slot` (named slotting: elements
+    /// whose `slot` attribute equals the slot's name; the default slot
+    /// takes text and elements without one). Empty when `slot` is not a
+    /// slot in a shadow tree.
+    pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        let Some(root) = self.containing_shadow_root(slot) else { return Vec::new() };
+        let Some(&host) = self.shadow_host.get(&root) else { return Vec::new() };
+        let name = self.element(slot).and_then(|e| e.attr("name")).unwrap_or("");
+        // Only the first slot of a name in tree order gets the nodes.
+        if self.first_slot(root, name) != Some(slot) {
+            return Vec::new();
+        }
+        self.nodes[host.idx()]
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| match &self.nodes[c.idx()].data {
+                NodeData::Element(e) => e.attr("slot").unwrap_or("") == name,
+                NodeData::Text(_) => name.is_empty(),
+                _ => false,
+            })
+            .collect()
+    }
+
+    fn first_slot(&self, root: NodeId, name: &str) -> Option<NodeId> {
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            if n != root {
+                if let Some(e) = self.element(n) {
+                    if e.name == "slot" && e.attr("name").unwrap_or("") == name {
+                        return Some(n);
+                    }
+                }
+            }
+            stack.extend(self.nodes[n.idx()].children.iter().rev().copied());
+        }
+        None
+    }
+
+    /// The slot a light-DOM child of a shadow host is assigned to.
+    pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.nodes[id.idx()].parent?;
+        let root = self.shadow_root(p)?;
+        let name = match &self.nodes[id.idx()].data {
+            NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+            NodeData::Text(_) => "",
+            _ => return None,
+        };
+        self.first_slot(root, name)
+    }
+
+    /// Children in the flat tree: a host shows its shadow tree, a slot its
+    /// assigned nodes (or its own children as fallback).
+    pub fn flat_children(&self, id: NodeId) -> Vec<NodeId> {
+        if !self.shadow.is_empty() {
+            if let Some(&root) = self.shadow.get(&id) {
+                return self.nodes[root.idx()].children.clone();
+            }
+            if self.tag_name(id) == Some("slot") {
+                let a = self.assigned_nodes(id);
+                if !a.is_empty() {
+                    return a;
+                }
+            }
+        }
+        self.nodes[id.idx()].children.clone()
+    }
+
+    /// Turn `<template shadowrootmode>` elements into shadow roots of their
+    /// parents (declarative shadow DOM), in document order.
+    pub fn attach_declarative_shadow_roots(&mut self) {
+        let n = self.nodes.len();
+        for i in 0..n {
+            let id = NodeId(i as u32);
+            let mode = match self.element(id) {
+                Some(e) if e.name == "template" => e.attr("shadowrootmode").or_else(|| e.attr("shadowroot")).map(|m| m.to_ascii_lowercase()),
+                _ => None,
+            };
+            let Some(mode) = mode else { continue };
+            if mode != "open" && mode != "closed" {
+                continue;
+            }
+            let Some(host) = self.parent_element(id) else { continue };
+            if self.shadow.contains_key(&host) {
+                continue;
+            }
+            let root = self.attach_shadow(host);
+            self.set_attr(root, "mode", &mode);
+            self.set_attr(root, "declarative", "");
+            for c in std::mem::take(&mut self.nodes[id.idx()].children) {
+                self.nodes[c.idx()].parent = Some(root);
+                self.nodes[root.idx()].children.push(c);
+            }
+            self.remove(id);
+        }
     }
 
     /// Element siblings before `id`, nearest first.

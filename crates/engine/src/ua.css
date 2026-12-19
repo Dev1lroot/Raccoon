@@ -9,6 +9,8 @@ optgroup, address, noscript { display: block; }
 head, link, meta, script, style, title, base, template, datalist, param, noembed, noframes,
 area, [hidden], dialog:not([open]), input[type=hidden], rp, source, track, colgroup, col { display: none; }
 
+slot { display: contents; }
+
 html { color: #000; font-family: serif; font-size: 16px; line-height: normal; }
 body { margin: 8px; }
 

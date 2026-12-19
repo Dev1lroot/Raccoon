@@ -589,7 +589,7 @@ pub struct Cascade {
     by_id: HashMap<String, Vec<usize>>,
     by_class: HashMap<String, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
-    universal: Vec<usize>,
+    pub(crate) universal: Vec<usize>,
     pub has_hover_rules: bool,
     pub has_selection_rules: bool,
     /// Some selector depends on siblings (`+`, `~`, `:nth-child`, `:empty`…),
@@ -690,6 +690,10 @@ impl Cascade {
 struct Matcher<'a> {
     doc: &'a Document,
     state: &'a ElementState,
+    /// The shadow root whose rules are being matched (None: the
+    /// document's). Ancestor walks step from its top to the host, which
+    /// only `:host` compounds match.
+    scope: Option<NodeId>,
 }
 
 /// A parsed selector list for scripting APIs (`querySelector`, `matches`).
@@ -705,8 +709,8 @@ impl SelectorQuery {
         if doc.element(el).is_none() {
             return false;
         }
-        let m = Matcher { doc, state };
-        self.0.iter().any(|s| s.pseudo_element.is_none() && m.matches(s, el))
+        let m = Matcher { doc, state, scope: doc.containing_shadow_root(el) };
+        self.0.iter().any(|s| s.pseudo_element.is_none() && s.slotted.is_none() && m.matches(s, el))
     }
 
     /// Matching descendants of `root` in document order (`root` excluded).
@@ -728,39 +732,86 @@ impl SelectorQuery {
 
 impl<'a> Matcher<'a> {
     fn matches(&self, sel: &Selector, el: NodeId) -> bool {
-        self.match_from(sel, 0, el)
+        self.match_from(sel, 0, el, false)
     }
 
-    fn match_from(&self, sel: &Selector, k: usize, el: NodeId) -> bool {
-        if !self.compound(&sel.compounds[k], el) {
+    /// `sel` against the shadow host `host` from inside its shadow tree
+    /// (the host is featureless there: only `:host` matches it).
+    fn matches_host(&self, sel: &Selector, host: NodeId) -> bool {
+        self.match_from(sel, 0, host, true)
+    }
+
+    /// The parent for combinators; `true` when it is the scope's host.
+    fn parent_of(&self, el: NodeId, featureless: bool) -> Option<(NodeId, bool)> {
+        if featureless {
+            return None;
+        }
+        if let Some(p) = self.doc.parent_element(el) {
+            return Some((p, false));
+        }
+        let root = self.scope?;
+        if self.doc.node(el).parent == Some(root) {
+            return self.doc.shadow_host.get(&root).map(|&h| (h, true));
+        }
+        None
+    }
+
+    fn match_from(&self, sel: &Selector, k: usize, el: NodeId, featureless: bool) -> bool {
+        let ok = if featureless { self.host_compound(&sel.compounds[k], el) } else { self.compound(&sel.compounds[k], el) };
+        if !ok {
             return false;
         }
         if k + 1 == sel.compounds.len() {
             return true;
         }
         match sel.combinators[k] {
-            Combinator::Child => match self.doc.parent_element(el) {
-                Some(p) => self.match_from(sel, k + 1, p),
+            Combinator::Child => match self.parent_of(el, featureless) {
+                Some((p, f)) => self.match_from(sel, k + 1, p, f),
                 None => false,
             },
             Combinator::Descendant => {
-                let mut cur = self.doc.parent_element(el);
-                while let Some(p) = cur {
-                    if self.match_from(sel, k + 1, p) {
+                let mut cur = self.parent_of(el, featureless);
+                while let Some((p, f)) = cur {
+                    if self.match_from(sel, k + 1, p, f) {
                         return true;
                     }
-                    cur = self.doc.parent_element(p);
+                    cur = self.parent_of(p, f);
                 }
                 false
             }
+            _ if featureless => false,
             Combinator::NextSibling => match self.doc.prev_element_siblings(el).next() {
-                Some(s) => self.match_from(sel, k + 1, s),
+                Some(s) => self.match_from(sel, k + 1, s, false),
                 None => false,
             },
             Combinator::SubsequentSibling => {
-                self.doc.prev_element_siblings(el).any(|s| self.match_from(sel, k + 1, s))
+                self.doc.prev_element_siblings(el).any(|s| self.match_from(sel, k + 1, s, false))
             }
         }
+    }
+
+    /// A compound against a featureless host: `:host`, `:host(...)` and
+    /// `:host-context(...)` only.
+    fn host_compound(&self, c: &Compound, host: NodeId) -> bool {
+        if c.tag.is_some() || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() || c.pseudos.is_empty() {
+            return false;
+        }
+        let outer = Matcher { doc: self.doc, state: self.state, scope: self.doc.containing_shadow_root(host) };
+        c.pseudos.iter().all(|p| match p {
+            PseudoClass::Host(None) => true,
+            PseudoClass::Host(Some(l)) => l.iter().any(|s| outer.matches(s, host)),
+            PseudoClass::HostContext(l) => {
+                let mut cur = Some(host);
+                while let Some(n) = cur {
+                    if self.doc.element(n).map_or(false, |e| !e.name.starts_with('#')) && l.iter().any(|s| outer.matches(s, n)) {
+                        return true;
+                    }
+                    cur = self.doc.composed_parent(n);
+                }
+                false
+            }
+            _ => false,
+        })
     }
 
     fn compound(&self, c: &Compound, id: NodeId) -> bool {
@@ -862,7 +913,7 @@ impl<'a> Matcher<'a> {
                     if x == id {
                         return true;
                     }
-                    n = self.doc.node(x).parent;
+                    n = self.doc.composed_parent(x);
                 }
                 false
             }
@@ -903,6 +954,7 @@ impl<'a> Matcher<'a> {
             }
             PseudoClass::Not(list) => !list.iter().any(|s| s.pseudo_element.is_none() && self.matches(s, id)),
             PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| self.matches(s, id)),
+            PseudoClass::Host(_) | PseudoClass::HostContext(_) => false,
             PseudoClass::Has | PseudoClass::Never => false,
         }
     }
@@ -2789,6 +2841,8 @@ pub const RESTYLE_SUBTREE: u8 = 2;
 pub struct StyleEngine<'a> {
     pub doc: &'a Document,
     pub cascade: &'a Cascade,
+    /// Each shadow root's own rules (from the `<style>`s in its tree).
+    pub shadow: &'a HashMap<NodeId, Arc<Cascade>>,
     pub state: &'a ElementState,
     pub ctx: StyleContext,
     /// Scripting enabled: `<noscript>` is not rendered.
@@ -2820,13 +2874,15 @@ impl<'a> StyleEngine<'a> {
         let root_parent = ComputedStyle::default();
         let mut cand = Vec::new();
         // Iterative DFS: (node, parent style, parent's style changed, inside a dirty subtree).
-        let mut stack: Vec<(NodeId, Arc<ComputedStyle>, bool, bool)> = Vec::new();
-        if let Some(html) = self.doc.html_element() {
-            stack.push((html, Arc::new(root_parent), false, false));
+        let mut stack: Vec<(NodeId, Arc<ComputedStyle>, bool, bool, Option<NodeId>)> = Vec::new();
+        let html = self.doc.html_element();
+        if let Some(html) = html {
+            stack.push((html, Arc::new(root_parent), false, false, None));
         }
-        while let Some((id, parent_style, parent_changed, in_subtree)) = stack.pop() {
+        let mut kids: Vec<(NodeId, Option<NodeId>)> = Vec::new();
+        while let Some((id, parent_style, parent_changed, in_subtree, scope)) = stack.pop() {
             let Some(el) = self.doc.element(id) else { continue };
-            let is_root = self.doc.parent_element(id).is_none();
+            let is_root = Some(id) == html;
             let mark = old.and_then(|(_, m)| m.get(id.idx()).copied()).unwrap_or(0);
             let subtree = in_subtree || mark == RESTYLE_SUBTREE;
             let prev = old.and_then(|(o, _)| o.nodes.get(id.idx()).cloned().flatten());
@@ -2851,15 +2907,14 @@ impl<'a> StyleEngine<'a> {
                         styles.selection.insert(id, *p);
                     }
                     styles.nodes[id.idx()] = Some(prev.clone());
-                    for &c in self.doc.node(id).children.iter().rev() {
-                        if self.doc.element(c).is_some() {
-                            stack.push((c, prev.clone(), false, false));
-                        }
+                    self.flat_element_children(id, scope, &mut kids);
+                    for &(c, sc) in kids.iter().rev() {
+                        stack.push((c, prev.clone(), false, false, sc));
                     }
                     continue;
                 }
             }
-            let mut style = self.compute(id, el, &parent_style, is_root, None, &mut cand);
+            let mut style = self.compute(id, el, &parent_style, is_root, None, &mut cand, scope);
             if self.scripting && el.name == "noscript" {
                 style.display = Display::None;
             }
@@ -2878,7 +2933,7 @@ impl<'a> StyleEngine<'a> {
                 _ => (Arc::new(style), true),
             };
             for pe in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
-                let ps = self.compute(id, el, &style, false, Some(pe), &mut cand);
+                let ps = self.compute(id, el, &style, false, Some(pe), &mut cand, scope);
                 if pe == PseudoElement::Marker {
                     if ps.content.is_some() {
                         styles.marker.insert(id, Arc::new(ps));
@@ -2891,24 +2946,47 @@ impl<'a> StyleEngine<'a> {
                 }
             }
             if matches!(el.name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some() {
-                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Placeholder), &mut cand);
+                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Placeholder), &mut cand, scope);
                 styles.placeholder.insert(id, Arc::new(ps));
             }
             if self.cascade.has_selection_rules {
-                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Selection), &mut cand);
+                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Selection), &mut cand, scope);
                 if !ps.background_color.is_transparent() || ps.color != style.color {
                     let fg = (ps.color != style.color).then_some(ps.color);
                     styles.selection.insert(id, (ps.background_color, fg));
                 }
             }
             styles.nodes[id.idx()] = Some(style.clone());
-            for &c in self.doc.node(id).children.iter().rev() {
-                if self.doc.element(c).is_some() {
-                    stack.push((c, style.clone(), changed, subtree));
-                }
+            self.flat_element_children(id, scope, &mut kids);
+            for &(c, sc) in kids.iter().rev() {
+                stack.push((c, style.clone(), changed, subtree, sc));
             }
         }
         styles
+    }
+
+    /// Element children of `id` in the flat tree, each with the shadow root
+    /// it belongs to: a host's shadow tree, a slot's assigned light nodes
+    /// (or its fallback children), else the ordinary children.
+    fn flat_element_children(&self, id: NodeId, scope: Option<NodeId>, out: &mut Vec<(NodeId, Option<NodeId>)>) {
+        out.clear();
+        let doc = self.doc;
+        if !doc.shadow.is_empty() {
+            if let Some(root) = doc.shadow_root(id) {
+                out.extend(doc.node(root).children.iter().filter(|&&c| doc.element(c).is_some()).map(|&c| (c, Some(root))));
+                return;
+            }
+            if scope.is_some() && doc.tag_name(id) == Some("slot") {
+                let assigned = doc.assigned_nodes(id);
+                if !assigned.is_empty() {
+                    let host = scope.and_then(|r| doc.shadow_host.get(&r).copied());
+                    let host_scope = host.and_then(|h| doc.containing_shadow_root(h));
+                    out.extend(assigned.into_iter().filter(|&c| doc.element(c).is_some()).map(|c| (c, host_scope)));
+                    return;
+                }
+            }
+        }
+        out.extend(doc.node(id).children.iter().filter(|&&c| doc.element(c).is_some()).map(|&c| (c, scope)));
     }
 
     fn compute(
@@ -2919,25 +2997,84 @@ impl<'a> StyleEngine<'a> {
         is_root: bool,
         pseudo: Option<PseudoElement>,
         cand: &mut Vec<usize>,
+        scope: Option<NodeId>,
     ) -> ComputedStyle {
-        let matcher = Matcher { doc: self.doc, state: self.state };
-        self.cascade.candidates(el, cand);
+        // Cascade ranks: 0 UA, 1 presentational hints, 2 shadow rules
+        // reaching out (:host, ::slotted), 3 author, 4 inline; important:
+        // 5 author (inline highest within), 6 shadow, 7 UA.
+        let matcher = Matcher { doc: self.doc, state: self.state, scope };
         let mut matched: Vec<Matched> = Vec::new();
+        let push = |matched: &mut Vec<Matched>, c: &Cascade, r: &IndexedRule, inner: bool| {
+            let decls = c.decl_blocks[r.block].clone();
+            let has_important = decls.iter().any(|d| d.important);
+            let ua = r.origin == Origin::UserAgent;
+            let normal_rank = if ua { 0 } else if inner { 2 } else { 3 };
+            matched.push(Matched { key: (normal_rank, r.selector.specificity, r.order), decls: decls.clone(), important_pass: false });
+            if has_important {
+                let imp_rank = if ua { 7 } else if inner { 6 } else { 5 };
+                matched.push(Matched { key: (imp_rank, r.selector.specificity, r.order), decls, important_pass: true });
+            }
+        };
+        // Document rules; inside a shadow tree only the UA's apply.
+        self.cascade.candidates(el, cand);
         for &ri in cand.iter() {
             let r = &self.cascade.rules[ri];
-            if r.selector.pseudo_element != pseudo {
+            if r.selector.pseudo_element != pseudo || r.selector.slotted.is_some() {
+                continue;
+            }
+            if scope.is_some() && r.origin != Origin::UserAgent {
                 continue;
             }
             if !matcher.matches(&r.selector, id) {
                 continue;
             }
-            let decls = self.cascade.decl_blocks[r.block].clone();
-            let has_important = decls.iter().any(|d| d.important);
-            let normal_rank = if r.origin == Origin::UserAgent { 0 } else { 2 };
-            matched.push(Matched { key: (normal_rank, r.selector.specificity, r.order), decls: decls.clone(), important_pass: false });
-            if has_important {
-                let imp_rank = if r.origin == Origin::UserAgent { 5 } else { 4 };
-                matched.push(Matched { key: (imp_rank, r.selector.specificity, r.order), decls, important_pass: true });
+            push(&mut matched, self.cascade, r, false);
+        }
+        if !self.shadow.is_empty() {
+            // The rules of the shadow tree this element is in.
+            if let Some(c) = scope.and_then(|r| self.shadow.get(&r)) {
+                let mut sc = Vec::new();
+                c.candidates(el, &mut sc);
+                for &ri in sc.iter() {
+                    let r = &c.rules[ri];
+                    if r.selector.pseudo_element != pseudo || r.selector.slotted.is_some() {
+                        continue;
+                    }
+                    if matcher.matches(&r.selector, id) {
+                        push(&mut matched, c, r, false);
+                    }
+                }
+            }
+            // :host rules of this element's own shadow tree.
+            if let Some(root) = self.doc.shadow_root(id) {
+                if let Some(c) = self.shadow.get(&root) {
+                    let inner = Matcher { doc: self.doc, state: self.state, scope: Some(root) };
+                    for &ri in &c.universal {
+                        let r = &c.rules[ri];
+                        if r.selector.pseudo_element != pseudo || r.selector.slotted.is_some() {
+                            continue;
+                        }
+                        if inner.matches_host(&r.selector, id) {
+                            push(&mut matched, c, r, true);
+                        }
+                    }
+                }
+            }
+            // ::slotted rules of the shadow tree this element is slotted into.
+            if let Some(slot) = self.doc.assigned_slot(id) {
+                let root = self.doc.node(id).parent.and_then(|h| self.doc.shadow_root(h));
+                if let Some((root, c)) = root.and_then(|r| self.shadow.get(&r).map(|c| (r, c))) {
+                    let inner = Matcher { doc: self.doc, state: self.state, scope: Some(root) };
+                    for r in &c.rules {
+                        let Some(args) = &r.selector.slotted else { continue };
+                        if r.selector.pseudo_element != pseudo {
+                            continue;
+                        }
+                        if args.iter().any(|a| matcher.matches(a, id)) && inner.matches(&r.selector, slot) {
+                            push(&mut matched, c, r, true);
+                        }
+                    }
+                }
             }
         }
         if pseudo.is_none() {
@@ -2947,9 +3084,9 @@ impl<'a> StyleEngine<'a> {
             }
             if let Some(inline) = inline_decls(el) {
                 let inline = Arc::new(inline);
-                matched.push(Matched { key: (3, u32::MAX, 0), decls: inline.clone(), important_pass: false });
+                matched.push(Matched { key: (4, u32::MAX, 0), decls: inline.clone(), important_pass: false });
                 if inline.iter().any(|d| d.important) {
-                    matched.push(Matched { key: (4, u32::MAX, u32::MAX), decls: inline, important_pass: true });
+                    matched.push(Matched { key: (5, u32::MAX, u32::MAX), decls: inline, important_pass: true });
                 }
             }
         }
@@ -3110,7 +3247,8 @@ mod tests {
         let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
         let cascade = Cascade::new(&refs, &env);
         let state = ElementState::default();
-        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) }, scripting: false };
+        let shadow = HashMap::new();
+        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, shadow: &shadow, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) }, scripting: false };
         let styles = eng.compute_all();
         let n = doc.find_element(tag).unwrap();
         styles.get(n).unwrap().clone()

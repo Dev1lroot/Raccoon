@@ -655,13 +655,97 @@ fn at_rule(
 }
 
 fn eval_supports(prelude: &[Cv]) -> bool {
-    let text: String = prelude.iter().map(|c| c.to_string()).collect::<String>().to_ascii_lowercase();
-    // We support no grid/container queries/etc.; be conservative.
-    if text.contains("not ") || text.contains("not(") {
-        return !text.contains("display:grid") && !text.contains("display: grid");
+    let toks: Vec<&Cv> = prelude.iter().filter(|c| !c.is_ws()).collect();
+    supports_cond(&toks)
+}
+
+/// `@supports` condition: `not X`, `X and Y…`, `X or Y…`.
+fn supports_cond(toks: &[&Cv]) -> bool {
+    if toks.is_empty() {
+        return false;
     }
-    !(text.contains("grid") || text.contains("selector(") || text.contains("backdrop-filter")
-        || text.contains("-webkit-") || text.contains("-moz-") || text.contains("container"))
+    if toks[0].ident().map_or(false, |i| i.eq_ignore_ascii_case("not")) {
+        return toks.get(1).map_or(false, |t| !supports_term(t));
+    }
+    let mut result = supports_term(toks[0]);
+    let mut k = 1;
+    while k + 1 < toks.len() {
+        let op = toks[k].ident().map(|i| i.to_ascii_lowercase());
+        let v = supports_term(toks[k + 1]);
+        match op.as_deref() {
+            Some("and") => result = result && v,
+            Some("or") => result = result || v,
+            _ => return false,
+        }
+        k += 2;
+    }
+    result
+}
+
+fn supports_term(t: &Cv) -> bool {
+    match t {
+        Cv::Block('(', inner) => {
+            let toks: Vec<&Cv> = inner.iter().filter(|c| !c.is_ws()).collect();
+            match (toks.first(), toks.get(1)) {
+                (Some(Cv::T(Token::Ident(name))), Some(Cv::T(Token::Colon))) => {
+                    let colon = inner.iter().position(|c| matches!(c, Cv::T(Token::Colon))).unwrap();
+                    supports_decl(&name.to_ascii_lowercase(), &inner[colon + 1..])
+                }
+                _ => supports_cond(&toks),
+            }
+        }
+        Cv::Func(f, args) => match f.to_ascii_lowercase().as_str() {
+            "selector" => parse_selector_list(args).map_or(false, |l| l.iter().all(selector_supported)),
+            "font-format" => args.iter().filter_map(|a| a.ident()).all(|i| matches!(i.to_ascii_lowercase().as_str(), "woff" | "woff2" | "truetype" | "opentype")),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn selector_supported(s: &Selector) -> bool {
+    if s.pseudo_element == Some(PseudoElement::Unsupported) {
+        return false;
+    }
+    fn compound_ok(c: &Compound) -> bool {
+        c.pseudos.iter().all(|p| match p {
+            PseudoClass::Never | PseudoClass::Has => false,
+            PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l) => l.iter().all(selector_supported),
+            _ => true,
+        })
+    }
+    s.compounds.iter().all(compound_ok)
+}
+
+/// Whether we would apply `name: value`.
+fn supports_decl(name: &str, value: &[Cv]) -> bool {
+    const NO_PROPS: &[&str] = &[
+        "backdrop-filter", "container", "container-type", "container-name", "anchor-name", "position-anchor",
+        "position-area", "position-try", "field-sizing", "view-transition-name", "view-transition-class",
+        "scroll-timeline", "view-timeline", "animation-timeline", "animation-range", "interpolate-size",
+        "reading-flow", "text-box", "text-box-trim", "initial-letter", "math-depth", "hyphenate-limit-chars",
+    ];
+    if NO_PROPS.contains(&name) {
+        return false;
+    }
+    if name.starts_with("-webkit-") || name.starts_with("-moz-") {
+        let ok = name.contains("mask") || name.contains("appearance") || name.contains("box-") || name.contains("user-select") || name.contains("line-clamp");
+        if !ok {
+            return false;
+        }
+    }
+    let text: String = value.iter().map(|c| c.to_string()).collect::<String>().to_ascii_lowercase();
+    const NO_VALUES: &[&str] = &[
+        "anchor(", "anchor-size(", "(from ", "subgrid", "masonry", "if(", "attr(", "round(", "mod(", "rem(",
+        "sibling-", "progress(", "calc-size(", "contrast-color(", "text-wrap: balance",
+    ];
+    if NO_VALUES.iter().any(|v| text.contains(v)) {
+        return false;
+    }
+    if name == "text-wrap" || name == "text-wrap-style" {
+        return text.trim() == "wrap" || text.trim() == "nowrap";
+    }
+    true
 }
 
 /// Parse the body of a style rule or a `style` attribute.
@@ -811,6 +895,11 @@ pub enum PseudoClass {
     Where(Vec<Selector>),
     Has,
     Never,
+    /// `:host` / `:host(<compound>)`: matches only the shadow host, seen
+    /// from inside its shadow tree.
+    Host(Option<Vec<Selector>>),
+    /// `:host-context(<compound>)`: the host, if it or an ancestor matches.
+    HostContext(Vec<Selector>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,6 +928,9 @@ pub struct Selector {
     pub compounds: Vec<Compound>,
     pub combinators: Vec<Combinator>,
     pub pseudo_element: Option<PseudoElement>,
+    /// `::slotted(<compound>)`: the compounds match a slot, and this the
+    /// light-DOM element assigned to it.
+    pub slotted: Option<Vec<Selector>>,
     pub specificity: u32,
     pub source: String,
 }
@@ -856,7 +948,10 @@ fn spec_of_compound(c: &Compound) -> (u32, u32, u32) {
     for p in &c.pseudos {
         match p {
             PseudoClass::Where(_) => {}
-            PseudoClass::Not(l) | PseudoClass::Is(l) => {
+            PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::HostContext(l) | PseudoClass::Host(Some(l)) => {
+                if matches!(p, PseudoClass::Host(_) | PseudoClass::HostContext(_)) {
+                    b += 1;
+                }
                 let m = l.iter().map(|s| s.specificity).max().unwrap_or(0);
                 a += m >> 20;
                 b += (m >> 10) & 0x3ff;
@@ -920,6 +1015,7 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
     let mut cur_empty = true;
     let mut pending: Option<Combinator> = None;
     let mut pseudo_element = None;
+    let mut slotted: Option<Vec<Selector>> = None;
     let mut i = 0;
 
     let flush = |cur: &mut Compound, cur_empty: &mut bool, compounds: &mut Vec<Compound>| {
@@ -1038,14 +1134,25 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                                 "checked" => PseudoClass::Checked,
                                 "disabled" => PseudoClass::Disabled,
                                 "enabled" => PseudoClass::Enabled,
+                                "host" => PseudoClass::Host(None),
                                 _ => PseudoClass::Never,
                             };
                             cur.pseudos.push(pc);
                         }
                         cur_empty = false;
                     }
+                    Some(Cv::Func(name, args)) if is_element => {
+                        if name.eq_ignore_ascii_case("slotted") {
+                            slotted = Some(parse_selector_list(args)?);
+                        } else {
+                            pseudo_element = Some(PseudoElement::Unsupported);
+                        }
+                        cur_empty = false;
+                    }
                     Some(Cv::Func(name, args)) => {
-                        let pc = match name.as_str() {
+                        let pc = match name.to_ascii_lowercase().as_str() {
+                            "host" => PseudoClass::Host(Some(parse_selector_list(args).unwrap_or_default())),
+                            "host-context" => PseudoClass::HostContext(parse_selector_list(args).unwrap_or_default()),
                             "not" => PseudoClass::Not(parse_selector_list(args).unwrap_or_default()),
                             "is" | "matches" | "-webkit-any" | "-moz-any" => {
                                 PseudoClass::Is(parse_selector_list(args).unwrap_or_default())
@@ -1091,8 +1198,14 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
     if pseudo_element.is_some() {
         spec.2 += 1;
     }
+    if let Some(l) = &slotted {
+        let m = l.iter().map(|s| s.specificity).max().unwrap_or(0);
+        spec.0 += m >> 20;
+        spec.1 += (m >> 10) & 0x3ff;
+        spec.2 += (m & 0x3ff) + 1;
+    }
     let specificity = (spec.0.min(1023) << 20) | (spec.1.min(1023) << 10) | spec.2.min(1023);
-    Some(Selector { compounds, combinators, pseudo_element, specificity, source })
+    Some(Selector { compounds, combinators, pseudo_element, slotted, specificity, source })
 }
 
 fn parse_attr_sel(inner: &[Cv]) -> Option<AttrSel> {

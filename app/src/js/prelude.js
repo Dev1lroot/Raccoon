@@ -247,9 +247,27 @@
       ev.__rc_stop = false; ev.__rc_stopNow = false;
       ev.__rc_target = this;
       const path = [];
-      const up = x => x.parentNode || (x === G.document ? G : EVENT_PARENT.get(x) || null);
+      // Shadow DOM: a slotted node's parent is its slot; a shadow root's is
+      // its host for composed events (UI events are). Listeners outside a
+      // shadow tree see the host as the target (retargeting).
+      const composed = ev.composed || evIs(ev, "UIEvent") || ev.type === "input" || ev.type === "beforeinput";
+      const up = x => {
+        if (shadowUsed() && x.__rc_id !== undefined) {
+          const sl = H.assignedSlot(x.__rc_id);
+          if (sl >= 0) return wrap(sl);
+          if (x instanceof ShadowRoot) return composed ? x.host : null;
+        }
+        return x.parentNode || (x === G.document ? G : EVENT_PARENT.get(x) || null);
+      };
+      const targets = [];
+      let t = this;
       let n = up(this);
-      while (n) { path.push(n); n = up(n); }
+      let prev = this;
+      while (n) {
+        if (prev instanceof ShadowRoot && n === prev.host && t.getRootNode && t.getRootNode() === prev) t = n;
+        path.push(n); targets.push(t);
+        prev = n; n = up(n);
+      }
       ev.__rc_path = [this, ...path];
       // Activation behaviour (HTML §2.4 "dispatch", legacy-pre-activation):
       // checkboxes and radios change before listeners run and change back
@@ -262,11 +280,13 @@
         if (act) undo = preActivate(act);
       }
       ev.__rc_phase = 1;
-      for (let i = path.length - 1; i >= 0 && !ev.__rc_stop; i--) invoke(path[i], ev, true);
+      for (let i = path.length - 1; i >= 0 && !ev.__rc_stop; i--) { ev.__rc_target = targets[i]; invoke(path[i], ev, true); }
       ev.__rc_phase = 2;
+      ev.__rc_target = this;
       if (!ev.__rc_stop) invoke(this, ev, true, true);
       if (!ev.__rc_stop) invoke(this, ev, false, true);
-      if (ev.__rc_bubbles) { ev.__rc_phase = 3; for (let i = 0; i < path.length && !ev.__rc_stop; i++) invoke(path[i], ev, false); }
+      if (ev.__rc_bubbles) { ev.__rc_phase = 3; for (let i = 0; i < path.length && !ev.__rc_stop; i++) { ev.__rc_target = targets[i]; invoke(path[i], ev, false); } }
+      if (targets.length) ev.__rc_target = targets[targets.length - 1];
       ev.__rc_phase = 0; ev.__rc_ct = null; ev.__rc_path = null; ev.__rc_disp = false;
       if (act) {
         if (ev.defaultPrevented) { if (undo) undo(); }
@@ -397,7 +417,7 @@
       w = Object.create(C.prototype);
     } else if (t === 3) w = Object.create(Text.prototype);
     else if (t === 8) w = Object.create(Comment.prototype);
-    else if (t === 11) w = Object.create(DocumentFragment.prototype);
+    else if (t === 11) w = Object.create((H.shadowHost(id) >= 0 ? ShadowRoot : DocumentFragment).prototype);
     else w = Object.create(Node.prototype);
     w.__rc_id = id;
     WRAP.set(id, w);
@@ -442,7 +462,11 @@
     get nodeValue() { const t = this.nodeType; return t === 3 || t === 8 ? H.text(this.__rc_id) : null; }
     set nodeValue(v) { const t = this.nodeType; if (t === 3 || t === 8) { H.setText(this.__rc_id, String(v)); changed("characterData", this); } }
     hasChildNodes() { return H.children(this.__rc_id).length > 0; }
-    getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; }
+    getRootNode(o) {
+      let n = this; while (n.parentNode) n = n.parentNode;
+      if (o && o.composed && n instanceof ShadowRoot) return n.host.getRootNode(o);
+      return n;
+    }
     contains(o) { return !!o && H.contains(this.__rc_id, idOf(o)); }
     appendChild(c) { return this.insertBefore(c, null); }
     insertBefore(c, ref) {
@@ -521,6 +545,43 @@
     getElementById(id) { const r = H.query(this.__rc_id, "#" + CSS.escape(String(id)), true); return r && r.length ? wrap(r[0]) : null; }
   }
   mixin(DocumentFragment, parentMixin);
+  // A shadow root: a fragment attached to its host (see attachShadow).
+  let SHADOW_USED = false;
+  const shadowUsed = () => SHADOW_USED || (SHADOW_USED = H.hasShadow());
+  const SHADOW_ADOPTED = new Map();
+  class ShadowRoot extends DocumentFragment {
+    constructor() { throw new TypeError("Illegal constructor."); }
+    get host() { return wrap(H.shadowHost(this.__rc_id)); }
+    get mode() { return H.shadowMode(this.__rc_id); }
+    get delegatesFocus() { return !!(this.__rc_init && this.__rc_init.delegatesFocus); }
+    get slotAssignment() { return "named"; }
+    get clonable() { return false; }
+    get serializable() { return false; }
+    get innerHTML() { return H.html(this.__rc_id, false); }
+    set innerHTML(v) { const gone = ceChildrenLeaving(this); H.setHTML(this.__rc_id, String(v == null ? "" : v)); ceLeft(gone); afterInsert(this, true); changed("childList", this); }
+    getHTML() { return this.innerHTML; }
+    setHTMLUnsafe(v) { this.innerHTML = v; }
+    get activeElement() {
+      const f = G.document.__rc_focus;
+      for (let n = f; n; n = n.parentNode || (n instanceof ShadowRoot ? n.host : null)) {
+        if (n.parentNode === null && n.getRootNode() === this) return n === this ? null : n;
+        if (n.getRootNode() === this) return n;
+      }
+      return null;
+    }
+    get styleSheets() { return []; }
+    get adoptedStyleSheets() { return SHADOW_ADOPTED.get(this) || []; }
+    set adoptedStyleSheets(v) { SHADOW_ADOPTED.set(this, Array.from(v || [])); syncShadowAdopted(this); }
+    get fullscreenElement() { return null; }
+    get pointerLockElement() { return null; }
+    elementFromPoint(x, y) { return G.document.elementFromPoint(x, y); }
+    elementsFromPoint(x, y) { return G.document.elementsFromPoint ? G.document.elementsFromPoint(x, y) : []; }
+    getSelection() { return G.getSelection ? G.getSelection() : null; }
+  }
+  function syncShadowAdopted(root) {
+    const list = SHADOW_ADOPTED.get(root) || [];
+    H.setShadowAdoptedCss(root.__rc_id, list.map(s => s.__rc_rules.join("\n")).join("\n"));
+  }
 
   // --- attributes, classList, dataset, style ---------------------------
   class DOMTokenList {
@@ -697,7 +758,17 @@
     focus() { if (G.document.__rc_focus !== this) { H.setFocus(this.__rc_id); focusTo(this); } }
     blur() { if (G.document.__rc_focus === this) { H.setFocus(-1); focusTo(null); } }
     click() { this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); }
-    attachShadow() { return G.document.createDocumentFragment(); }
+    attachShadow(init) {
+      if (!init || (init.mode !== "open" && init.mode !== "closed")) throw new TypeError("Element.attachShadow: Missing required 'mode' member of ShadowRootInit.");
+      const r = H.attachShadow(this.__rc_id, init.mode);
+      if (r === -2) throw new DOMException("Element.attachShadow: Unable to re-attach to existing ShadowDOM", "NotSupportedError");
+      if (r < 0) throw new DOMException("Element.attachShadow: Operation is not supported", "NotSupportedError");
+      SHADOW_USED = true;
+      const w = wrap(r);
+      w.__rc_init = init;
+      return w;
+    }
+    get shadowRoot() { const r = H.shadowRoot(this.__rc_id); return r >= 0 && H.shadowMode(r) === "open" ? wrap(r) : null; }
     animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, finish() {}, addEventListener() {}, onfinish: null }; }
     getAnimations() { return []; }
     requestFullscreen() {
@@ -716,8 +787,9 @@
     webkitRequestFullScreen() { return this.requestFullscreen(); }
     mozRequestFullScreen() { return this.requestFullscreen(); }
     setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
-    get slot() { return ""; }
-    get assignedSlot() { return null; }
+    get slot() { return this.getAttribute("slot") || ""; }
+    set slot(v) { this.setAttribute("slot", String(v)); }
+    get assignedSlot() { return assignedSlotOf(this); }
   }
   mixin(Element, childMixin);
   mixin(Element, parentMixin);
@@ -970,7 +1042,10 @@
     replace(text) { this.replaceSync(text); return Promise.resolve(this); }
     __rc_sync() {
       if (this.__rc_owner) H.setSheetText(this.__rc_owner.__rc_id, this.__rc_rules.join("\n"));
-      else if (ADOPTED.includes(this)) syncAdopted();
+      else {
+        if (ADOPTED.includes(this)) syncAdopted();
+        for (const [root, list] of SHADOW_ADOPTED) if (list.includes(this)) syncShadowAdopted(root);
+      }
     }
   }
   function syncAdopted() { H.setAdoptedCss(ADOPTED.map(s => s.__rc_rules.join("\n")).join("\n")); }
@@ -1304,7 +1379,28 @@
   class HTMLBRElement extends HTMLElement {}
   class HTMLHRElement extends HTMLElement {}
   class HTMLUnknownElement extends HTMLElement {}
-  class HTMLSlotElement extends HTMLElement { assignedNodes() { return []; } assignedElements() { return []; } }
+  function assignedSlotOf(n) {
+    if (!shadowUsed()) return null;
+    const s = wrap(H.assignedSlot(n.__rc_id));
+    return s && s.getRootNode().mode === "open" ? s : null;
+  }
+  class HTMLSlotElement extends HTMLElement {
+    get name() { return this.getAttribute("name") || ""; }
+    set name(v) { this.setAttribute("name", String(v)); }
+    assignedNodes(o) {
+      const a = list(H.assignedNodes(this.__rc_id));
+      if (!(o && o.flatten)) return a;
+      const src = a.length ? a : Array.from(this.childNodes);
+      const out = new NodeList();
+      for (const n of src) {
+        if (n instanceof HTMLSlotElement) out.push(...n.assignedNodes(o));
+        else out.push(n);
+      }
+      return out;
+    }
+    assignedElements(o) { const l = new NodeList(); for (const n of this.assignedNodes(o)) if (n.nodeType === 1) l.push(n); return l; }
+    assign() {}
+  }
   class HTMLTimeElement extends HTMLElement { get dateTime() { return this.getAttribute("datetime") || ""; } set dateTime(v) { this.setAttribute("datetime", v); } }
   class HTMLVideoElement extends HTMLMediaElement {}
   lazyMembers(HTMLVideoElement, ["videoWidth", "videoHeight", "poster", "disablePictureInPicture"],
@@ -2663,7 +2759,7 @@
   Object.assign(extraInterfaces, IDB_SHELLS);
   Object.assign(extraInterfaces, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming,
     PerformanceTiming, PerformanceNavigation, EventCounts, Performance });
-  extraInterfaces.ShadowRoot = DocumentFragment;
+  extraInterfaces.ShadowRoot = ShadowRoot;
   let TRUSTED_TYPES = null;
   // Trusted Types: policies wrap strings; sinks accept the wrappers through toString.
   {
@@ -2743,7 +2839,7 @@
     localStorage: storageProxy("local"), sessionStorage: storageProxy("session"),
     customElements, visualViewport: null, name: "", closed: false, status: "", origin: "",
     ...EVENTS,
-    EventTarget, Node, Element, HTMLElement, SVGElement, SVGSVGElement: SVGElement, Text, Comment, CharacterData, DocumentFragment, Document, HTMLDocument: Document, ShadowRoot: DocumentFragment, Attr, NamedNodeMap, NodeList, HTMLCollection: NodeList, DOMTokenList,
+    EventTarget, Node, Element, HTMLElement, SVGElement, SVGSVGElement: SVGElement, Text, Comment, CharacterData, DocumentFragment, Document, HTMLDocument: Document, ShadowRoot, Attr, NamedNodeMap, NodeList, HTMLCollection: NodeList, DOMTokenList,
     CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly: DOMRect, DOMException,
     HTMLAnchorElement, HTMLImageElement, HTMLScriptElement, HTMLLinkElement, HTMLStyleElement, HTMLTemplateElement, HTMLInputElement,
     HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLIFrameElement, HTMLCanvasElement,

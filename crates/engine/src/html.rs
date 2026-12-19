@@ -736,7 +736,9 @@ pub fn parse(src: &str) -> Document {
         first_text = false;
     }
     b.ensure_body();
-    b.doc
+    let mut doc = b.doc;
+    doc.attach_declarative_shadow_roots();
+    doc
 }
 
 #[cfg(test)]

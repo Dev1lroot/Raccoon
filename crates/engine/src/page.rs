@@ -67,6 +67,11 @@ pub struct Page {
     pub state: ElementState,
     cascade: Option<(Cascade, (u32, u32), u64)>,
     sheet_generation: u64,
+    /// Rules of each shadow root, and parsed shadow style sets by content
+    /// hash and viewport (identical components share one).
+    shadow_cascades: HashMap<NodeId, Arc<Cascade>>,
+    shadow_cache: HashMap<(u64, (u32, u32)), Arc<Cascade>>,
+    shadow_sig: u64,
     styles: Option<Styles>,
     root: Option<LayoutBox>,
     display_list: Option<DisplayList>,
@@ -247,6 +252,9 @@ impl Page {
             state: ElementState::default(),
             cascade: None,
             sheet_generation: 0,
+            shadow_cascades: HashMap::new(),
+            shadow_cache: HashMap::new(),
+            shadow_sig: 0,
             styles: None,
             root: None,
             display_list: None,
@@ -493,6 +501,62 @@ impl Page {
         out
     }
 
+    /// Build the rules of every shadow root from the `<style>` elements in
+    /// its tree. Returns whether they differ from the last pass.
+    fn update_shadow_cascades(&mut self, env: &MediaEnv, key: (u32, u32)) -> bool {
+        use std::hash::{Hash, Hasher};
+        if self.doc.shadow_host.is_empty() && self.shadow_cascades.is_empty() {
+            return false;
+        }
+        let mut sig = std::collections::hash_map::DefaultHasher::new();
+        let mut map = HashMap::new();
+        let mut roots: Vec<NodeId> = self.doc.shadow_host.keys().copied().collect();
+        roots.sort_unstable();
+        for root in roots {
+            let mut text = String::new();
+            if let Some(a) = self.doc.element(root).and_then(|e| e.attr("adopted")) {
+                text.push_str(a);
+                text.push('\n');
+            }
+            for n in self.doc.descendants(root) {
+                if self.doc.tag_name(n) == Some("style") {
+                    text.push_str(&self.doc.text_content(n));
+                    text.push('\n');
+                    if let Some(x) = self.sheet_extra.get(&n) {
+                        text.push_str(x);
+                        text.push('\n');
+                    }
+                }
+            }
+            if text.is_empty() {
+                continue;
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            let hash = h.finish();
+            (root, hash).hash(&mut sig);
+            if self.shadow_cache.len() > 256 {
+                self.shadow_cache.clear();
+            }
+            let base = &self.base;
+            let c = self
+                .shadow_cache
+                .entry((hash, key))
+                .or_insert_with(|| {
+                    let mut sheet = css::parse_stylesheet(&text);
+                    absolutize(&mut sheet, base);
+                    Arc::new(Cascade::new(&[(Origin::Author, &sheet)], env))
+                })
+                .clone();
+            map.insert(root, c);
+        }
+        let sig = sig.finish();
+        self.shadow_cascades = map;
+        let changed = sig != self.shadow_sig;
+        self.shadow_sig = sig;
+        changed
+    }
+
     /// Run style, box construction and layout for a viewport.
     pub fn layout(&mut self, fonts: &mut FontContext, width: f32, height: f32) {
         let vp = (width.max(1.0), height.max(1.0));
@@ -534,16 +598,18 @@ impl Page {
             let cascade = Cascade::new(&sheets, &env);
             self.cascade = Some((cascade, key, self.sheet_generation));
         }
+        let shadow_changed = self.update_shadow_cascades(&env, key);
         let cascade = &self.cascade.as_ref().unwrap().0;
         let mut engine = StyleEngine {
             doc: &self.doc,
             cascade,
+            shadow: &self.shadow_cascades,
             state: &self.state,
             ctx: StyleContext { root_font_size: 16.0, viewport: vp },
             scripting: self.scripting,
         };
         let t_style = std::time::Instant::now();
-        let full = regen || vp_changed || self.full_style || self.styles.is_none();
+        let full = regen || vp_changed || self.full_style || self.styles.is_none() || shadow_changed;
         let mut styles = match (&self.styles, full) {
             (Some(old), false) => engine.compute_incremental(old, &self.style_marks),
             _ => engine.compute_all(),

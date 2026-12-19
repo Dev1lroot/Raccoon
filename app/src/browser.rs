@@ -100,6 +100,8 @@ struct Tab {
     load_started: Instant,
     title: String,
     scroll_y: f32,
+    /// Scroll containers in the page that overflow (from the content thread).
+    scrollers: Vec<raccoon_engine::scroll::ScrollRegion>,
     restore_scroll: Option<f32>,
     hover_link: Option<Url>,
     pointer: bool,
@@ -497,6 +499,7 @@ impl Browser {
             load_started: Instant::now(),
             title: "New Tab".into(),
             scroll_y: 0.0,
+            scrollers: Vec::new(),
             restore_scroll: None,
             hover_link: None,
             pointer: false,
@@ -1113,6 +1116,9 @@ impl Browser {
                 if active && !self.address.focused {
                     self.sync_address();
                 }
+            }
+            Update::Scrollers(r) => {
+                tab.scrollers = r;
             }
             Update::ScrollTo(y) => {
                 let max = (tab.content_height() - vh).max(0.0);
@@ -1906,7 +1912,25 @@ impl Browser {
             }
             return;
         }
+        // The innermost scroll container under the mouse that can still
+        // scroll this way takes the wheel; otherwise the page scrolls.
+        let c = self.content_rect();
+        let (mx, my) = ((self.mouse.0 - c.x) / self.scale, (self.mouse.1 - c.y) / self.scale);
         if let Some(t) = self.tabs.get_mut(self.active) {
+            let inside = mx >= 0.0 && my >= 0.0 && self.mouse.0 < c.x + c.w && self.mouse.1 < c.y + c.h;
+            if inside {
+                let py = my + t.scroll_y;
+                if let Some(r) = t.scrollers.iter_mut().rev().find(|r| {
+                    let y = if r.fixed { my } else { py };
+                    r.rect.contains(mx, y) && r.can_scroll(0.0, dy)
+                }) {
+                    let ny = (r.y + dy).clamp(0.0, r.max_y);
+                    let d = ny - r.y;
+                    r.y = ny;
+                    t.content.send(Cmd::ScrollBox { node: r.node.0 as i64, dx: 0.0, dy: d });
+                    return;
+                }
+            }
             let max = (t.content_height() - vh).max(0.0);
             let ny = (t.scroll_y + dy).clamp(0.0, max);
             if ny != t.scroll_y {

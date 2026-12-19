@@ -584,16 +584,34 @@
     get offsetLeft() { return Math.round(H.rect(this.__rc_id)[0]); }
     get offsetTop() { return Math.round(H.rect(this.__rc_id)[1]); }
     get offsetParent() { return this.parentElement; }
-    get clientWidth() { return this.offsetWidth; }
-    get clientHeight() { return this.offsetHeight; }
+    // Scroll containers report their padding box and scrollable size;
+    // other elements their border box.
+    get clientWidth() { if (this === G.document.documentElement) return G.innerWidth; const i = H.scrollInfo(this.__rc_id); return i[4] ? Math.round(i[4]) : this.offsetWidth; }
+    get clientHeight() { if (this === G.document.documentElement) return G.innerHeight; const i = H.scrollInfo(this.__rc_id); return i[5] ? Math.round(i[5]) : this.offsetHeight; }
     get clientLeft() { return 0; }
     get clientTop() { return 0; }
-    get scrollWidth() { return this.offsetWidth; }
-    get scrollHeight() { return this.offsetHeight; }
-    get scrollTop() { return 0; } set scrollTop(v) {}
-    get scrollLeft() { return 0; } set scrollLeft(v) {}
-    scrollIntoView() { H.scrollTo(H.rect(this.__rc_id)[1]); ioSchedule(0); }
-    scrollTo() {} scrollBy() {} scroll() {}
+    get scrollWidth() { const i = H.scrollInfo(this.__rc_id); return i[2] ? Math.round(i[2]) : this.clientWidth; }
+    get scrollHeight() { if (this === G.document.documentElement) return Math.max(Math.round(H.rect(this.__rc_id)[3]), Math.round(H.docHeight()), G.innerHeight); const i = H.scrollInfo(this.__rc_id); return i[3] ? Math.round(i[3]) : this.clientHeight; }
+    // The root element scrolls the page (document.scrollingElement).
+    get scrollTop() { return this === G.document.documentElement ? G.scrollY : H.scrollInfo(this.__rc_id)[1]; }
+    set scrollTop(v) { if (this === G.document.documentElement) { G.scrollTo(G.scrollX, +v || 0); return; } H.scrollElementTo(this.__rc_id, NaN, +v || 0); ioSchedule(0); }
+    get scrollLeft() { return H.scrollInfo(this.__rc_id)[0]; }
+    set scrollLeft(v) { H.scrollElementTo(this.__rc_id, +v || 0, NaN); ioSchedule(0); }
+    scrollIntoView() { H.scrollIntoView(this.__rc_id); ioSchedule(0); }
+    scrollIntoViewIfNeeded() { this.scrollIntoView(); }
+    scrollTo(a, b) {
+      let x = NaN, y = NaN;
+      if (a !== null && typeof a === "object") { if ("left" in a) x = +a.left; if ("top" in a) y = +a.top; }
+      else if (a !== undefined) { x = +a || 0; y = +b || 0; }
+      H.scrollElementTo(this.__rc_id, x, y); ioSchedule(0);
+    }
+    scroll(a, b) { this.scrollTo(a, b); }
+    scrollBy(a, b) {
+      const i = H.scrollInfo(this.__rc_id);
+      let dx = 0, dy = 0;
+      if (a !== null && typeof a === "object") { dx = +a.left || 0; dy = +a.top || 0; } else { dx = +a || 0; dy = +b || 0; }
+      H.scrollElementTo(this.__rc_id, i[0] + dx, i[1] + dy); ioSchedule(0);
+    }
     focus() { if (G.document.__rc_focus !== this) { H.setFocus(this.__rc_id); focusTo(this); } }
     blur() { if (G.document.__rc_focus === this) { H.setFocus(-1); focusTo(null); } }
     click() { this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); }

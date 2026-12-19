@@ -79,6 +79,8 @@ pub enum Cmd {
     Load(LoadEvent),
     Viewport { w: f32, h: f32 },
     Scroll(f32),
+    /// Scroll a scroll container in the page by (dx, dy) (mouse wheel).
+    ScrollBox { node: i64, dx: f32, dy: f32 },
     /// Same-document navigation to a fragment.
     Fragment(Url),
     /// History traversal to an entry created by pushState.
@@ -135,6 +137,8 @@ pub enum Update {
     /// history.pushState/replaceState.
     PushUrl { url: Url, state: Option<String>, replace: bool },
     ScrollTo(f32),
+    /// Scroll containers in the page that overflow (for the mouse wheel).
+    Scrollers(Vec<raccoon_engine::scroll::ScrollRegion>),
     HistoryGo(i32),
     Stats(JsStats),
     /// Whether any media in the page is playing (tabs that play are not
@@ -248,6 +252,8 @@ struct Doc {
     /// requestIdleCallback is waiting for the event loop to go idle.
     idle: bool,
     out: Vec<Update>,
+    /// Elements that scrolled since their last `scroll` event.
+    scrolled: Vec<NodeId>,
     current_script: Option<NodeId>,
     started_scripts: HashSet<NodeId>,
     /// External scripts inserted by script, waiting for their text.
@@ -530,6 +536,8 @@ struct Content {
     mouse_down: Option<Option<NodeId>>,
     last_scroll_event: Instant,
     scroll_event_pending: bool,
+    /// Scroll regions last sent to the browser.
+    last_scrollers: Vec<raccoon_engine::scroll::ScrollRegion>,
     last_stats: Option<JsStats>,
     last_stats_at: Instant,
     last_title: String,
@@ -589,6 +597,7 @@ impl Content {
             mouse_down: None,
             last_scroll_event: now,
             scroll_event_pending: false,
+            last_scrollers: Vec::new(),
             last_stats: None,
             last_stats_at: now,
             last_title: String::new(),
@@ -882,6 +891,20 @@ impl Content {
                     self.tasks.push_back(Task::Event { target: -1, kind: "resize".into(), init: "{}".into() });
                 }
             }
+            Cmd::ScrollBox { node, dx, dy } => {
+                if let Some(doc) = &self.doc {
+                    let mut d = doc.borrow_mut();
+                    if let Some(n) = d.valid(node) {
+                        let (x, y) = d.page.scroll_offset(n);
+                        if d.page.scroll_element_to(n, x + dx, y + dy).is_some() {
+                            if !d.scrolled.contains(&n) {
+                                d.scrolled.push(n);
+                            }
+                            self.need_frame = true;
+                        }
+                    }
+                }
+            }
             Cmd::Scroll(y) => {
                 if y != self.scroll_y {
                     self.scroll_y = y;
@@ -1150,6 +1173,7 @@ impl Content {
             raf: false,
             idle: false,
             out: Vec::new(),
+            scrolled: Vec::new(),
             current_script: None,
             started_scripts: HashSet::new(),
             inserted: Vec::new(),
@@ -1380,6 +1404,16 @@ impl Content {
                     Ok(())
                 });
             }
+            let scrolled = self.doc.as_ref().map(|d| std::mem::take(&mut d.borrow_mut().scrolled)).unwrap_or_default();
+            if !scrolled.is_empty() {
+                self.call_js(|ctx| {
+                    for n in &scrolled {
+                        let f: Function = hook(&ctx, "hookDispatch")?;
+                        f.call::<_, Value>((n.0 as i64, "scroll", rquickjs::Object::new(ctx.clone())?))?;
+                    }
+                    Ok(())
+                });
+            }
             let raf = self.doc.as_ref().map_or(false, |d| d.borrow().raf);
             if raf && self.visible && self.last_frame.elapsed() >= self.settings.render.frame_interval() {
                 self.last_frame = Instant::now();
@@ -1398,7 +1432,10 @@ impl Content {
         }
         self.check_load_complete();
         self.flush_out();
-        if self.doc.as_ref().map_or(false, |d| d.borrow().page.needs_layout()) {
+        if self.doc.as_ref().map_or(false, |d| {
+            let d = d.borrow();
+            d.page.needs_layout() || (d.page.needs_paint() && d.page.root_box().is_some())
+        }) {
             self.need_frame = true;
         }
         if self.need_frame && self.visible && self.styles_ready {
@@ -2298,6 +2335,11 @@ impl Content {
             }
         }
         self.send(Update::Frame { nav: self.nav, list, height });
+        let regions: Vec<_> = page.scroll_regions.iter().filter(|r| r.user).copied().collect();
+        if regions != self.last_scrollers {
+            self.last_scrollers = regions.clone();
+            self.send(Update::Scrollers(regions));
+        }
         let nav = NavId { tab: self.tab, nav: self.nav };
         for u in page.take_image_requests() {
             self.pending_images += 1;
@@ -3049,6 +3091,58 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     });
     def!("viewport", |d| -> Vec<f64> { vec![d.viewport.0 as f64, d.viewport.1 as f64] });
     def!("scroll", |d| -> Vec<f64> { vec![0.0, d.scroll_y as f64] });
+    // Element scrolling: [scrollLeft, scrollTop, scrollWidth, scrollHeight,
+    // clientWidth, clientHeight]; the last four are 0 when the element is
+    // not a scroll container whose content overflows.
+    def!("scrollInfo", |d, id: i64| -> Vec<f64> {
+        let Some(n) = d.valid(id) else { return vec![0.0; 6] };
+        d.ensure_layout();
+        let (x, y) = d.page.scroll_offset(n);
+        match d.page.scroll_regions.iter().find(|r| r.node == n) {
+            Some(r) => vec![x as f64, y as f64, (r.rect.w + r.max_x) as f64, (r.rect.h + r.max_y) as f64, r.rect.w as f64, r.rect.h as f64],
+            None => vec![x as f64, y as f64, 0.0, 0.0, 0.0, 0.0],
+        }
+    });
+    def!("scrollElementTo", |d, id: i64, x: f64, y: f64| -> () {
+        let Some(n) = d.valid(id) else { return };
+        d.ensure_layout();
+        let (cx, cy) = d.page.scroll_offset(n);
+        let x = if x.is_finite() { x as f32 } else { cx };
+        let y = if y.is_finite() { y as f32 } else { cy };
+        if d.page.scroll_element_to(n, x, y).is_some() && !d.scrolled.contains(&n) {
+            d.scrolled.push(n);
+        }
+    });
+    // Scroll every scroll container around the element, then the page, so
+    // that the element's top is in view.
+    def!("scrollIntoView", |d, id: i64| -> () {
+        let Some(n) = d.valid(id) else { return };
+        d.ensure_layout();
+        let mut anc = Vec::new();
+        let mut p = d.page.doc.node(n).parent;
+        while let Some(a) = p {
+            anc.push(a);
+            p = d.page.doc.node(a).parent;
+        }
+        for a in anc {
+            let Some(r) = d.page.scroll_regions.iter().find(|r| r.node == a).copied() else { continue };
+            let Some(er) = d.page.element_rect(n) else { break };
+            let ny = r.y + (er.y - r.rect.y);
+            if d.page.scroll_element_to(a, r.x, ny).is_some() && !d.scrolled.contains(&a) {
+                d.scrolled.push(a);
+            }
+        }
+        if let Some(er) = d.page.element_rect(n) {
+            let max = (d.page.content_height - d.viewport.1).max(0.0);
+            let y = er.y.clamp(0.0, max);
+            d.scroll_y = y;
+            d.out.push(Update::ScrollTo(y));
+        }
+    });
+    def!("docHeight", |d| -> f64 {
+        d.ensure_layout();
+        d.page.content_height as f64
+    });
     def!("scrollTo", |d, y: f64| -> () {
         let max = (d.page.content_height - d.viewport.1).max(0.0);
         let y = (y as f32).clamp(0.0, max);

@@ -42,6 +42,10 @@ pub enum ImageState {
 }
 
 pub struct Page {
+    /// Scroll offsets of scroll containers, by element (see `scroll`).
+    scroll_offsets: HashMap<NodeId, (f32, f32)>,
+    /// Scroll containers whose content overflows, from the last layout.
+    pub scroll_regions: Vec<crate::scroll::ScrollRegion>,
     pub url: Url,
     pub base: Url,
     pub doc: Document,
@@ -235,6 +239,8 @@ impl Page {
             svg_urls: HashMap::new(),
             scripting: false,
             geometry: None,
+            scroll_offsets: HashMap::new(),
+            scroll_regions: Vec::new(),
             sheet_extra: HashMap::new(),
             adopted_css: String::new(),
         }
@@ -505,6 +511,7 @@ impl Page {
             fix_img_urls(r, &self.doc, &self.base);
             let mut ctx = LayoutCtx { fonts, images: &self.images, viewport: vp };
             layout::layout_root(r, &mut ctx);
+            self.scroll_regions = crate::scroll::apply(r, &mut self.scroll_offsets, true);
             r.apply_transforms();
             self.content_height = layout::document_height(r).max(vp.1);
         }
@@ -536,6 +543,41 @@ impl Page {
             self.scripting = on;
             self.rescan_stylesheets();
         }
+    }
+
+    /// Scroll offset of a scroll container (0, 0 if it is not one).
+    pub fn scroll_offset(&self, node: NodeId) -> (f32, f32) {
+        self.scroll_regions.iter().find(|r| r.node == node).map_or_else(|| self.scroll_offsets.get(&node).copied().unwrap_or((0.0, 0.0)), |r| (r.x, r.y))
+    }
+
+    /// Size of what a scroll container can show when scrolled to the end
+    /// (scrollWidth/scrollHeight): its padding box plus the overflow.
+    pub fn scroll_size(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        if let Some(r) = self.scroll_regions.iter().find(|r| r.node == node) {
+            return Some((r.rect.w + r.max_x, r.rect.h + r.max_y));
+        }
+        None
+    }
+
+    /// Scroll a container to (x, y), clamped to its overflow. Moves its
+    /// content without a new layout. Returns the offset it ends up at, or
+    /// None when nothing changed.
+    pub fn scroll_element_to(&mut self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+        let before = self.scroll_offset(node);
+        self.scroll_offsets.insert(node, (x.max(0.0), y.max(0.0)));
+        if self.dirty {
+            // Applied (and clamped) by the next layout.
+            return (before != (x.max(0.0), y.max(0.0))).then(|| (x.max(0.0), y.max(0.0)));
+        }
+        let Some(r) = self.root.as_mut() else { return None };
+        self.scroll_regions = crate::scroll::apply(r, &mut self.scroll_offsets, false);
+        let after = self.scroll_offset(node);
+        if after == before {
+            return None;
+        }
+        self.display_list = None;
+        self.geometry = None;
+        Some(after)
     }
 
     /// Call after scripts change the DOM in ways not described by the
@@ -868,6 +910,12 @@ impl Page {
 
     pub fn needs_layout(&self) -> bool {
         self.dirty
+    }
+
+    /// Laid out, but the display list must be built again (content of a
+    /// scroll container moved).
+    pub fn needs_paint(&self) -> bool {
+        self.root.is_some() && self.display_list.is_none()
     }
 
     /// Document y position of the element with the given id/name (for `#fragment`).

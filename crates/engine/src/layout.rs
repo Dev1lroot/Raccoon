@@ -185,6 +185,9 @@ pub struct LayoutBox {
     pub first_baseline: Option<f32>,
     pub last_baseline: Option<f32>,
     intrinsic_cache: Option<(f32, f32)>,
+    /// Scroll offset the content of this scroll container has been moved
+    /// by (see `scroll::apply`).
+    pub scroll_applied: (f32, f32),
     /// Scroll overflow extent, for `content_height`.
     pub fixed: bool,
     /// Set by the parent's block layout: this box sits in normal block flow,
@@ -225,6 +228,7 @@ impl LayoutBox {
             first_baseline: None,
             last_baseline: None,
             intrinsic_cache: None,
+            scroll_applied: (0.0, 0.0),
             fixed: false,
             in_block_flow: false,
             collapse_top: false,
@@ -1498,6 +1502,69 @@ impl LayoutBox {
                     }
                     y = h;
                 }
+            }
+            // Shrink when the items overflow the definite height or, with
+            // an auto height, the max-height that will clamp it (flex
+            // lengths are resolved against the clamped size). An item's
+            // floor is its min-height, or 0 for a scroll container whose
+            // min-height is auto; other items keep their content height.
+            let limit = definite_h.or_else(|| {
+                let c = self.clamp_height(total, cb_h);
+                (c < total - 0.5).then_some(c)
+            });
+            if let Some(limit) = limit.filter(|l| total > l + 0.5) {
+                let mut sizes: Vec<f32> = placed.iter().map(|(i, _)| children[*i].border_box().h).collect();
+                let floors: Vec<f32> = placed
+                    .iter()
+                    .map(|(i, _)| {
+                        let ch = &children[*i];
+                        let st = &ch.style;
+                        let edges = ch.padding.v() + ch.border.v();
+                        let bh = ch.border_box().h;
+                        if st.flex_shrink <= 0.0 {
+                            return bh;
+                        }
+                        match st.min_height.resolve_opt(definite_h).filter(|v| *v > 0.0) {
+                            Some(v) => (if st.box_sizing_border { v } else { v + edges }).min(bh),
+                            None if st.overflow != Overflow::Visible => edges.min(bh),
+                            None => bh,
+                        }
+                    })
+                    .collect();
+                let mut frozen: Vec<bool> = sizes.iter().zip(&floors).map(|(s, f)| s <= f).collect();
+                let mut over = total - limit;
+                for _ in 0..4 {
+                    let weight: f32 = placed.iter().enumerate().filter(|(n, _)| !frozen[*n]).map(|(n, (i, _))| children[*i].style.flex_shrink * sizes[n]).sum();
+                    if over <= 0.01 || weight <= 0.0 {
+                        break;
+                    }
+                    let mut taken = 0.0;
+                    for (n, (i, _)) in placed.iter().enumerate() {
+                        if frozen[n] {
+                            continue;
+                        }
+                        let want = over * children[*i].style.flex_shrink * sizes[n] / weight;
+                        let new = (sizes[n] - want).max(floors[n]);
+                        if new <= floors[n] {
+                            frozen[n] = true;
+                        }
+                        taken += sizes[n] - new;
+                        sizes[n] = new;
+                    }
+                    over -= taken;
+                }
+                let mut acc = 0.0;
+                for (n, (i, py)) in placed.iter_mut().enumerate() {
+                    let ch = &mut children[*i];
+                    let bb = ch.border_box();
+                    if sizes[n] < bb.h - 0.01 {
+                        let bw = bb.w;
+                        ch.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cw, cb_h: definite_h, width: WidthMode::Exact(bw), height: Some(sizes[n]) }, None, abs);
+                    }
+                    *py = acc;
+                    acc += ch.margin_box().h + row_gap;
+                }
+                y = if placed.is_empty() { 0.0 } else { acc - row_gap };
             }
             let used = placed.last().map_or(0.0, |(i, py)| py + children[*i].margin_box().h);
             let free = definite_h.map_or(0.0, |h| h - used);

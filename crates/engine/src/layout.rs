@@ -170,6 +170,19 @@ pub struct LineBox {
     pub frags: Vec<Frag>,
 }
 
+/// Small native icons of form controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlIcon {
+    #[default]
+    None,
+    /// The calendar button of date inputs.
+    Calendar,
+    /// The clock of time inputs.
+    Clock,
+    /// A textarea's resize grip.
+    Grip,
+}
+
 /// The native part of a form control that paint draws itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Widget {
@@ -205,6 +218,8 @@ pub struct LayoutBox {
     pub text_baseline: bool,
     /// `<input type=number>`: up/down arrows in the right padding.
     pub spinner: bool,
+    /// A native icon drawn in a control's right padding / corner.
+    pub icon: ControlIcon,
     pub node: Option<NodeId>,
     pub style: Arc<ComputedStyle>,
     pub children: Vec<LayoutBox>,
@@ -254,6 +269,7 @@ impl LayoutBox {
             center_v: false,
             text_baseline: false,
             spinner: false,
+            icon: ControlIcon::None,
             node,
             style,
             children: Vec::new(),

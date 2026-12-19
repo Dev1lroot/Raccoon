@@ -782,7 +782,7 @@ impl<'a> Painter<'a> {
             }
             self.paint_flow(c, opacity, deferred, clips, false);
         }
-        if b.widget.is_some() || b.spinner {
+        if b.widget.is_some() || b.spinner || b.icon != ControlIcon::None {
             self.paint_widget(b, opacity);
         }
         let mark = self.out.len();
@@ -855,6 +855,9 @@ impl<'a> Painter<'a> {
                 self.out.push(DisplayItem::Rect { rect: down, color: c, radii: [0.0; 4], blur: 0.0 });
             }
         }
+        if b.icon != ControlIcon::None && !b.style.visibility_hidden {
+            self.paint_control_icon(b, opacity);
+        }
         let Some(w) = &b.widget else { return };
         if b.style.visibility_hidden {
             return;
@@ -866,14 +869,12 @@ impl<'a> Painter<'a> {
         };
         match w {
             Widget::SelectArrow => {
-                // A small filled triangle centred in the last 16px.
-                let cx = (pb.right() - 10.0).round();
-                let cy = (pb.y + pb.h / 2.0 - 2.0).round();
-                let c = b.style.color;
-                for i in 0..4 {
-                    let half = 3.5 - i as f32;
-                    rect(&mut self.out, Rect::new(cx - half, cy + i as f32, half * 2.0, 1.0), c, 0.0);
-                }
+                // A chevron centred in the last 16px.
+                let cx = pb.right() - 10.0;
+                let cy = pb.y + pb.h / 2.0 + 1.0;
+                let c = b.style.color.with_alpha_mul(opacity);
+                self.stroke(cx - 4.0, cy - 2.5, cx, cy + 1.5, 1.5, c);
+                self.stroke(cx, cy + 1.5, cx + 4.0, cy - 2.5, 1.5, c);
             }
             Widget::RadioDot(c) => {
                 let bb = b.border_box();
@@ -957,6 +958,54 @@ impl<'a> Painter<'a> {
                 }
             }
             None => self.paint_context(d.b, d.opacity, &d.clips, false),
+        }
+    }
+
+    /// A straight line from (x0, y0) to (x1, y1), `w` thick.
+    fn stroke(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: Color) {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = (dx * dx + dy * dy).sqrt();
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let deg = dy.atan2(dx).to_degrees();
+        let r = Rect::new(cx - len / 2.0, cy - w / 2.0, len, w);
+        if deg.abs() > 0.01 {
+            self.out.push(DisplayItem::PushRotate { deg, cx, cy });
+        }
+        self.out.push(DisplayItem::Rect { rect: r, color: c, radii: [w / 2.0; 4], blur: 0.0 });
+        if deg.abs() > 0.01 {
+            self.out.push(DisplayItem::PopRotate);
+        }
+    }
+
+    /// The calendar / clock button of date inputs and a textarea's grip.
+    fn paint_control_icon(&mut self, b: &LayoutBox, opacity: f32) {
+        let pb = b.padding_box();
+        let c = b.style.color.with_alpha_mul(opacity * 0.85);
+        match b.icon {
+            ControlIcon::Calendar => {
+                let (x, y) = ((pb.right() - 17.0).round(), (pb.y + pb.h / 2.0 - 6.0).round());
+                let r = Rect::new(x, y, 13.0, 12.0);
+                self.out.push(DisplayItem::Ring { rect: r, color: c, radii: [2.0; 4], width: 1.2 });
+                self.out.push(DisplayItem::Rect { rect: Rect::new(x, y + 3.0, 13.0, 1.2), color: c, radii: [0.0; 4], blur: 0.0 });
+                for k in 0..2 {
+                    let kx = x + 3.5 + k as f32 * 5.0;
+                    self.out.push(DisplayItem::Rect { rect: Rect::new(kx, y - 1.5, 1.2, 3.0), color: c, radii: [0.5; 4], blur: 0.0 });
+                }
+            }
+            ControlIcon::Clock => {
+                let (cx, cy) = ((pb.right() - 10.5).round(), (pb.y + pb.h / 2.0).round());
+                self.out.push(DisplayItem::Ring { rect: Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), color: c, radii: [6.0; 4], width: 1.2 });
+                self.stroke(cx, cy - 3.5, cx, cy, 1.2, c);
+                self.stroke(cx, cy, cx + 2.5, cy + 1.5, 1.2, c);
+            }
+            ControlIcon::Grip => {
+                // Two diagonal lines in the bottom-right corner, inside the border.
+                let (r, bt) = (pb.right(), pb.bottom());
+                let g = c.with_alpha_mul(0.6);
+                self.stroke(r - 9.0, bt - 1.5, r - 1.5, bt - 9.0, 1.0, g);
+                self.stroke(r - 5.0, bt - 1.5, r - 1.5, bt - 5.0, 1.0, g);
+            }
+            ControlIcon::None => {}
         }
     }
 

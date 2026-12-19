@@ -841,7 +841,7 @@ impl<'a> Builder<'a> {
                 }
                 "submit" | "button" | "reset" => {
                     text = el.attr("value").map(str::to_owned).unwrap_or_else(|| match ty.as_str() {
-                        "submit" => "Submit".into(),
+                        "submit" => "Submit Query".into(),
                         "reset" => "Reset".into(),
                         _ => String::new(),
                     });
@@ -898,11 +898,50 @@ impl<'a> Builder<'a> {
                         text = p.replace(['\n', '\r'], "");
                         placeholder = true;
                     }
+                    // Date and time fields show the value the way the
+                    // user reads it (en-US, like the default locale), or
+                    // the format as a hint, with a picker icon.
+                    let date_like = matches!(ty.as_str(), "date" | "time" | "datetime-local" | "month" | "week");
+                    let editing = self.edit.map_or(false, |e| e.0 == node);
+                    if date_like && !editing {
+                        let raw = el.attr("value").unwrap_or("");
+                        match format_date_value(&ty, raw) {
+                            Some(t) => {
+                                text = t;
+                                placeholder = false;
+                            }
+                            None => {
+                                text = date_hint(&ty).into();
+                                placeholder = false;
+                            }
+                        }
+                    }
                     let mut s2 = (*b.style).clone();
                     s2.overflow = Overflow::Hidden;
+                    if date_like && native {
+                        b.icon = if ty == "time" { ControlIcon::Clock } else { ControlIcon::Calendar };
+                        s2.padding[1] = Len::px(s2.padding[1].px + 18.0);
+                    }
                     if ty == "number" && native {
                         b.spinner = true;
                         s2.padding[1] = Len::px(s2.padding[1].px + 14.0);
+                    }
+                    if s2.width.is_none() && date_like {
+                        // As wide as its longest rendering, like other browsers.
+                        let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle { bold: s2.bold(), italic: s2.font_italic });
+                        let sample = match ty.as_str() {
+                            "date" => "00 / 00 / 0000",
+                            "time" => "00:00 MM",
+                            "datetime-local" => "00 / 00 / 0000, 00:00 MM",
+                            "month" => "September 0000",
+                            _ => "Week 00, 0000",
+                        };
+                        let mw = self.fonts.measure(face, s2.font_size, sample).max(self.fonts.measure(face, s2.font_size, date_hint(&ty)));
+                        let mut w = (mw + 2.0).ceil();
+                        if s2.box_sizing_border {
+                            w += [1, 3].iter().map(|&k| s2.padding[k].px + s2.border_px(k)).sum::<f32>();
+                        }
+                        s2.width = Some(Len::px(w));
                     }
                     if s2.width.is_none() {
                         // `size` characters wide (default 20), plus room
@@ -933,7 +972,7 @@ impl<'a> Builder<'a> {
                     // A list box: every option on its own line.
                     text = mine.iter().map(|&o| label(o)).collect::<Vec<_>>().join("\n");
                     // Whole rows: a fixed line height the box height is made of.
-                    ts.line_height = LineHeight::Px((ts.font_size * 1.25).round());
+                    ts.line_height = LineHeight::Px((ts.font_size * 1.6).round());
                     let selected: Vec<usize> = mine.iter().enumerate().filter(|(_, o)| is_sel(o)).map(|(i, _)| i).collect();
                     b.widget = Some(Widget::ListBox { selected });
                     let mut s2 = (*style).clone();
@@ -994,6 +1033,9 @@ impl<'a> Builder<'a> {
                 }
                 if s2.height.is_none() {
                     s2.height = Some(Len::px((rows * lh).ceil() + ex_h));
+                }
+                if native && !s2.resize_none {
+                    b.icon = ControlIcon::Grip;
                 }
                 b.style = Arc::new(s2);
             }
@@ -1274,4 +1316,54 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32,
         0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xAC00..=0xD7AF
         | 0xFF00..=0xFFEF | 0x3000..=0x303F | 0x20000..=0x2FFFF)
+}
+
+/// A date/time input value as shown (en-US): `None` when empty or invalid.
+fn format_date_value(ty: &str, v: &str) -> Option<String> {
+    let v = v.trim();
+    let num = |s: &str| s.parse::<u32>().ok();
+    let date = |d: &str| -> Option<String> {
+        let mut it = d.split('-');
+        let (y, m, dd) = (it.next()?, num(it.next()?)?, num(it.next()?)?);
+        (y.len() >= 4 && (1..=12).contains(&m) && (1..=31).contains(&dd)).then(|| format!("{m:02} / {dd:02} / {y}"))
+    };
+    let time = |t: &str| -> Option<String> {
+        let mut it = t.split(':');
+        let (h, mi) = (num(it.next()?)?, num(it.next()?.get(..2)?)?);
+        if h > 23 || mi > 59 {
+            return None;
+        }
+        let (h12, ap) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" });
+        Some(format!("{h12:02}:{mi:02} {ap}"))
+    };
+    match ty {
+        "date" => date(v),
+        "time" => time(v),
+        "datetime-local" => {
+            let (d, t) = v.split_once(['T', ' '])?;
+            Some(format!("{}, {}", date(d)?, time(t)?))
+        }
+        "month" => {
+            let (y, m) = v.split_once('-')?;
+            let m = num(m).filter(|m| (1..=12).contains(m))?;
+            const N: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+            Some(format!("{} {y}", N[m as usize - 1]))
+        }
+        "week" => {
+            let (y, w) = v.split_once("-W")?;
+            Some(format!("Week {}, {y}", num(w)?))
+        }
+        _ => None,
+    }
+}
+
+/// The format hint an empty date/time input shows.
+fn date_hint(ty: &str) -> &'static str {
+    match ty {
+        "date" => "mm / dd / yyyy",
+        "time" => "--:-- --",
+        "datetime-local" => "mm / dd / yyyy, --:-- --",
+        "month" => "-------- ----",
+        _ => "Week --, ----",
+    }
 }

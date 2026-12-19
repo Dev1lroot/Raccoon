@@ -270,6 +270,8 @@ pub struct ComputedStyle {
     pub visibility_hidden: bool,
     /// `pointer-events: none`: the box is not a target for the mouse.
     pub pointer_events_none: bool,
+    /// `resize: none` (hides a textarea's resize grip).
+    pub resize_none: bool,
     /// Combined overflow of both axes: Scroll if either scrolls, else
     /// Hidden if either clips (from overflow_x/overflow_y).
     pub overflow: Overflow,
@@ -404,6 +406,7 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             visibility_hidden: false,
             pointer_events_none: false,
+            resize_none: false,
             overflow: Overflow::Visible,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -2417,6 +2420,7 @@ impl<'a> Applier<'a> {
             }
             "visibility" => s.visibility_hidden = matches!(id, "hidden" | "collapse"),
             "pointer-events" => s.pointer_events_none = id == "none",
+            "resize" => s.resize_none = id == "none",
             "overflow-x" | "overflow-y" => {
                 let o = match id {
                     "hidden" | "clip" => Overflow::Hidden,
@@ -2893,6 +2897,7 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "list-style-type" => s.list_style = src.list_style,
         "visibility" => s.visibility_hidden = src.visibility_hidden,
         "pointer-events" => s.pointer_events_none = src.pointer_events_none,
+        "resize" => s.resize_none = src.resize_none,
         "opacity" => s.opacity = src.opacity,
         "transform" | "translate" => {
             s.translate = src.translate;

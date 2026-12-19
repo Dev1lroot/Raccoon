@@ -87,13 +87,13 @@ input, textarea, select { border: 1px solid #767676; padding: 2px 3px; backgroun
 input[type=checkbox], input[type=radio] { box-sizing: border-box; width: 13px; height: 13px; padding: 0; margin: 3px 3px 3px 4px; vertical-align: -2px; }
 input[type=radio] { border-radius: 50%; margin: 3px 3px 0 5px; }
 input[type=submit], input[type=button], input[type=reset], button {
-  border: 1px solid #767676; padding: 2px 8px; background-color: #efefef; color: #000; border-radius: 3px; width: auto; text-align: center;
+  border: 1px solid #767676; padding: 2px 6px; background-color: #efefef; color: #000; border-radius: 3px; width: auto; text-align: center;
 }
 input[type=range] { width: 129px; height: 16px; padding: 0; margin: 2px; border: 0; background: transparent; vertical-align: middle; }
 input[type=color] { width: 50px; height: 27px; padding: 4px; background-color: #efefef; box-sizing: border-box; vertical-align: middle; }
 input[type=file] { width: auto; }
 textarea { font-family: monospace; vertical-align: text-bottom; }
-select { width: auto; }
+select { width: auto; padding: 3px 4px; border-radius: 4px; }
 progress { width: 10em; height: 0.6em; vertical-align: 0.1em; box-sizing: border-box; }
 meter { width: 5em; height: 1em; vertical-align: -0.2em; box-sizing: border-box; }
 ::placeholder { color: #757575; }

@@ -81,6 +81,8 @@ pub enum Cmd {
     Scroll(f32),
     /// Scroll a scroll container in the page by (dx, dy) (mouse wheel).
     ScrollBox { node: i64, dx: f32, dy: f32 },
+    /// The user left fullscreen (Escape, tab switch).
+    ExitFullscreen,
     /// Same-document navigation to a fragment.
     Fragment(Url),
     /// History traversal to an entry created by pushState.
@@ -139,6 +141,8 @@ pub enum Update {
     ScrollTo(f32),
     /// Scroll containers in the page that overflow (for the mouse wheel).
     Scrollers(Vec<raccoon_engine::scroll::ScrollRegion>),
+    /// The page asks for fullscreen (true) or left it (false).
+    Fullscreen(bool),
     HistoryGo(i32),
     Stats(JsStats),
     /// Whether any media in the page is playing (tabs that play are not
@@ -889,6 +893,16 @@ impl Content {
                     self.last_layout = None;
                     self.need_frame = true;
                     self.tasks.push_back(Task::Event { target: -1, kind: "resize".into(), init: "{}".into() });
+                }
+            }
+            Cmd::ExitFullscreen => {
+                if self.doc.as_ref().map_or(false, |d| d.borrow().page.state.fullscreen.is_some()) {
+                    self.call_js(|ctx| {
+                        let f: Function = hook(&ctx, "hookExitFullscreen")?;
+                        f.call::<_, ()>(())?;
+                        Ok(())
+                    });
+                    self.need_frame = true;
                 }
             }
             Cmd::ScrollBox { node, dx, dy } => {
@@ -3141,6 +3155,19 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             d.scroll_y = y;
             d.out.push(Update::ScrollTo(y));
         }
+    });
+    // Fullscreen API: show the element fullscreen (id < 0: leave).
+    def!("setFullscreen", |d, id: i64| -> bool {
+        let n = if id < 0 { None } else { d.valid(id) };
+        if id >= 0 && n.is_none() {
+            return false;
+        }
+        let was = d.page.state.fullscreen.is_some();
+        d.page.set_fullscreen(n);
+        if was != n.is_some() {
+            d.out.push(Update::Fullscreen(n.is_some()));
+        }
+        true
     });
     def!("docHeight", |d| -> f64 {
         d.ensure_layout();

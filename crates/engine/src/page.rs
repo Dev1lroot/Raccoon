@@ -935,6 +935,22 @@ impl Page {
         needs
     }
 
+    /// Show `node` fullscreen (or none): it matches :fullscreen and the
+    /// UA style lays it over the whole viewport.
+    pub fn set_fullscreen(&mut self, node: Option<NodeId>) {
+        if self.state.fullscreen == node {
+            return;
+        }
+        if let Some(old) = self.state.fullscreen {
+            self.mark(old, style::RESTYLE_SUBTREE);
+        }
+        if let Some(n) = node {
+            self.mark(n, style::RESTYLE_SUBTREE);
+        }
+        self.state.fullscreen = node;
+        self.layout_changed();
+    }
+
     pub fn needs_layout(&self) -> bool {
         self.dirty
     }

@@ -294,6 +294,9 @@ pub struct Browser {
     /// when it last did: ticks it cannot take do not chain to the page
     /// until the burst ends (as browsers latch wheel transactions).
     wheel_latch: Option<(raccoon_engine::dom::NodeId, Instant)>,
+    /// The active page shows an element fullscreen (Fullscreen API): the
+    /// window is fullscreen and the tab strip and toolbar are hidden.
+    page_fullscreen: bool,
     touch: Option<(u64, f32, f32, bool)>,
     start_url: Url,
     cursor: CursorIcon,
@@ -366,6 +369,7 @@ impl Browser {
             size: (1, 1),
             drag_scroll: None,
             wheel_latch: None,
+            page_fullscreen: false,
             touch: None,
             start_url,
             cursor: CursorIcon::Default,
@@ -387,7 +391,7 @@ impl Browser {
     }
 
     fn content_rect(&self) -> Rect {
-        let top = self.s(CHROME_H).round();
+        let top = if self.page_fullscreen { 0.0 } else { self.s(CHROME_H).round() };
         Rect::new(0.0, top, self.size.0 as f32, (self.size.1 as f32 - top).max(0.0))
     }
 
@@ -790,6 +794,9 @@ impl Browser {
         if idx >= self.tabs.len() {
             return;
         }
+        if idx != self.active {
+            self.set_page_fullscreen(false);
+        }
         let old = self.active;
         self.active = idx;
         self.tabs[idx].last_active = Instant::now();
@@ -1010,6 +1017,17 @@ impl Browser {
     fn on_content(&mut self, tab_id: u64, update: Update) {
         let Some(i) = self.tab_by_id(tab_id) else { return };
         let active = i == self.active;
+        // Fullscreen follows the active page; a new document leaves it.
+        if active {
+            match &update {
+                Update::Fullscreen(on) => {
+                    self.set_page_fullscreen(*on);
+                    return;
+                }
+                Update::Committed { nav, .. } if *nav == self.tabs[i].nav => self.set_page_fullscreen(false),
+                _ => {}
+            }
+        }
         let (_, vh) = self.viewport_css();
         let tab = &mut self.tabs[i];
         match update {
@@ -1125,6 +1143,7 @@ impl Browser {
             Update::Scrollers(r) => {
                 tab.scrollers = r;
             }
+            Update::Fullscreen(_) => {}
             Update::ScrollTo(y) => {
                 let max = (tab.content_height() - vh).max(0.0);
                 tab.scroll_y = y.clamp(0.0, max);
@@ -1279,7 +1298,28 @@ impl Browser {
                 );
             }
         }
-        self.draw_chrome();
+        if !self.page_fullscreen {
+            self.draw_chrome();
+        }
+    }
+
+    /// Enter or leave page fullscreen (requested by the active page, or
+    /// left with Escape / a tab switch).
+    fn set_page_fullscreen(&mut self, on: bool) {
+        if self.page_fullscreen == on {
+            return;
+        }
+        self.page_fullscreen = on;
+        if let Some(g) = &self.gpu {
+            g.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+        }
+        if !on {
+            if let Some(t) = self.tabs.get(self.active) {
+                t.content.send(Cmd::ExitFullscreen);
+            }
+        }
+        self.send_viewport();
+        self.request_redraw();
     }
 
     // ------------------------------------------------------------------
@@ -2562,7 +2602,9 @@ impl ApplicationHandler<UserEvent> for Browser {
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
-                if event.state == ElementState::Pressed {
+                if event.state == ElementState::Pressed && self.page_fullscreen && event.logical_key == Key::Named(NamedKey::Escape) {
+                    self.set_page_fullscreen(false);
+                } else if event.state == ElementState::Pressed {
                     let text = event.text.as_ref().map(|s| s.to_string());
                     self.key(&event.logical_key, text.as_deref(), event_loop);
                 }

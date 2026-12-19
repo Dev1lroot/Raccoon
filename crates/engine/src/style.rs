@@ -544,6 +544,7 @@ pub struct ElementState {
     pub hover: Vec<NodeId>,
     pub focus: Option<NodeId>,
     pub active: Option<NodeId>,
+    pub fullscreen: Option<NodeId>,
 }
 
 impl Cascade {
@@ -789,6 +790,7 @@ impl<'a> Matcher<'a> {
             PseudoClass::Link => matches!(el.name.as_str(), "a" | "area") && el.attr("href").is_some(),
             PseudoClass::Visited => false,
             PseudoClass::Hover => self.state.hover.contains(&id),
+            PseudoClass::Fullscreen => self.state.fullscreen == Some(id),
             PseudoClass::Active => self.state.active == Some(id),
             PseudoClass::Focus => self.state.focus == Some(id),
             PseudoClass::Root => self.doc.parent_element(id).is_none(),

@@ -686,6 +686,8 @@ pub struct AttrSel {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PseudoClass {
+    /// The element shown fullscreen (Fullscreen API).
+    Fullscreen,
     FirstChild,
     LastChild,
     OnlyChild,
@@ -920,6 +922,7 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                                 "link" | "any-link" => PseudoClass::Link,
                                 "visited" => PseudoClass::Visited,
                                 "hover" => PseudoClass::Hover,
+                                "fullscreen" | "-webkit-full-screen" | "-moz-full-screen" | "-webkit-full-screen-ancestor" => PseudoClass::Fullscreen,
                                 "active" => PseudoClass::Active,
                                 "focus" | "focus-visible" | "focus-within" => PseudoClass::Focus,
                                 "root" => PseudoClass::Root,

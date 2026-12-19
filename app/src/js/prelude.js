@@ -618,7 +618,21 @@
     attachShadow() { return G.document.createDocumentFragment(); }
     animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, finish() {}, addEventListener() {}, onfinish: null }; }
     getAnimations() { return []; }
-    requestFullscreen() { return Promise.reject(new Error("not supported")); }
+    requestFullscreen() {
+      if (!this.isConnected) return Promise.reject(new TypeError("Fullscreen request denied"));
+      if (FS_EL === this) return Promise.resolve();
+      if (!H.setFullscreen(this.__rc_id)) return Promise.reject(new TypeError("Fullscreen request denied"));
+      const old = FS_EL;
+      FS_EL = this;
+      return new Promise(res => setTimeout(() => {
+        fullscreenEvent(this);
+        if (old && old !== this && old.isConnected) fullscreenEvent(old);
+        res();
+      }, 0));
+    }
+    webkitRequestFullscreen() { return this.requestFullscreen(); }
+    webkitRequestFullScreen() { return this.requestFullscreen(); }
+    mozRequestFullScreen() { return this.requestFullscreen(); }
     setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
     get slot() { return ""; }
     get assignedSlot() { return null; }
@@ -790,6 +804,23 @@
     if (s >= 0) setTimeout(() => linkEvent(el, s === 1), 0);
     else LINK_WAIT.set(el, href);
   }
+  // Fullscreen API state. The browser leaving fullscreen (Escape) calls
+  // hookExitFullscreen.
+  let FS_EL = null;
+  function fullscreenEvent(el) {
+    const t = el && el.isConnected ? el : G.document;
+    for (const type of ["fullscreenchange", "webkitfullscreenchange"]) {
+      try { t.dispatchEvent(new Event(type, { bubbles: true, composed: true })); } catch (e) { reportError(e); }
+    }
+  }
+  function leaveFullscreen() {
+    const el = FS_EL;
+    if (!el) return;
+    FS_EL = null;
+    H.setFullscreen(-1);
+    setTimeout(() => fullscreenEvent(el), 0);
+  }
+  H.hookExitFullscreen = function () { leaveFullscreen(); };
   H.hookSheetDone = function (url, ok) {
     for (const [el, href] of [...LINK_WAIT]) if (href === url) { LINK_WAIT.delete(el); linkEvent(el, ok); }
   };
@@ -1458,7 +1489,15 @@
     get scrollingElement() { return this.documentElement; }
     get location() { return G.location; }
     set location(v) { G.location.href = v; }
-    get fullscreenElement() { return null; }
+    get fullscreenElement() { return FS_EL && FS_EL.isConnected ? FS_EL : null; }
+    get webkitFullscreenElement() { return this.fullscreenElement; }
+    get webkitCurrentFullScreenElement() { return this.fullscreenElement; }
+    get fullscreen() { return !!this.fullscreenElement; }
+    get webkitIsFullScreen() { return !!this.fullscreenElement; }
+    get fullscreenEnabled() { return true; }
+    get webkitFullscreenEnabled() { return true; }
+    webkitExitFullscreen() { return this.exitFullscreen(); }
+    webkitCancelFullScreen() { return this.exitFullscreen(); }
     get pointerLockElement() { return null; }
     get implementation() { return IMPLEMENTATION; }
     getElementById(id) { const r = H.byId(String(id)); return r < 0 ? null : wrap(r); }
@@ -1495,7 +1534,10 @@
     open() { return this; } close() {}
     write(...s) { H.documentWrite(s.join("")); }
     writeln(...s) { this.write(s.join("") + "\n"); }
-    exitFullscreen() { return Promise.resolve(); }
+    exitFullscreen() {
+      if (!FS_EL) return Promise.reject(new TypeError("Not in fullscreen"));
+      return new Promise(res => { leaveFullscreen(); setTimeout(res, 0); });
+    }
     startViewTransition(cb) { const p = Promise.resolve().then(() => cb && cb()); return { finished: p, ready: p, updateCallbackDone: p, skipTransition() {} }; }
   }
   mixin(Document, parentMixin);

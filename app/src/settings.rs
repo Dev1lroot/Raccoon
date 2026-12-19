@@ -134,7 +134,7 @@ impl Default for Settings {
         let small = total_memory_mb().map_or(false, |m| m <= SMALL_MACHINE_MB);
         Settings {
             javascript: true,
-            js_memory_mb: if small { 64 } else { 256 },
+            js_memory_mb: default_js_memory_mb(),
             js_time_limit_s: 10,
             freeze_background_tabs: true,
             render: if small { RenderQuality::Low } else { RenderQuality::High },
@@ -242,6 +242,13 @@ impl Settings {
 }
 
 /// Next/previous value in a list of steps.
+/// Script memory per page by default: about a third of the machine's RAM,
+/// 64 MB to 1 GB (large sites such as YouTube need 200-300 MB).
+pub fn default_js_memory_mb() -> u32 {
+    let want = (total_memory_mb().unwrap_or(2048) / 3) as u32;
+    MEMORY_STEPS_MB.iter().rev().copied().find(|&s| s <= want).unwrap_or(64).clamp(64, 1024)
+}
+
 pub fn step(steps: &[u32], cur: u32, up: bool) -> u32 {
     if up {
         steps.iter().copied().find(|&v| v > cur).unwrap_or(cur)

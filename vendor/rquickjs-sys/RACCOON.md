@@ -83,3 +83,11 @@ traces.
   2000 characters whole to `<dir>/eval-NNNN.js` (with `RACCOON_QJS_EVAL_LOG`).
 - `RACCOON_QJS_WATCH_PROP=<name>` prints a stack whenever code from a
   `RACCOON_QJS_THROW_LOG` file stores a primitive into a property of that name.
+
+## GC before the memory limit (`js_trigger_gc`)
+
+QuickJS sets the next GC threshold to 1.5× the heap after each collection,
+which can be above `malloc_limit`: a page then fails with "out of memory"
+while cyclic garbage is still held. With a limit set, the threshold is capped
+at 7/8 of the limit (or 1/32 of the limit above the current heap once the
+heap is past that), so collections run before the limit is reached.

@@ -1743,6 +1743,16 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
         JS_RunGC(rt);
         rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
             (rt->malloc_state.malloc_size >> 1);
+        /* Raccoon: with a memory limit, collect before reaching it rather
+           than failing with "out of memory" while garbage is still held. */
+        if (rt->malloc_state.malloc_limit) {
+            size_t lim = rt->malloc_state.malloc_limit;
+            size_t cap = lim - (lim >> 3);
+            if (rt->malloc_gc_threshold > cap) {
+                size_t near = rt->malloc_state.malloc_size + (lim >> 5);
+                rt->malloc_gc_threshold = near > cap ? near : cap;
+            }
+        }
     }
 }
 
@@ -8954,7 +8964,7 @@ static void js_debug_throw_value(JSContext *ctx, JSValueConst v)
     }
     if (getenv("RACCOON_QJS_THROW_STACK")) {
         int depth = 0;
-        for (sf = ctx->rt->current_stack_frame; sf && depth < 12; sf = sf->prev_frame, depth++) {
+        for (sf = ctx->rt->current_stack_frame; sf && depth < 40; sf = sf->prev_frame, depth++) {
             JSFunctionBytecode *b = JS_GetFunctionBytecode(sf->cur_func);
             const char *fn, *name;
             int l = -1, c = 0;

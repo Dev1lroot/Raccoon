@@ -369,6 +369,9 @@
     cloneNode(deep) {
       const c = wrap(H.clone(this.__rc_id, !!deep));
       if (deep) cloneTemplateContents(this, c);
+      // Defined custom elements in the copy are upgraded before it is
+      // returned (template contents live in an inert document: not those).
+      if (CE.size && !CLONING_TEMPLATE) ceUpgradeTree(c);
       return c;
     }
     isEqualNode(o) { return !!o && this.nodeType === o.nodeType && (this.outerHTML || this.textContent) === (o.outerHTML || o.textContent); }
@@ -603,7 +606,26 @@
   // The wrapper being upgraded: scripts may already hold it, so it keeps
   // its identity (only its prototype changes), as in browsers.
   let UPGRADE_OBJ = null;
+  // Template contents are copied without upgrading what is in them.
+  let CLONING_TEMPLATE = 0;
   function upgrade(id, def) {
+    const el = upgradeOnly(id, def);
+    // Upgrading reports the observed attributes the element already has.
+    for (const a of def.observed) { const v = H.getAttr(id, a); if (v !== null) ceCall(el, "attributeChangedCallback", a, null, v); }
+    return el;
+  }
+  // Upgrade every defined custom element in a tree, in tree order.
+  function ceUpgradeTree(node) {
+    const ids = node.nodeType === 1 ? [node.__rc_id] : [];
+    if (node.nodeType === 1 || node.nodeType === 11) ids.push(...H.descendantElements(node.__rc_id));
+    for (const id of ids) {
+      const def = CE.get(H.nodeName(id));
+      if (!def) continue;
+      const w = WRAP.get(id);
+      if (!w || !(w instanceof def.C)) upgrade(id, def);
+    }
+  }
+  function upgradeOnly(id, def) {
     UPGRADING = id;
     UPGRADE_OBJ = WRAP.get(id) || null;
     let el;
@@ -785,7 +807,7 @@
     if (!a.length) return;
     const b = dst.querySelectorAll("template");
     for (let i = 0; i < a.length && i < b.length; i++) {
-      if (TEMPLATE_CONTENT.has(a[i]) && !a[i].firstChild) TEMPLATE_CONTENT.set(b[i], a[i].content.cloneNode(true));
+      if (TEMPLATE_CONTENT.has(a[i]) && !a[i].firstChild) { CLONING_TEMPLATE++; try { TEMPLATE_CONTENT.set(b[i], a[i].content.cloneNode(true)); } finally { CLONING_TEMPLATE--; } }
     }
   }
   class HTMLTemplateElement extends HTMLElement {
@@ -801,7 +823,7 @@
     }
     cloneNode(deep) {
       const c = wrap(H.clone(this.__rc_id, false));
-      if (deep) TEMPLATE_CONTENT.set(c, this.content.cloneNode(true));
+      if (deep) { CLONING_TEMPLATE++; try { TEMPLATE_CONTENT.set(c, this.content.cloneNode(true)); } finally { CLONING_TEMPLATE--; } }
       return c;
     }
     get innerHTML() {
@@ -2256,7 +2278,6 @@
       // Upgrade elements that already exist.
       for (const id of H.query(0, name, false) || []) {
         const el = upgrade(id, def);
-        for (const a of observed) { const v = H.getAttr(id, a); if (v !== null) ceCall(el, "attributeChangedCallback", a, null, v); }
         ceCall(el, "connectedCallback");
       }
       const w = CE_WAIT.get(name); if (w) { CE_WAIT.delete(name); w.forEach(r => r(C)); }
@@ -2268,7 +2289,7 @@
       if (CE.has(name)) return Promise.resolve(CE.get(name).C);
       return new Promise(r => { const l = CE_WAIT.get(name) || []; l.push(r); CE_WAIT.set(name, l); });
     },
-    upgrade(root) { if (root && root.querySelectorAll) for (const el of root.querySelectorAll("*")) void el; },
+    upgrade(root) { if (root && (root.nodeType === 1 || root.nodeType === 11)) ceUpgradeTree(root); },
   };
   function getSelection() { return { rangeCount: 0, isCollapsed: true, type: "None", toString: () => "", removeAllRanges() {}, addRange() {}, getRangeAt() { return null; }, collapse() {}, empty() {} }; }
 

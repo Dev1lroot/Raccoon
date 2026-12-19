@@ -2434,6 +2434,21 @@ impl<'a> StyleEngine<'a> {
         // Normal author rules sit at rank 2, presentational hints at 1,
         // inline styles at 3 (above any selector specificity).
         matched.sort_by(|a, b| a.key.cmp(&b.key));
+        if pseudo.is_none() {
+            if let Some(want) = std::env::var_os("RACCOON_STYLE_WHY") {
+                if want.to_str() == Some(el.name.as_str()) {
+                    for &ri in cand.iter() {
+                        let r = &self.cascade.rules[ri];
+                        if r.selector.pseudo_element.is_none() && matcher.matches(&r.selector, id) {
+                            let decls = &self.cascade.decl_blocks[r.block];
+                            for d in decls.iter().filter(|d| d.name == "display" || d.name == "visibility") {
+                                eprintln!("raccoon[style-why] <{}> {} {{ {}: {:?} }} spec={} order={}", el.name, r.selector.source, d.name, d.value, r.selector.specificity, r.order);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let mut s = ComputedStyle::inherit_from(parent);
 

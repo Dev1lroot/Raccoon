@@ -1831,6 +1831,15 @@ impl Content {
             js.timeouts += 1;
             eprintln!("raccoon: tab {}: a script ran longer than {}s and was stopped", self.tab, self.settings.js_time_limit_s);
         }
+        // A collection may free enough: the page caught the error and goes on.
+        let oom = oom && {
+            js.rt.run_gc();
+            let used = js.rt.memory_usage().malloc_size.max(0) as u64;
+            let limit = self.settings.js_memory_mb as u64 * 1024 * 1024;
+            let still = used > limit / 8 * 7;
+            eprintln!("raccoon: tab {}: script memory limit reached; {} MB in use after a collection", self.tab, used >> 20);
+            still
+        };
         let stop = if oom {
             Some(format!("used more than the {} MB memory limit", self.settings.js_memory_mb))
         } else if js.timeouts >= MAX_TIMEOUTS {

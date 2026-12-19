@@ -2167,7 +2167,7 @@
       return uaMouse(/^pointer/.test(type) ? PointerEvent : MouseEvent, t, type, x, y, extra);
     }
     if (/^pointer/.test(type)) ev = new PointerEvent(type, init);
-    else if (/^key/.test(type)) ev = new KeyboardEvent(type, init);
+    else if (/^key/.test(type)) { ev = new KeyboardEvent(type, init); if (type === "keydown") setTimeout(selAfterInput, 0); }
     else if (/^(focus|blur)/.test(type)) ev = new FocusEvent(type, init);
     else if (type === "input" || type === "beforeinput") ev = new InputEvent(type, Object.assign({ inputType: "insertText" }, init));
     else ev = new Event(type, init);
@@ -3075,6 +3075,22 @@
   function selAfterInput() {
     const key = natSel().join(",");
     if (key !== SEL.seenKey) { SEL.seenKey = key; selRefresh(); G.document.dispatchEvent(new Event("selectionchange")); }
+    fieldSelAfterInput();
+  }
+  // A text field's selection changed by the user: selectionchange at the
+  // field (bubbling, as in Firefox and Chrome) and select when text is
+  // selected.
+  const FIELD_SEEN = { el: null, key: "" };
+  function fieldSelAfterInput() {
+    const el = G.document.activeElement;
+    if (!el || !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) { FIELD_SEEN.el = null; return; }
+    const s = H.fieldSel(el.__rc_id), key = s.join(",");
+    if (FIELD_SEEN.el === el && FIELD_SEEN.key === key) return;
+    const first = FIELD_SEEN.el !== el;
+    FIELD_SEEN.el = el; FIELD_SEEN.key = key;
+    if (first && s[0] === s[1]) return;
+    el.dispatchEvent(new Event("selectionchange", { bubbles: true }));
+    if (s[0] !== s[1]) el.dispatchEvent(new Event("select", { bubbles: true }));
   }
   class Selection {
     constructor() { throw new TypeError("Illegal constructor."); }

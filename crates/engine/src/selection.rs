@@ -153,10 +153,11 @@ pub fn spans(runs: &[Run], sel: &Selection) -> Vec<(usize, f32, f32)> {
         let c0 = if i == s.0 { s.1 } else { 0 };
         let c1 = if i == e.0 { e.1 } else { r.chars() };
         let mut x1 = r.x_of(c1);
-        // Cover the space to the next word on the same line.
+        // Cover the space to the next word on the same line (not a wider
+        // gap: text left out of the selection, user-select: none, lies there).
         if i != e.0 {
             if let Some(n) = runs.get(i + 1) {
-                if n.line == r.line && n.x > x1 {
+                if n.line == r.line && n.x > x1 && n.x - x1 <= r.line.h * 0.75 {
                     x1 = n.x;
                 }
             }

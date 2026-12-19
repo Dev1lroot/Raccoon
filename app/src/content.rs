@@ -66,10 +66,30 @@ pub struct Mods {
 }
 
 /// Clipboard / selection commands (Ctrl+A/C/X/V) sent to the page.
+/// The word (letters, digits, `_`) at char offset `off`, or the single
+/// other character there: what a double-click selects.
+fn word_at(v: &[char], off: usize) -> (usize, usize) {
+    let alnum = |c: char| c.is_alphanumeric() || c == '_';
+    let off = off.min(v.len());
+    let (mut s, mut e) = (off, off);
+    if v.get(off).map_or(false, |&c| alnum(c)) || (off > 0 && alnum(v[off - 1])) {
+        while s > 0 && alnum(v[s - 1]) {
+            s -= 1;
+        }
+        while e < v.len() && alnum(v[e]) {
+            e += 1;
+        }
+    } else if off < v.len() {
+        e = off + 1;
+    }
+    (s, e)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Drag {
-    /// Selecting in a text field.
-    Field(NodeId),
+    /// Selecting in a text field: clicks (1 chars, 2 words, 3 all) and
+    /// the range the press selected, which a word drag keeps.
+    Field(NodeId, u32, usize, usize),
     /// Selecting page text.
     Page,
 }
@@ -2273,26 +2293,12 @@ impl Content {
             let (a, f) = match count {
                 1 if mods.shift => (d.field_sel(n).0, off),
                 1 => (off, off),
-                2 => {
-                    let alnum = |c: char| c.is_alphanumeric() || c == '_';
-                    let (mut s, mut e) = (off, off);
-                    if v.get(off).map_or(false, |&c| alnum(c)) || (off > 0 && alnum(v[off - 1])) {
-                        while s > 0 && alnum(v[s - 1]) {
-                            s -= 1;
-                        }
-                        while e < v.len() && alnum(v[e]) {
-                            e += 1;
-                        }
-                    } else if off < v.len() {
-                        e = off + 1;
-                    }
-                    (s, e)
-                }
+                2 => word_at(&v, off),
                 _ => (0, v.len()),
             };
             d.set_field_sel(n, a, f);
             drop(d);
-            self.drag = Some(Drag::Field(n));
+            self.drag = Some(Drag::Field(n, count.min(3), a.min(f), a.max(f)));
             self.need_frame = true;
             return;
         }
@@ -2361,14 +2367,24 @@ impl Content {
         let Some(doc) = self.doc.clone() else { return };
         let mut d = doc.borrow_mut();
         match drag {
-            Drag::Field(n) => {
+            Drag::Field(n, count, s0, e0) => {
                 if d.focus != Some(n) {
                     return;
                 }
                 let off = d.field_offset_at(n, x, y);
-                let (a, f) = d.field_sel(n);
-                if f != off {
-                    d.set_field_sel(n, a, off);
+                let (a, f) = match count {
+                    1 => (d.field_sel(n).0, off),
+                    // Whole words: the pressed word stays selected and the
+                    // far end snaps to word edges.
+                    2 => {
+                        let v: Vec<char> = field_value(&d, n).chars().collect();
+                        let (ws, we) = word_at(&v, off);
+                        if ws < s0 { (e0, ws) } else { (s0, we.max(e0)) }
+                    }
+                    _ => (s0, e0),
+                };
+                if d.field_sel(n) != (a, f) {
+                    d.set_field_sel(n, a, f);
                     self.need_frame = true;
                 }
             }
@@ -2388,7 +2404,7 @@ impl Content {
     /// click must not also activate (follow a link, refocus).
     fn end_drag(&mut self) -> bool {
         match self.drag.take() {
-            Some(Drag::Field(_)) => true,
+            Some(Drag::Field(..)) => true,
             Some(Drag::Page) => self.doc.as_ref().map_or(false, |d| !d.borrow().page.selection_text().is_empty()),
             None => false,
         }

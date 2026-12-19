@@ -190,6 +190,8 @@ pub enum Widget {
     SelectArrow,
     /// The dot of a checked radio button.
     RadioDot(Color),
+    /// The tick of a checked checkbox.
+    CheckMark(Color),
     /// `<progress>`/`<meter>`: filled fraction (None: indeterminate).
     Bar { frac: Option<f32>, color: Color },
     /// `<input type=range>`: thumb position.
@@ -248,6 +250,9 @@ pub struct LayoutBox {
     /// Form controls: their baseline is their text's, even though they
     /// clip it (overflow would otherwise put it at the bottom edge).
     pub text_baseline: bool,
+    /// Baseline this far above the border box bottom (native checkboxes
+    /// and radios, as in Firefox).
+    pub baseline_from_bottom: Option<f32>,
     /// `<input type=number>`: up/down arrows in the right padding.
     pub spinner: bool,
     /// A native icon drawn in a control's right padding / corner.
@@ -306,6 +311,7 @@ impl LayoutBox {
             widget: None,
             center_v: false,
             text_baseline: false,
+            baseline_from_bottom: None,
             spinner: false,
             icon: ControlIcon::None,
             node,
@@ -1054,6 +1060,12 @@ impl LayoutBox {
                 let mb = child.margin_box();
                 let base = if child.is_replaced() || (child.style.overflow != Overflow::Visible && !child.text_baseline) {
                     mb.h
+                } else if let Some(o) = child.baseline_from_bottom {
+                    child.border_box().bottom() - o - mb.y
+                } else if matches!(child.widget, Some(Widget::ListBox { .. })) {
+                    // A list box: the last row it shows.
+                    let pb = child.padding_box();
+                    child.lines.iter().rev().find(|l| l.rect.bottom() <= pb.bottom() + 0.5).map_or(mb.h, |l| l.baseline - mb.y)
                 } else {
                     child.last_baseline.map(|b| b - mb.y).unwrap_or(mb.h)
                 };
@@ -1233,7 +1245,7 @@ impl LayoutBox {
                         let shift = match tsd.style.vertical_align {
                             VerticalAlign::Sub => tsd.style.font_size * 0.3,
                             VerticalAlign::Super => -tsd.style.font_size * 0.45,
-                            _ => 0.0,
+                            v => -v.raise(),
                         };
                         max_a = max_a.max(aa - shift);
                         max_d = max_d.max(dd + shift);
@@ -1282,7 +1294,7 @@ impl LayoutBox {
                                 top_aligned.push(placed.len());
                                 (0.0, 0.0)
                             }
-                            _ => (base, bh - base),
+                            v => (base + v.raise(), bh - base - v.raise()),
                         };
                         max_a = max_a.max(aa);
                         max_d = max_d.max(dd);

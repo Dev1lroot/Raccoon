@@ -239,6 +239,9 @@ impl<'a> Builder<'a> {
             if name == "input" {
                 let ty = self.doc.element(node).and_then(|e| e.attr("type")).unwrap_or("").to_ascii_lowercase();
                 b.center_v = matches!(ty.as_str(), "submit" | "button" | "reset" | "file" | "color");
+                if matches!(ty.as_str(), "checkbox" | "radio") {
+                    b.baseline_from_bottom = Some(1.0);
+                }
             }
             return b;
         }
@@ -821,13 +824,7 @@ impl<'a> Builder<'a> {
                         if ty == "checkbox" {
                             s2.background_color = accent;
                             s2.border_color = [Some(accent); 4];
-                            text = "✓".into();
-                            s2.color = Color::WHITE;
-                            let inner = s2.height.filter(|h| !h.has_pct()).map_or(13.0, |h| h.px - s2.border_width[0] - s2.border_width[2]).max(1.0);
-                            s2.font_size = (inner * 0.95).max(8.0);
-                            s2.font_weight = 700;
-                            s2.line_height = LineHeight::Px(inner);
-                            s2.text_align = TextAlign::Center;
+                            b.widget = Some(Widget::CheckMark(Color::WHITE));
                         } else {
                             s2.border_color = [Some(accent); 4];
                             b.widget = Some(Widget::RadioDot(accent));

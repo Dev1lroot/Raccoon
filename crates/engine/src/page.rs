@@ -1486,6 +1486,10 @@ fn inline_svgs(doc: &Document, styles: &Styles) -> HashMap<NodeId, String> {
             continue; // nested svgs are part of this one
         }
         stack.extend(doc.node(n).children.iter().copied());
+        // SVGs inside shadow trees (web components) render too.
+        if let Some(sr) = doc.shadow_root(n) {
+            stack.push(sr);
+        }
     }
     out
 }

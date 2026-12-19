@@ -537,6 +537,8 @@ impl<'a> Painter<'a> {
         if w.iter().all(|x| *x <= 0.0) {
             return;
         }
+        // Native form control frames are drawn 1px wide at the outer edge.
+        let w: [f32; 4] = std::array::from_fn(|i| if s.border_style[i] == BorderStyle::Native { w[i].min(1.0) } else { w[i] });
         let colors: Vec<Color> = (0..4)
             .map(|i| {
                 let c = s.border_color[i].unwrap_or(s.color);
@@ -996,6 +998,16 @@ impl<'a> Painter<'a> {
                 let c = b.style.color.with_alpha_mul(opacity);
                 self.stroke(cx - 4.0, cy - 2.5, cx, cy + 1.5, 1.5, c);
                 self.stroke(cx, cy + 1.5, cx + 4.0, cy - 2.5, 1.5, c);
+            }
+            Widget::CheckMark(c) => {
+                // A tick scaled to the box.
+                let bb = b.border_box();
+                let u = bb.w.min(bb.h) / 13.0;
+                let (x, y) = (bb.x, bb.y);
+                let c = c.with_alpha_mul(opacity);
+                let t = (1.6 * u).max(1.2);
+                self.stroke(x + 3.2 * u, y + 6.6 * u, x + 5.4 * u, y + 9.0 * u, t, c);
+                self.stroke(x + 5.4 * u, y + 9.0 * u, x + 9.9 * u, y + 3.9 * u, t, c);
             }
             Widget::RadioDot(c) => {
                 let bb = b.border_box();

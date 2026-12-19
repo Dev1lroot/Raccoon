@@ -3536,6 +3536,10 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
     match prop {
         "display" => kebab(&format!("{:?}", s.display)),
         "position" => kebab(&format!("{:?}", s.position)),
+        "vertical-align" => match s.vertical_align {
+            raccoon_engine::style::VerticalAlign::Length(v) => format!("{}px", v as f32 / 64.0),
+            v => kebab(&format!("{v:?}")),
+        },
         "float" => kebab(&format!("{:?}", s.float)),
         "visibility" => (if s.visibility_hidden { "hidden" } else { "visible" }).into(),
         "opacity" => format!("{}", s.opacity),

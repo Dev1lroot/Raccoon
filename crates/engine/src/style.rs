@@ -117,6 +117,9 @@ pub enum BorderStyle {
     Ridge,
     Inset,
     Outset,
+    /// The UA style of unstyled form controls: laid out like a 2px border
+    /// (as in other browsers) but drawn as a thin native frame.
+    Native,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +177,19 @@ pub enum VerticalAlign {
     TextBottom,
     Sub,
     Super,
+    /// A length or percentage (of the line height): raise by this many
+    /// 1/64 px (negative lowers).
+    Length(i32),
+}
+
+impl VerticalAlign {
+    /// How far up a `Length` value raises the box, in px.
+    pub fn raise(self) -> f32 {
+        match self {
+            VerticalAlign::Length(v) => v as f32 / 64.0,
+            _ => 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1824,6 +1840,7 @@ fn parse_border_style(s: &str) -> Option<BorderStyle> {
         "ridge" => BorderStyle::Ridge,
         "inset" => BorderStyle::Inset,
         "outset" => BorderStyle::Outset,
+        "-raccoon-native" => BorderStyle::Native,
         _ => return None,
     })
 }
@@ -2587,7 +2604,21 @@ impl<'a> Applier<'a> {
                     "text-bottom" => VerticalAlign::TextBottom,
                     "sub" => VerticalAlign::Sub,
                     "super" => VerticalAlign::Super,
-                    _ => VerticalAlign::Baseline,
+                    "baseline" => VerticalAlign::Baseline,
+                    _ => {
+                        let lctx = self.lctx(s);
+                        match crate::values::parse_len(first, &lctx) {
+                            Some(l) => {
+                                let lh = match s.line_height {
+                                    LineHeight::Px(p) => p,
+                                    LineHeight::Number(n) => n * s.font_size,
+                                    _ => s.font_size * 1.2,
+                                };
+                                VerticalAlign::Length(((l.px + l.pct / 100.0 * lh) * 64.0).round() as i32)
+                            }
+                            None => return,
+                        }
+                    }
                 }
             }
             "list-style-type" => {

@@ -8458,7 +8458,12 @@ static bool js_is_internal_code(JSContext *ctx, JSFunctionBytecode *b)
 
     if (!b || b->filename == JS_ATOM_NULL)
         return false;
-    return !strcmp(JS_AtomGetStr(ctx, buf, sizeof(buf), b->filename), "eval_script");
+    const char *f = JS_AtomGetStr(ctx, buf, sizeof(buf), b->filename);
+    size_t n = strlen(f);
+    /* also code the browser builds with new Function (media.js), but not
+       page code it evaluates for the page (setTimeout strings) */
+    return !strcmp(f, "eval_script") ||
+           (!strncmp(f, "eval_script line ", 17) && n > 11 && !strcmp(f + n - 11, " > Function"));
 }
 
 /* Raccoon: Firefox gives every error own fileName, lineNumber and
@@ -8816,6 +8821,22 @@ static void js_debug_throw_log(JSContext *ctx, JSErrorEnum error_num,
                 "TypeError", "URIError", "InternalError", "AggregateError", "SuppressedError", "Error" };
             fprintf(stderr, "raccoon[qjs-throw]: %s: %s at %s:%d:%d\n",
                     (unsigned)error_num < countof(names) ? names[error_num] : "Error", msg, fn, line, col);
+            if (getenv("RACCOON_QJS_THROW_STACK")) {
+                JSStackFrame *f;
+                int depth = 0;
+                for (f = ctx->rt->current_stack_frame; f && depth < 40; f = f->prev_frame, depth++) {
+                    JSFunctionBytecode *fb = JS_GetFunctionBytecode(f->cur_func);
+                    const char *nm = get_func_name(ctx, f->cur_func);
+                    const char *ff = fb && fb->filename ? JS_AtomToCString(ctx, fb->filename) : NULL;
+                    int l2 = -1, c2 = 0;
+                    if (fb && f->cur_pc)
+                        l2 = find_line_num(ctx, fb, f->cur_pc - fb->byte_code_buf - 1, &c2);
+                    fprintf(stderr, "    #%d %s @ %s:%d:%d\n", depth, nm ? nm : "?",
+                            ff ? ff : (fb ? "?" : "[native]"), l2, c2);
+                    JS_FreeCString(ctx, nm);
+                    JS_FreeCString(ctx, ff);
+                }
+            }
         }
         JS_FreeCString(ctx, fn);
         break;
@@ -9956,6 +9977,19 @@ static void js_free_prop_enum(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
 
 /* return < 0 in case if exception, 0 if OK. ptab and its atoms must
    be freed by the user. */
+/* Raccoon: properties the browser's own JavaScript keeps on page-visible
+   objects ("__rc_id" on DOM wrappers and the like) are left out of every
+   own-key listing, so pages see the objects as Firefox's. */
+static inline bool js_atom_is_hidden(JSContext *ctx, JSAtom atom)
+{
+    JSString *p;
+    if (__JS_AtomIsTaggedInt(atom) || atom < JS_ATOM_END)
+        return false;
+    p = ctx->rt->atom_array[atom];
+    return p->len > 5 && !p->is_wide_char && p->atom_type == JS_ATOM_TYPE_STRING &&
+           !memcmp(str8(p), "__rc_", 5);
+}
+
 static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                                                       JSPropertyEnum **ptab,
                                                       uint32_t *plen,
@@ -9990,7 +10024,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
             is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
             kind = JS_AtomGetKind(ctx, atom);
             if ((!(flags & JS_GPN_ENUM_ONLY) || is_enumerable) &&
-                ((flags >> kind) & 1) != 0) {
+                ((flags >> kind) & 1) != 0 && !js_atom_is_hidden(ctx, atom)) {
                 /* need to raise an exception in case of the module
                    name space (implicit GetOwnProperty) */
                 if (unlikely((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) &&
@@ -10077,7 +10111,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
             is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
             kind = JS_AtomGetKind(ctx, atom);
             if ((!(flags & JS_GPN_ENUM_ONLY) || is_enumerable) &&
-                ((flags >> kind) & 1) != 0) {
+                ((flags >> kind) & 1) != 0 && !js_atom_is_hidden(ctx, atom)) {
                 if (JS_AtomIsArrayIndex(ctx, &num_key, atom)) {
                     j = num_index++;
                     num_sorted = false;

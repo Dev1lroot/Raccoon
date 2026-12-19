@@ -30,10 +30,10 @@ function settle(s, ok, err) {
 }
 
 class TimeRanges {
-  constructor(flat) { this._r = flat || []; }
-  get length() { return this._r.length >> 1; }
-  start(i) { if (!(i >= 0 && i < this.length)) throw new DOMException("Index out of range", "IndexSizeError"); return this._r[2 * i]; }
-  end(i) { if (!(i >= 0 && i < this.length)) throw new DOMException("Index out of range", "IndexSizeError"); return this._r[2 * i + 1]; }
+  constructor(flat) { this.__rc_r = flat || []; }
+  get length() { return this.__rc_r.length >> 1; }
+  start(i) { if (!(i >= 0 && i < this.length)) throw new DOMException("Index out of range", "IndexSizeError"); return this.__rc_r[2 * i]; }
+  end(i) { if (!(i >= 0 && i < this.length)) throw new DOMException("Index out of range", "IndexSizeError"); return this.__rc_r[2 * i + 1]; }
 }
 
 class MediaError {
@@ -45,44 +45,44 @@ class MediaError {
 // Media Source Extensions
 // ---------------------------------------------------------------------------
 class SourceBufferList extends EventTarget {
-  constructor() { super(); this._l = []; this.onaddsourcebuffer = null; this.onremovesourcebuffer = null; }
-  get length() { return this._l.length; }
-  _add(sb) { this[this._l.length] = sb; this._l.push(sb); later(() => fire(this, "addsourcebuffer")); }
-  _remove(sb) {
-    const i = this._l.indexOf(sb);
+  constructor() { super(); this.__rc_l = []; this.onaddsourcebuffer = null; this.onremovesourcebuffer = null; }
+  get length() { return this.__rc_l.length; }
+  __rc_add(sb) { this[this.__rc_l.length] = sb; this.__rc_l.push(sb); later(() => fire(this, "addsourcebuffer")); }
+  __rc_remove(sb) {
+    const i = this.__rc_l.indexOf(sb);
     if (i < 0) return false;
-    this._l.splice(i, 1);
-    for (let k = 0; k <= this._l.length; k++) { if (k < this._l.length) this[k] = this._l[k]; else delete this[k]; }
+    this.__rc_l.splice(i, 1);
+    for (let k = 0; k <= this.__rc_l.length; k++) { if (k < this.__rc_l.length) this[k] = this.__rc_l[k]; else delete this[k]; }
     later(() => fire(this, "removesourcebuffer"));
     return true;
   }
-  [Symbol.iterator]() { return this._l[Symbol.iterator](); }
+  [Symbol.iterator]() { return this.__rc_l[Symbol.iterator](); }
 }
 
 class SourceBuffer extends EventTarget {
   constructor(ms, idx, type) {
     super();
-    this._ms = ms; this._idx = idx; this._type = type; this._offset = 0;
+    this.__rc_ms = ms; this.__rc_idx = idx; this.__rc_type = type; this.__rc_offset = 0;
     this.updating = false; this.mode = "segments";
     this.appendWindowStart = 0; this.appendWindowEnd = Infinity;
     this.onupdatestart = this.onupdate = this.onupdateend = this.onerror = this.onabort = null;
   }
-  _check() {
-    if (!this._ms._pid || !this._ms.sourceBuffers._l.includes(this)) throw new DOMException("This SourceBuffer has been removed", "InvalidStateError");
+  __rc_check() {
+    if (!this.__rc_ms.__rc_pid || !this.__rc_ms.sourceBuffers.__rc_l.includes(this)) throw new DOMException("This SourceBuffer has been removed", "InvalidStateError");
     if (this.updating) throw new DOMException("This SourceBuffer is still processing", "InvalidStateError");
   }
-  get timestampOffset() { return this._offset; }
-  set timestampOffset(v) { this._check(); this._offset = +v || 0; H.mediaOffset(this._ms._pid, this._idx, this._offset); }
-  get buffered() { return new TimeRanges(this._ms._pid ? H.mediaBuffered(this._ms._pid, this._idx) : []); }
+  get timestampOffset() { return this.__rc_offset; }
+  set timestampOffset(v) { this.__rc_check(); this.__rc_offset = +v || 0; H.mediaOffset(this.__rc_ms.__rc_pid, this.__rc_idx, this.__rc_offset); }
+  get buffered() { return new TimeRanges(this.__rc_ms.__rc_pid ? H.mediaBuffered(this.__rc_ms.__rc_pid, this.__rc_idx) : []); }
   appendBuffer(data) {
-    this._check();
+    this.__rc_check();
     let u8 = null;
     if (data instanceof ArrayBuffer) u8 = new Uint8Array(data);
     else if (ArrayBuffer.isView(data)) u8 = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     if (!u8) throw new TypeError("appendBuffer: argument is not an ArrayBuffer or ArrayBufferView");
-    const ms = this._ms;
-    if (ms._state === "ended") { ms._state = "open"; later(() => fire(ms, "sourceopen")); }
-    const r = H.mediaAppend(ms._pid, this._idx, u8);
+    const ms = this.__rc_ms;
+    if (ms.__rc_state === "ended") { ms.__rc_state = "open"; later(() => fire(ms, "sourceopen")); }
+    const r = H.mediaAppend(ms.__rc_pid, this.__rc_idx, u8);
     if (r === "quota") throw new DOMException("The SourceBuffer is full", "QuotaExceededError");
     this.updating = true;
     later(() => {
@@ -91,7 +91,7 @@ class SourceBuffer extends EventTarget {
       if (r) {
         fire(this, "error");
         fire(this, "updateend");
-        if (ms._state === "open") ms.endOfStream("decode");
+        if (ms.__rc_state === "open") ms.endOfStream("decode");
       } else {
         fire(this, "update");
         fire(this, "updateend");
@@ -100,72 +100,72 @@ class SourceBuffer extends EventTarget {
   }
   appendBufferAsync(data) { return new Promise((res, rej) => { try { this.appendBuffer(data); this.addEventListener("updateend", () => res(), { once: true }); } catch (e) { rej(e); } }); }
   remove(start, end) {
-    this._check();
+    this.__rc_check();
     if (!(start >= 0) || !(end > start)) throw new TypeError("remove: invalid range");
-    H.mediaRemove(this._ms._pid, this._idx, +start, +end);
+    H.mediaRemove(this.__rc_ms.__rc_pid, this.__rc_idx, +start, +end);
     this.updating = true;
     later(() => { fire(this, "updatestart"); this.updating = false; fire(this, "update"); fire(this, "updateend"); });
   }
   abort() {
-    if (!this._ms._pid) throw new DOMException("removed", "InvalidStateError");
-    H.mediaAbort(this._ms._pid, this._idx);
+    if (!this.__rc_ms.__rc_pid) throw new DOMException("removed", "InvalidStateError");
+    H.mediaAbort(this.__rc_ms.__rc_pid, this.__rc_idx);
     if (this.updating) { this.updating = false; fire(this, "abort"); fire(this, "updateend"); }
   }
   changeType(type) {
     if (!MediaSource.isTypeSupported(type)) throw new DOMException("Unsupported type " + type, "NotSupportedError");
-    this._check();
-    this._type = String(type);
+    this.__rc_check();
+    this.__rc_type = String(type);
   }
 }
 
 class MediaSource extends EventTarget {
   constructor() {
     super();
-    this._state = "closed"; this._pid = 0; this._el = null; this._dur = NaN;
+    this.__rc_state = "closed"; this.__rc_pid = 0; this.__rc_el = null; this.__rc_dur = NaN;
     this.sourceBuffers = new SourceBufferList();
     this.activeSourceBuffers = this.sourceBuffers;
     this.onsourceopen = this.onsourceended = this.onsourceclose = null;
   }
-  get readyState() { return this._state; }
-  get duration() { return this._state === "closed" ? NaN : H.mediaDuration(this._pid); }
+  get readyState() { return this.__rc_state; }
+  get duration() { return this.__rc_state === "closed" ? NaN : H.mediaDuration(this.__rc_pid); }
   set duration(v) {
     v = Number(v);
     if (isNaN(v) || v < 0) throw new TypeError("Invalid duration");
-    if (this._state !== "open") throw new DOMException("The MediaSource is not open", "InvalidStateError");
-    if (this.sourceBuffers._l.some(b => b.updating)) throw new DOMException("A SourceBuffer is updating", "InvalidStateError");
-    H.mediaSetDuration(this._pid, v);
+    if (this.__rc_state !== "open") throw new DOMException("The MediaSource is not open", "InvalidStateError");
+    if (this.sourceBuffers.__rc_l.some(b => b.updating)) throw new DOMException("A SourceBuffer is updating", "InvalidStateError");
+    H.mediaSetDuration(this.__rc_pid, v);
   }
   addSourceBuffer(type) {
     type = String(type);
     if (!MediaSource.isTypeSupported(type)) throw new DOMException("Unsupported type " + type, "NotSupportedError");
-    if (this._state !== "open") throw new DOMException("The MediaSource is not open", "InvalidStateError");
-    const idx = H.mediaAddSource(this._pid, type);
+    if (this.__rc_state !== "open") throw new DOMException("The MediaSource is not open", "InvalidStateError");
+    const idx = H.mediaAddSource(this.__rc_pid, type);
     if (idx < 0) throw new DOMException("Too many SourceBuffers", "QuotaExceededError");
     const sb = new SourceBuffer(this, idx, type);
-    this.sourceBuffers._add(sb);
+    this.sourceBuffers.__rc_add(sb);
     return sb;
   }
   removeSourceBuffer(sb) {
-    if (!this.sourceBuffers._remove(sb)) throw new DOMException("Not a SourceBuffer of this MediaSource", "NotFoundError");
+    if (!this.sourceBuffers.__rc_remove(sb)) throw new DOMException("Not a SourceBuffer of this MediaSource", "NotFoundError");
     if (sb.updating) { sb.updating = false; later(() => { fire(sb, "abort"); fire(sb, "updateend"); }); }
   }
   endOfStream(err) {
-    if (this._state !== "open") throw new DOMException("The MediaSource is not open", "InvalidStateError");
-    if (this.sourceBuffers._l.some(b => b.updating)) throw new DOMException("A SourceBuffer is updating", "InvalidStateError");
-    this._state = "ended";
-    if (!err) H.mediaEos(this._pid);
-    else if (this._el) mediaFailed(this._el, err === "network" ? 2 : 3, "endOfStream(" + err + ")");
+    if (this.__rc_state !== "open") throw new DOMException("The MediaSource is not open", "InvalidStateError");
+    if (this.sourceBuffers.__rc_l.some(b => b.updating)) throw new DOMException("A SourceBuffer is updating", "InvalidStateError");
+    this.__rc_state = "ended";
+    if (!err) H.mediaEos(this.__rc_pid);
+    else if (this.__rc_el) mediaFailed(this.__rc_el, err === "network" ? 2 : 3, "endOfStream(" + err + ")");
     later(() => fire(this, "sourceended"));
   }
   setLiveSeekableRange() {}
   clearLiveSeekableRange() {}
   static isTypeSupported(t) { return H.mediaSupports(String(t), true) !== ""; }
   static get canConstructInDedicatedWorker() { return false; }
-  _attach(el, pid) { this._el = el; this._pid = pid; this._state = "open"; later(() => fire(this, "sourceopen")); }
-  _detach() {
-    if (this._state === "closed") return;
-    this._state = "closed"; this._pid = 0; this._el = null;
-    for (const sb of this.sourceBuffers._l.slice()) this.sourceBuffers._remove(sb);
+  __rc_attach(el, pid) { this.__rc_el = el; this.__rc_pid = pid; this.__rc_state = "open"; later(() => fire(this, "sourceopen")); }
+  __rc_detach() {
+    if (this.__rc_state === "closed") return;
+    this.__rc_state = "closed"; this.__rc_pid = 0; this.__rc_el = null;
+    for (const sb of this.sourceBuffers.__rc_l.slice()) this.sourceBuffers.__rc_remove(sb);
     later(() => fire(this, "sourceclose"));
   }
 }
@@ -185,7 +185,7 @@ function teardown(el) {
   const s = st(el);
   if (s.pid) H.mediaDestroy(s.pid);
   s.pid = 0;
-  if (s.ms) s.ms._detach();
+  if (s.ms) s.ms.__rc_detach();
   s.ms = null;
 }
 
@@ -225,18 +225,18 @@ function loadElement(el) {
     s.currentSrc = src.url;
   }
   if (ms) {
-    if (ms._state !== "closed") { mediaFailed(el, 4, "MediaSource already attached"); return; }
-    s.pid = H.mediaCreate(el._id, "");
+    if (ms.__rc_state !== "closed") { mediaFailed(el, 4, "MediaSource already attached"); return; }
+    s.pid = H.mediaCreate(el.__rc_id, "");
     s.ms = ms;
-    ms._attach(el, s.pid);
+    ms.__rc_attach(el, s.pid);
   } else if (blob) {
-    s.pid = H.mediaCreate(el._id, "");
+    s.pid = H.mediaCreate(el.__rc_id, "");
     const i = H.mediaAddSource(s.pid, "file");
-    const r = H.mediaAppend(s.pid, i, blob._b);
+    const r = H.mediaAppend(s.pid, i, blob.__rc_b);
     H.mediaEos(s.pid);
     if (r) { mediaFailed(el, 4, r); return; }
   } else if (url && /^https?:/.test(url)) {
-    s.pid = H.mediaCreate(el._id, url);
+    s.pid = H.mediaCreate(el.__rc_id, url);
   } else {
     mediaFailed(el, 4, "Unsupported source");
     return;
@@ -249,7 +249,7 @@ function loadElement(el) {
 }
 
 // Called by the browser about every 100 ms per player.
-G.__rcMediaTick = function (pid, node, events, info) {
+H.hookMediaTick = function (pid, node, events, info) {
   const [time, ready, paused_, seeking_, ended_, duration, w, h] = info;
   const paused = !!paused_, seeking = !!seeking_, ended = !!ended_;
   const el = wrap(node);
@@ -378,10 +378,10 @@ const MEMBERS = {
     const s = st(this);
     if (!s.textTracks) {
       const l = new EventTarget();
-      l._l = [];
-      Object.defineProperty(l, "length", { get() { return this._l.length; } });
-      l.getTrackById = id => l._l.find(t => t.id === id) || null;
-      l[Symbol.iterator] = () => l._l[Symbol.iterator]();
+      l.__rc_l = [];
+      Object.defineProperty(l, "length", { get() { return this.__rc_l.length; } });
+      l.getTrackById = id => l.__rc_l.find(t => t.id === id) || null;
+      l[Symbol.iterator] = () => l.__rc_l[Symbol.iterator]();
       l.onaddtrack = l.onremovetrack = l.onchange = null;
       s.textTracks = l;
     }
@@ -393,8 +393,8 @@ const MEMBERS = {
     t.addCue = c => { t.cues.push(c); };
     t.removeCue = c => { const i = t.cues.indexOf(c); if (i >= 0) t.cues.splice(i, 1); };
     const l = this.textTracks;
-    l[l._l.length] = t;
-    l._l.push(t);
+    l[l.__rc_l.length] = t;
+    l.__rc_l.push(t);
     later(() => fire(l, "addtrack"));
     return t;
   },

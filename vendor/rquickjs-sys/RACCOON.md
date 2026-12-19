@@ -59,3 +59,16 @@ watches environment variables, so edits to the C sources were not rebuilt.
 - Debugging aids: `RACCOON_QJS_THROW_LOG=<substring>` prints every engine
   error raised in matching code; `RACCOON_QJS_EVAL_LOG=<substring>` prints
   the source given to `eval`/`Function` from matching callers.
+
+## Hidden internal properties
+
+Own properties whose name starts with `__rc_` are left out of
+`JS_GetOwnPropertyNamesInternal`, and with it out of `Object.keys`,
+`getOwnPropertyNames`, `Reflect.ownKeys`, `for…in`, JSON and spreading. The
+browser's Web API layer keeps its internal state under such names (the
+node id of a DOM wrapper is `__rc_id`), so page-visible objects list the
+same keys as in Firefox.
+
+Frames of the browser's own code (`eval_script`, and code it builds with
+`new Function`, like the media module) are treated as native code in stack
+traces.

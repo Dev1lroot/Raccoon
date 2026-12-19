@@ -241,6 +241,8 @@ struct Doc {
     timers: HashMap<u32, Timer>,
     next_id: u32,
     raf: bool,
+    /// requestIdleCallback is waiting for the event loop to go idle.
+    idle: bool,
     out: Vec<Update>,
     current_script: Option<NodeId>,
     started_scripts: HashSet<NodeId>,
@@ -311,6 +313,25 @@ impl Doc {
 struct Guard {
     deadline: Cell<Instant>,
     timed_out: Cell<bool>,
+}
+
+thread_local! {
+    /// The page's host object, where the prelude keeps the hooks the
+    /// content thread calls (one sandbox per content thread).
+    static HOOKS: std::cell::RefCell<Option<rquickjs::Persistent<Object<'static>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A hook the prelude installed on the host object.
+fn hook<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Function<'js>> {
+    let host = HOOKS.with(|h| h.borrow().clone()).ok_or(rquickjs::Error::Unknown)?;
+    host.restore(ctx)?.get(name)
+}
+
+impl Drop for Js {
+    fn drop(&mut self) {
+        // The handle must go before the runtime it points into.
+        HOOKS.with(|h| *h.borrow_mut() = None);
+    }
 }
 
 struct Js {
@@ -619,7 +640,7 @@ impl Content {
             return;
         }
         self.call_js(move |ctx| {
-            let Ok(f) = ctx.globals().get::<_, Function>("__rcMediaTick") else { return Ok(()) };
+            let Ok(f) = hook(&ctx, "hookMediaTick") else { return Ok(()) };
             for (id, node, p) in ticks {
                 if p.events.is_empty() {
                     continue; // the page reads the time synchronously
@@ -774,6 +795,9 @@ impl Content {
                 }
                 if d.raf && self.visible {
                     at(self.last_frame + self.settings.render.frame_interval());
+                }
+                if d.idle {
+                    at(Instant::now() + Duration::from_millis(1));
                 }
             }
             at(Instant::now() + Duration::from_secs(1)); // stats
@@ -967,7 +991,7 @@ impl Content {
                     let nodes: Vec<f64> = nodes.into_iter().map(|n| n.0 as f64).collect();
                     if !nodes.is_empty() {
                         self.call_js(move |ctx| {
-                            let f: Function = ctx.globals().get("__rcImageDone")?;
+                            let f: Function = hook(&ctx, "hookImageDone")?;
                             f.call::<_, Value>((nodes, ok))?;
                             Ok(())
                         });
@@ -1072,6 +1096,7 @@ impl Content {
             timers: HashMap::new(),
             next_id: 1,
             raf: false,
+            idle: false,
             out: Vec::new(),
             current_script: None,
             started_scripts: HashSet::new(),
@@ -1207,6 +1232,11 @@ impl Content {
         let session = self.session.clone();
         let r: Result<(), String> = ctx.with(|ctx| {
             install_host(&ctx, doc.clone(), session).map_err(|e| describe_error(&ctx, e))?;
+            // The prelude takes the host object off the global object and
+            // installs its hooks (hookDispatch, hookFireTimer, ...) on it, out
+            // of the page's sight; keep a handle to reach them.
+            let host: Object = ctx.globals().get("__rc").map_err(|e| describe_error(&ctx, e))?;
+            HOOKS.with(|h| *h.borrow_mut() = Some(rquickjs::Persistent::save(&ctx, host)));
             ctx.eval::<(), _>(PRELUDE).map_err(|e| describe_error(&ctx, e))?;
             {
                 // Intl reads the time zone through a tiny host object.
@@ -1216,7 +1246,7 @@ impl Content {
                 ctx.eval::<(), _>(INTL).map_err(|e| describe_error(&ctx, e))?;
                 let _ = ctx.globals().remove("__rcIntlHost");
             }
-            ctx.eval::<(), _>("__rcSealNatives()").map_err(|e| describe_error(&ctx, e))?;
+            hook(&ctx, "hookSealNatives").and_then(|f| f.call::<_, ()>(())).map_err(|e| describe_error(&ctx, e))?;
             // Debugging aid: RACCOON_DEBUG_PRE=<file> runs before page scripts.
             if let Some(code) = std::env::var_os("RACCOON_DEBUG_PRE").and_then(|p| std::fs::read_to_string(p).ok()) {
                 if let Err(e) = ctx.eval::<(), _>(code) {
@@ -1247,6 +1277,10 @@ impl Content {
             }
             Ok(())
         });
+        if r.is_err() {
+            // No sandbox: drop the handle while its runtime still lives.
+            HOOKS.with(|h| *h.borrow_mut() = None);
+        }
         r?;
         Ok(Js { ctx, rt, guard, timeouts: 0 })
     }
@@ -1287,9 +1321,9 @@ impl Content {
                 self.scroll_event_pending = false;
                 self.last_scroll_event = Instant::now();
                 self.call_js(|ctx| {
-                    let f: Function = ctx.globals().get("__rcDispatch")?;
+                    let f: Function = hook(&ctx, "hookDispatch")?;
                     f.call::<_, Value>((0, "scroll", rquickjs::Object::new(ctx.clone())?))?;
-                    let f: Function = ctx.globals().get("__rcDispatch")?;
+                    let f: Function = hook(&ctx, "hookDispatch")?;
                     f.call::<_, Value>((-1, "scroll", rquickjs::Object::new(ctx.clone())?))?;
                     Ok(())
                 });
@@ -1301,11 +1335,12 @@ impl Content {
                     d.borrow_mut().raf = false;
                 }
                 self.call_js(|ctx| {
-                    let f: Function = ctx.globals().get("__rcFrame")?;
+                    let f: Function = hook(&ctx, "hookFrame")?;
                     f.call::<_, ()>(())?;
                     Ok(())
                 });
             }
+            self.run_idle_callbacks();
         } else if self.js.is_none() && !self.dcl_fired {
             self.dcl_fired = true;
         }
@@ -1339,7 +1374,7 @@ impl Content {
                 d.borrow_mut().ready_state = "interactive";
             }
             self.call_js(|ctx| {
-                let f: Function = ctx.globals().get("__rcDispatch")?;
+                let f: Function = hook(&ctx, "hookDispatch")?;
                 let init = Object::new(ctx.clone())?;
                 init.set("bubbles", true)?;
                 f.call::<_, Value>((0, "readystatechange", Object::new(ctx.clone())?))?;
@@ -1377,7 +1412,7 @@ impl Content {
             doc.borrow_mut().ready_state = "complete";
             if self.js.is_some() {
                 self.call_js(|ctx| {
-                    let f: Function = ctx.globals().get("__rcDispatch")?;
+                    let f: Function = hook(&ctx, "hookDispatch")?;
                     f.call::<_, Value>((0, "readystatechange", Object::new(ctx.clone())?))?;
                     f.call::<_, Value>((-1, "load", Object::new(ctx.clone())?))?;
                     f.call::<_, Value>((-1, "pageshow", Object::new(ctx.clone())?))?;
@@ -1408,7 +1443,7 @@ impl Content {
         let node = job.node;
         if job.failed || job.text.is_none() {
             self.call_js(move |ctx| {
-                let f: Function = ctx.globals().get("__rcScriptEvent")?;
+                let f: Function = hook(&ctx, "hookScriptEvent")?;
                 f.call::<_, ()>((node.0, false))?;
                 Ok(())
             });
@@ -1437,7 +1472,7 @@ impl Content {
         doc.borrow_mut().current_script = None;
         if external {
             self.call_js(move |ctx| {
-                let f: Function = ctx.globals().get("__rcScriptEvent")?;
+                let f: Function = hook(&ctx, "hookScriptEvent")?;
                 f.call::<_, ()>((node.0, true))?;
                 Ok(())
             });
@@ -1489,7 +1524,7 @@ impl Content {
                         Err(e) => (0, String::new(), String::new(), FetchBody::Text(String::new()), Some(e)),
                     };
                     self.call_js(move |ctx| {
-                        let f: Function = ctx.globals().get("__rcFetchDone")?;
+                        let f: Function = hook(&ctx, "hookFetchDone")?;
                         let body: Value = match body {
                             FetchBody::Text(t) => t.into_js(ctx)?,
                             FetchBody::Bytes(b) => rquickjs::ArrayBuffer::new(ctx.clone(), b)?.into_value(),
@@ -1501,7 +1536,7 @@ impl Content {
                 Task::Event { target, kind, init } => {
                     self.call_js(move |ctx| {
                         let init: Value = ctx.json_parse(init)?;
-                        let f: Function = ctx.globals().get("__rcDispatch")?;
+                        let f: Function = hook(&ctx, "hookDispatch")?;
                         f.call::<_, Value>((target, kind, init))?;
                         Ok(())
                     });
@@ -1518,7 +1553,7 @@ impl Content {
                         let result = Rc::new(Cell::new(true));
                         let r2 = result.clone();
                         self.call_js(move |ctx| {
-                            let f: Function = ctx.globals().get("__rcDispatch")?;
+                            let f: Function = hook(&ctx, "hookDispatch")?;
                             let p = (cx, cy, button, mods);
                             f.call::<_, Value>((t.0, "pointerdown", mouse_init(ctx, p, 1)?))?;
                             f.call::<_, Value>((t.0, "mousedown", mouse_init(ctx, p, 1)?))?;
@@ -1542,7 +1577,7 @@ impl Content {
                     let a2 = allowed.clone();
                     let k2 = key.clone();
                     self.call_js(move |ctx| {
-                        let f: Function = ctx.globals().get("__rcDispatch")?;
+                        let f: Function = hook(&ctx, "hookDispatch")?;
                         let o = Object::new(ctx.clone())?;
                         o.set("bubbles", true)?;
                         o.set("cancelable", true)?;
@@ -1571,14 +1606,14 @@ impl Content {
                         h.set("state", st.clone())?;
                         let o = Object::new(ctx.clone())?;
                         o.set("state", st)?;
-                        let f: Function = ctx.globals().get("__rcDispatch")?;
+                        let f: Function = hook(&ctx, "hookDispatch")?;
                         f.call::<_, Value>((-1, "popstate", o))?;
                         Ok(())
                     });
                 }
                 Task::HashChange => {
                     self.call_js(|ctx| {
-                        let f: Function = ctx.globals().get("__rcDispatch")?;
+                        let f: Function = hook(&ctx, "hookDispatch")?;
                         f.call::<_, Value>((-1, "hashchange", Object::new(ctx.clone())?))?;
                         Ok(())
                     });
@@ -1614,7 +1649,7 @@ impl Content {
                 }
             }
             self.call_js(move |ctx| {
-                let f: Function = ctx.globals().get("__rcFireTimer")?;
+                let f: Function = hook(&ctx, "hookFireTimer")?;
                 f.call::<_, ()>((id, repeating))?;
                 Ok(())
             });
@@ -1622,6 +1657,44 @@ impl Content {
                 return;
             }
         }
+    }
+
+    /// requestIdleCallback: like Firefox, idle callbacks run only once
+    /// nothing else is waiting (no task queued, no timer due), with a
+    /// deadline of at most 50 ms that ends before the next timer or frame.
+    fn run_idle_callbacks(&mut self) {
+        let Some(doc) = self.doc.clone() else { return };
+        if self.js.is_none() || self.is_frozen() || !self.tasks.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let budget = {
+            let d = doc.borrow();
+            if !d.idle {
+                return;
+            }
+            let mut end = now + Duration::from_millis(50);
+            for t in d.timers.values() {
+                end = end.min(t.due);
+            }
+            if d.raf && self.visible {
+                end = end.min(self.last_frame + self.settings.render.frame_interval());
+            }
+            if end <= now {
+                return;
+            }
+            end - now
+        };
+        doc.borrow_mut().idle = false;
+        let ms = budget.as_secs_f64() * 1000.0;
+        if std::env::var_os("RACCOON_IDLE_LOG").is_some() {
+            eprintln!("raccoon[js tab {}]: idle period {ms:.1} ms at {:.1}s", self.tab, self.load_started.elapsed().as_secs_f64());
+        }
+        self.call_js(move |ctx| {
+            let f: Function = hook(&ctx, "hookIdle")?;
+            f.call::<_, ()>((ms,))?;
+            Ok(())
+        });
     }
 
     /// Run one task in the sandbox: time limit, microtasks, error reporting.
@@ -1835,7 +1908,7 @@ impl Content {
             let ok = Rc::new(Cell::new(true));
             let o2 = ok.clone();
             self.call_js(move |ctx| {
-                let f: Function = ctx.globals().get("__rcDispatch")?;
+                let f: Function = hook(&ctx, "hookDispatch")?;
                 let init = Object::new(ctx.clone())?;
                 init.set("bubbles", true)?;
                 init.set("cancelable", true)?;
@@ -1965,7 +2038,7 @@ impl Content {
         if self.js.is_some() {
             let id = n.map_or(-1, |x| x.0 as i64);
             self.call_js(move |ctx| {
-                let f: Function = ctx.globals().get("__rcFocus")?;
+                let f: Function = hook(&ctx, "hookFocus")?;
                 f.call::<_, ()>((id,))?;
                 Ok(())
             });
@@ -3130,6 +3203,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         d.timers.remove(&id);
     });
     def!("rafRequest", |d| -> () { d.raf = true });
+    def!("idleRequest", |d| -> () { d.idle = true });
 
     // --- network ---------------------------------------------------------
     def!("fetchStart", |d, url: String, method: String, headers: Vec<Vec<String>>, body: Option<Vec<u8>>| -> i64 {

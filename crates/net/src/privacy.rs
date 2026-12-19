@@ -157,7 +157,8 @@ pub fn fingerprint() -> Fingerprint {
             device_pixel_ratio: None,
             hardware_concurrency: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(2).min(8),
             device_memory: 4,
-            timer_resolution_ms: if level() >= Level::Strict { 1.0 } else { 0.1 },
+            // Firefox reduces timer precision to whole milliseconds
+            timer_resolution_ms: 1.0,
             languages: &["en-US", "en"],
         }
     }

@@ -307,7 +307,10 @@
     if (t === 1) {
       const name = H.nodeName(id);
       const def = CE.get(name);
-      if (def) return upgrade(id, def);
+      // A defined element that was never upgraded (parsed into a detached
+      // tree, or into template contents) stays a plain element until it is
+      // connected, as in browsers.
+      if (def && H.connected(id)) return upgrade(id, def);
       const C = H.isSvg(id) ? SVG_ELEMENT_CLASSES[name] || SVGElement : ELEMENT_CLASSES[name] || HTMLElement;
       w = Object.create(C.prototype);
     } else if (t === 3) w = Object.create(Text.prototype);
@@ -371,7 +374,8 @@
       if (deep) cloneTemplateContents(this, c);
       // Defined custom elements in the copy are upgraded before it is
       // returned (template contents live in an inert document: not those).
-      if (CE.size && !CLONING_TEMPLATE) ceUpgradeTree(c);
+      if (CLONING_TEMPLATE || isInert(this)) { if (c.nodeType === 11) INERT.add(c); }
+      else if (CE.size) ceUpgradeTree(c);
       return c;
     }
     isEqualNode(o) { return !!o && this.nodeType === o.nodeType && (this.outerHTML || this.textContent) === (o.outerHTML || o.textContent); }
@@ -608,6 +612,17 @@
   let UPGRADE_OBJ = null;
   // Template contents are copied without upgrading what is in them.
   let CLONING_TEMPLATE = 0;
+  // Fragments that stand for an inert document (template contents and
+  // copies of them): custom elements in them are not upgraded.
+  const INERT = new WeakSet();
+  function isInert(n) { while (n.parentNode) n = n.parentNode; return INERT.has(n); }
+  // importNode copies into this document: defined elements are upgraded.
+  function importInto(n, deep) {
+    const c = wrap(H.clone(n.__rc_id, !!deep));
+    if (deep) cloneTemplateContents(n, c);
+    if (CE.size) ceUpgradeTree(c);
+    return c;
+  }
   function upgrade(id, def) {
     const el = upgradeOnly(id, def);
     // Upgrading reports the observed attributes the element already has.
@@ -645,8 +660,16 @@
     const ids = node.nodeType === 1 ? [node.__rc_id] : [];
     if (node.nodeType === 1 || node.nodeType === 11) ids.push(...H.descendantElements(node.__rc_id));
     for (const id of ids) {
-      if (!CE.has(H.nodeName(id))) continue;
-      ceCall(wrap(id), on ? "connectedCallback" : "disconnectedCallback");
+      const def = CE.get(H.nodeName(id));
+      if (!def) continue;
+      const w = WRAP.get(id);
+      if (!w || !(w instanceof def.C)) {
+        // Not upgraded yet: connecting upgrades it (which runs its
+        // connectedCallback); disconnecting a plain element does nothing.
+        if (on) ceCall(upgrade(id, def), "connectedCallback");
+        continue;
+      }
+      ceCall(w, on ? "connectedCallback" : "disconnectedCallback");
     }
   }
 
@@ -815,7 +838,7 @@
       let f = TEMPLATE_CONTENT.get(this);
       const kids = this.childNodes;
       if (!f || kids.length) {
-        if (!f) { f = G.document.createDocumentFragment(); TEMPLATE_CONTENT.set(this, f); }
+        if (!f) { f = G.document.createDocumentFragment(); INERT.add(f); TEMPLATE_CONTENT.set(this, f); }
         else if (kids.length) while (f.firstChild) f.removeChild(f.firstChild);
         for (const c of Array.from(kids)) f.appendChild(c);
       }
@@ -1424,7 +1447,7 @@
     createRange() { return { setStart() {}, setEnd() {}, selectNodeContents() {}, collapse() {}, getBoundingClientRect: () => new DOMRect(), getClientRects: () => [], createContextualFragment: (h) => { const t = this.createElement("template"); t.innerHTML = h; return t.content; } }; }
     createTreeWalker(root) { const all = [root, ...root.querySelectorAll("*")]; let i = 0; return { currentNode: root, nextNode() { i++; this.currentNode = all[i] || null; return this.currentNode; } }; }
     createNodeIterator(root) { return this.createTreeWalker(root); }
-    importNode(n, deep) { return n.cloneNode(deep); }
+    importNode(n, deep) { return n && (n.nodeType === 1 || n.nodeType === 11) ? importInto(n, deep) : n.cloneNode(deep); }
     adoptNode(n) { return n; }
     elementFromPoint(x, y) { return wrap(H.elementAt(x, y)); }
     elementsFromPoint(x, y) { const e = this.elementFromPoint(x, y); return e ? [e] : []; }
@@ -1465,7 +1488,7 @@
     createDocumentFragment() { return G.document.createDocumentFragment(); }
     createEvent(t) { return G.document.createEvent(t); }
     createRange() { return G.document.createRange(); }
-    importNode(n, deep) { return n.cloneNode(deep); }
+    importNode(n, deep) { return n && (n.nodeType === 1 || n.nodeType === 11) ? importInto(n, deep) : n.cloneNode(deep); }
     adoptNode(n) { return n; }
   }
   mixin(InertDocument, parentMixin);

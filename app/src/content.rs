@@ -2384,6 +2384,23 @@ fn eval_classic<'js>(ctx: &Ctx<'js>, src: String, name: &str) -> rquickjs::Resul
         let n = N.fetch_add(1, Ordering::Relaxed);
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{n:04}.js")), &src);
     }
+    // Debugging aid: RACCOON_SCRIPT_PATCH=FILE applies "find<TAB>replace"
+    // lines to every script before it runs.
+    let src = match std::env::var_os("RACCOON_SCRIPT_PATCH").and_then(|f| std::fs::read_to_string(f).ok()) {
+        Some(patch) => {
+            let mut src = src;
+            for line in patch.lines() {
+                if let Some((find, repl)) = line.split_once('\t') {
+                    if src.contains(find) {
+                        src = src.replacen(find, repl, 1);
+                        eprintln!("raccoon[script-patch] applied in {name}: {}", &find[..find.len().min(40)]);
+                    }
+                }
+            }
+            src
+        }
+        None => src,
+    };
     let src = std::ffi::CString::new(src)?;
     let name = std::ffi::CString::new(name.replace('\0', "")).unwrap_or_default();
     let len = src.as_bytes().len();

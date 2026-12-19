@@ -361,7 +361,7 @@ impl<'a> Painter<'a> {
             }
         }
         for line in &b.lines {
-            for f in &line.frags {
+            for (fi, f) in line.frags.iter().enumerate() {
                 if let Frag::Text { x, baseline, w, glyphs, ts, .. } = f {
                     let tsd = &ifc.text_styles[*ts as usize];
                     let s = &tsd.style;
@@ -392,6 +392,18 @@ impl<'a> Painter<'a> {
                     });
                     let d = s.text_decoration;
                     if d.underline || d.overline || d.line_through {
+                        // Decorations run on across the space to the next
+                        // word with the same decoration on this line.
+                        let mut w = *w;
+                        let next = line.frags[fi + 1..].iter().find_map(|g| if let Frag::Text { x: nx, ts: nts, .. } = g { Some((*nx, *nts)) } else { None });
+                        if let Some((nx, nts)) = next {
+                            let ns = &ifc.text_styles[nts as usize].style;
+                            let gap = nx - (x + w);
+                            if gap > 0.0 && gap < s.font_size && ns.text_decoration == d && ns.text_decoration_color == s.text_decoration_color && ns.color == s.color {
+                                w = nx - x;
+                            }
+                        }
+                        let w = &w;
                         let thick = (s.font_size / 14.0).max(1.0);
                         let dc = s.text_decoration_color.unwrap_or(s.color).with_alpha_mul(opacity);
                         let m = tsd.metrics;

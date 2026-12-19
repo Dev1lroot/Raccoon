@@ -84,6 +84,8 @@ pub enum EditCmd {
 
 pub enum Cmd {
     Edit(EditCmd),
+    /// Right button pressed at (x, y): the page may handle `contextmenu`.
+    ContextMenu { x: f32, y: f32 },
     /// The user picked option `option` of `<select>` `node` (from the popup
     /// or a list box); `toggle` adds/removes it in a multiple select.
     SelectChoose { node: i64, option: usize, toggle: bool },
@@ -157,7 +159,18 @@ pub struct PopupItem {
     pub option: usize,
 }
 
+/// What a right-click landed on, for the browser's context menu.
+#[derive(Debug, Clone, Default)]
+pub struct ContextInfo {
+    pub link: Option<Url>,
+    pub image: Option<String>,
+    pub selection: Option<String>,
+    pub editable: bool,
+}
+
 pub enum Update {
+    /// Show the browser's context menu at viewport point (x, y).
+    ContextMenu { x: f32, y: f32, info: ContextInfo },
     /// Put text on the clipboard (Ctrl+C / Ctrl+X in the page).
     Copy(String),
     /// Open the drop-down of a `<select>` under `rect` (viewport CSS px).
@@ -269,6 +282,7 @@ enum Task {
     FetchDone { id: u32, result: Result<raccoon_net::Response, String> },
     Event { target: i64, kind: String, init: String },
     MouseDown { x: f32, y: f32, button: u8, mods: Mods, count: u32 },
+    ContextMenu { x: f32, y: f32 },
     /// `selected`: the press selected text, so no default action.
     Click { x: f32, y: f32, button: u8, mods: Mods, selected: bool },
     /// `text`: the characters the key produces, if any.
@@ -1005,6 +1019,14 @@ impl Content {
                 }
             }
             Cmd::Edit(e) => self.edit_command(e),
+            Cmd::ContextMenu { x, y } => {
+                if self.js.is_some() {
+                    self.flush_move();
+                    self.tasks.push_back(Task::ContextMenu { x, y });
+                } else {
+                    self.context_menu(x, y);
+                }
+            }
             Cmd::SelectChoose { node, option, toggle } => {
                 if let Some(n) = self.doc.as_ref().and_then(|d| d.borrow().valid(node)) {
                     self.choose_option(n, option, toggle);
@@ -1797,6 +1819,27 @@ impl Content {
                         self.default_mouse_down(x, y, button, mods, count);
                     }
                 }
+                Task::ContextMenu { x, y } => {
+                    let target = self.doc.as_ref().and_then(|d| element_at(&d.borrow(), x, y));
+                    let allowed = Rc::new(Cell::new(true));
+                    if let Some(t) = target {
+                        let a2 = allowed.clone();
+                        self.call_js(move |ctx| {
+                            let f: Function = hook(&ctx, "hookDispatch")?;
+                            let p = (x, y, 2, Mods::default());
+                            f.call::<_, Value>((t.0, "pointerdown", mouse_init(ctx, p, 2)?))?;
+                            f.call::<_, Value>((t.0, "mousedown", mouse_init(ctx, p, 2)?))?;
+                            f.call::<_, Value>((t.0, "pointerup", mouse_init(ctx, p, 0)?))?;
+                            f.call::<_, Value>((t.0, "mouseup", mouse_init(ctx, p, 0)?))?;
+                            let ok: bool = f.call((t.0, "contextmenu", mouse_init(ctx, p, 0)?))?;
+                            a2.set(ok);
+                            Ok(())
+                        });
+                    }
+                    if allowed.get() {
+                        self.context_menu(x, y);
+                    }
+                }
                 Task::Click { x, y, button, mods, .. } => {
                     let selected = self.end_drag();
                     let target = self.doc.as_ref().and_then(|d| {
@@ -2184,6 +2227,26 @@ impl Content {
             self.drag = Some(Drag::Page);
         }
         self.need_frame = true;
+    }
+
+    /// Tell the browser what is under a right-click.
+    fn context_menu(&mut self, x: f32, y: f32) {
+        let Some(doc) = self.doc.clone() else { return };
+        let info = {
+            let d = doc.borrow();
+            let target = element_at(&d, x, y);
+            let mut image = None;
+            if let Some(t) = target {
+                let e = d.page.doc.element(t);
+                if matches!(d.page.doc.tag_name(t), Some("img")) {
+                    image = e.and_then(|e| e.attr("src")).and_then(|s| d.page.base.join(s.trim()).ok()).map(|u| u.to_string());
+                }
+            }
+            let editable = d.focus.is_some() && target == d.focus;
+            ContextInfo { link: d.page.link_at(x, y, d.scroll_y), image, selection: None, editable }
+        };
+        let selection = self.selected_text();
+        self.send(Update::ContextMenu { x, y, info: ContextInfo { selection, ..info } });
     }
 
     /// The pointer moved with the button held: extend the selection.

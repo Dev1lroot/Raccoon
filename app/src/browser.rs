@@ -19,7 +19,18 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use crate::content::{Cmd, ContentHandle, EditCmd, JsState, JsStats, Mods, PopupItem, Update};
+use crate::content::{Cmd, ContentHandle, ContextInfo, EditCmd, JsState, JsStats, Mods, PopupItem, Update};
+
+/// A context menu entry's action.
+#[derive(Clone)]
+enum MenuAction {
+    OpenInNewTab(Url),
+    Copy(String),
+    Edit(EditCmd),
+    Back,
+    Forward,
+    Reload,
+}
 
 /// An open `<select>` drop-down, drawn by the browser over the page.
 struct SelectPopup {
@@ -34,6 +45,8 @@ struct SelectPopup {
     /// First visible row.
     first: usize,
     rows: usize,
+    /// A context menu: item `option` runs `actions[option]`.
+    actions: Vec<MenuAction>,
 }
 
 const POPUP_MAX_ROWS: usize = 20;
@@ -1058,6 +1071,12 @@ impl Browser {
             }
             return;
         }
+        if let Update::ContextMenu { x, y, info } = update {
+            if active {
+                self.open_context_menu(tab_id, x, y, info);
+            }
+            return;
+        }
         if let Update::SelectPopup { node, rect, items, selected, font_size } = update {
             if active && !self.tabs[i].is_settings() {
                 self.open_popup(tab_id, node, rect, items, selected, font_size);
@@ -1180,7 +1199,7 @@ impl Browser {
                 tab.scrollers = r;
             }
             Update::Fullscreen(_) => {}
-            Update::SelectPopup { .. } | Update::Copy(_) => {}
+            Update::SelectPopup { .. } | Update::Copy(_) | Update::ContextMenu { .. } => {}
             Update::ScrollTo(y) => {
                 let max = (tab.content_height() - vh).max(0.0);
                 tab.scroll_y = y.clamp(0.0, max);
@@ -1368,7 +1387,69 @@ impl Browser {
         let x = anchor.x.min(ww - w - 2.0).max(0.0);
         let hover = selected.filter(|&i| !items[i].disabled);
         let first = selected.map_or(0, |i| i.saturating_sub(rows / 2)).min(items.len() - rows);
-        self.popup = Some(SelectPopup { tab, node, rect: Rect::new(x, y, w, h), row_h, font, items, hover, first, rows });
+        self.popup = Some(SelectPopup { tab, node, rect: Rect::new(x, y, w, h), row_h, font, items, hover, first, rows, actions: Vec::new() });
+        self.request_redraw();
+    }
+
+    /// The right-click menu at viewport point (x, y) (CSS px).
+    fn open_context_menu(&mut self, tab: u64, x: f32, y: f32, info: ContextInfo) {
+        let mut entries: Vec<(String, Option<MenuAction>)> = Vec::new();
+        if let Some(u) = &info.link {
+            entries.push(("Open link in new tab".into(), Some(MenuAction::OpenInNewTab(u.clone()))));
+            entries.push(("Copy link address".into(), Some(MenuAction::Copy(u.to_string()))));
+            entries.push((String::new(), None));
+        }
+        if let Some(src) = &info.image {
+            if let Ok(u) = Url::parse(src) {
+                entries.push(("Open image in new tab".into(), Some(MenuAction::OpenInNewTab(u))));
+            }
+            entries.push(("Copy image address".into(), Some(MenuAction::Copy(src.clone()))));
+            entries.push((String::new(), None));
+        }
+        if info.editable {
+            let has = info.selection.is_some();
+            entries.push(("Cut".into(), has.then_some(MenuAction::Edit(EditCmd::Cut))));
+            entries.push(("Copy".into(), has.then_some(MenuAction::Edit(EditCmd::Copy))));
+            let clip = self.paste();
+            entries.push(("Paste".into(), clip.map(|t| MenuAction::Edit(EditCmd::Paste(t)))));
+            entries.push(("Select all".into(), Some(MenuAction::Edit(EditCmd::SelectAll))));
+        } else {
+            if let Some(t) = &info.selection {
+                entries.push(("Copy".into(), Some(MenuAction::Copy(t.clone()))));
+            }
+            let (can_back, can_fwd) = self.tabs.iter().find(|t| t.id == tab).map_or((false, false), |t| (t.pos > 0, t.pos + 1 < t.history.len()));
+            entries.push(("Back".into(), can_back.then_some(MenuAction::Back)));
+            entries.push(("Forward".into(), can_fwd.then_some(MenuAction::Forward)));
+            entries.push(("Reload".into(), Some(MenuAction::Reload)));
+            entries.push((String::new(), None));
+            entries.push(("Select all".into(), Some(MenuAction::Edit(EditCmd::SelectAll))));
+        }
+        while entries.last().map_or(false, |e| e.0.is_empty()) {
+            entries.pop();
+        }
+        let mut items = Vec::new();
+        let mut actions = Vec::new();
+        for (label, act) in entries {
+            let sep = label.is_empty();
+            items.push(PopupItem { label, disabled: act.is_none(), group: sep, nested: false, option: actions.len() });
+            actions.push(act.unwrap_or(MenuAction::Reload));
+        }
+        let c = self.content_rect();
+        let s = self.scale;
+        let font = (13.0 * s).round();
+        let row_h = (font * 1.9).round();
+        let face = self.ui_face;
+        let mut w = 180.0 * s;
+        for it in &items {
+            w = w.max((self.text_width(face, font, &it.label) + 40.0 * s).ceil());
+        }
+        let h = items.len() as f32 * row_h + 2.0 * s;
+        let (ww, wh) = (self.size.0 as f32, self.size.1 as f32);
+        let (mx, my) = (c.x + x * s, c.y + y * s);
+        let px = if mx + w > ww { (mx - w).max(0.0) } else { mx };
+        let py = if my + h > wh { (my - h).max(0.0) } else { my };
+        let rows = items.len();
+        self.popup = Some(SelectPopup { tab, node: -1, rect: Rect::new(px, py, w, h), row_h, font, items, hover: None, first: 0, rows, actions });
         self.request_redraw();
     }
 
@@ -1394,6 +1475,23 @@ impl Browser {
         let it = &p.items[i];
         if it.disabled || it.group {
             self.popup = Some(p);
+            return;
+        }
+        if !p.actions.is_empty() {
+            let act = p.actions[it.option].clone();
+            let Some(idx) = self.tab_by_id(p.tab) else { return };
+            match act {
+                MenuAction::OpenInNewTab(u) => {
+                    let referrer = self.tabs[idx].url().cloned();
+                    self.open_tab_from(u, false, referrer);
+                }
+                MenuAction::Copy(t) => self.copy(&t),
+                MenuAction::Edit(e) => self.tabs[idx].content.send(Cmd::Edit(e)),
+                MenuAction::Back => self.go(idx, -1),
+                MenuAction::Forward => self.go(idx, 1),
+                MenuAction::Reload => self.reload(),
+            }
+            self.request_redraw();
             return;
         }
         if let Some(t) = self.tabs.iter().find(|t| t.id == p.tab) {
@@ -1485,6 +1583,10 @@ impl Browser {
         for (k, i) in (p.first..(p.first + p.rows).min(p.items.len())).enumerate() {
             let it = &p.items[i];
             let row = Rect::new(inner.x, inner.y + k as f32 * p.row_h, inner.w, p.row_h);
+            if it.group && it.label.is_empty() {
+                self.scene.rect(Rect::new(row.x + 6.0 * s, (row.y + row.h / 2.0).round(), row.w - 12.0 * s, s.max(1.0)), Color::rgb(0xdd, 0xdd, 0xe2), 0.0);
+                continue;
+            }
             let hovered = p.hover == Some(i);
             if hovered {
                 self.scene.rect(row, Color::rgb(0x00, 0x75, 0xff), 0.0);
@@ -1553,9 +1655,12 @@ impl Browser {
                 self.request_redraw();
                 true
             }
-            WindowEvent::MouseInput { state, .. } => {
+            WindowEvent::MouseInput { state, button, .. } => {
                 let (x, y) = self.mouse;
                 let inside = self.popup.as_ref().unwrap().rect.contains(x, y);
+                if *button != MouseButton::Left && inside {
+                    return true;
+                }
                 if !inside {
                     // A press outside closes the popup and is not passed on.
                     if *state == ElementState::Pressed {
@@ -2858,6 +2963,12 @@ impl ApplicationHandler<UserEvent> for Browser {
                     ElementState::Pressed => {
                         if hit == Hit::Content && matches!(button, MouseButton::Left | MouseButton::Middle) {
                             self.page_mouse_down(button);
+                        }
+                        if hit == Hit::Content && button == MouseButton::Right && self.page_tab() {
+                            let c = self.content_rect();
+                            if let Some(t) = self.tabs.get(self.active) {
+                                t.content.send(Cmd::ContextMenu { x: (self.mouse.0 - c.x) / self.scale, y: (self.mouse.1 - c.y) / self.scale });
+                            }
                         }
                         if hit == Hit::Scrollbar && button == MouseButton::Left {
                             if let Some((_, thumb)) = self.scrollbar() {

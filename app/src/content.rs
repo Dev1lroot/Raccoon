@@ -1794,10 +1794,11 @@ impl Content {
         self.set_hover(node, link);
         if let Some(n) = node {
             if self.js.is_some() {
+                // The script side fires over/out, enter/leave and move events.
                 self.tasks.push_back(Task::Event {
                     target: n.0 as i64,
-                    kind: "mousemove".into(),
-                    init: format!("{{\"bubbles\":true,\"clientX\":{x},\"clientY\":{y}}}"),
+                    kind: "__move".into(),
+                    init: format!("{{\"clientX\":{x},\"clientY\":{y}}}"),
                 });
             }
         }
@@ -1812,14 +1813,7 @@ impl Content {
                     self.need_frame = true;
                 }
             }
-            if self.js.is_some() {
-                if let Some(o) = old {
-                    self.tasks.push_back(Task::Event { target: o.0 as i64, kind: "mouseout".into(), init: "{\"bubbles\":true}".into() });
-                }
-                if let Some(n) = node {
-                    self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "mouseover".into(), init: "{\"bubbles\":true}".into() });
-                }
-            }
+            let _ = old;
         }
         if link != self.hover_link {
             self.hover_link = link.clone();

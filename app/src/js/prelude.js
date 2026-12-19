@@ -1554,13 +1554,60 @@
     p(status, url, ctype, body, error);
   };
   const USER_ACTIVATION = { has: false, at: -1e9 };
+  // Mouse input, as Firefox fires it: pointer events before mouse events,
+  // over/out and enter/leave with related targets, coordinates on all.
+  let HOVER = null, LAST_X = 0, LAST_Y = 0, BUTTONS = 0;
+  function uaMouse(C, t, type, x, y, extra) {
+    const pointer = C === PointerEvent;
+    const noBubble = /enter$|leave$/.test(type);
+    const init = Object.assign({
+      bubbles: !noBubble, cancelable: !noBubble && !/^(pointer(over|out|enter|leave)|mouseenter|mouseleave)$/.test(type) || /^(mouseover|mouseout)$/.test(type),
+      composed: !noBubble, view: G, detail: 0, clientX: x, clientY: y, screenX: x + (G.mozInnerScreenX || 0), screenY: y + (G.mozInnerScreenY || 0),
+      buttons: BUTTONS, movementX: 0, movementY: 0,
+    }, extra);
+    if (pointer) Object.assign(init, { pointerId: 0, pointerType: "mouse", isPrimary: true, width: 1, height: 1, pressure: BUTTONS ? 0.5 : 0 });
+    const ev = new C(type, init);
+    ev.__rc_trusted = true;
+    return t.dispatchEvent(ev);
+  }
+  const chainOf = n => { const r = []; for (let x = n; x; x = x.parentNode) r.push(x); return r; };
+  function mouseMove(t, x, y) {
+    const mx = x - LAST_X, my = y - LAST_Y;
+    LAST_X = x; LAST_Y = y;
+    if (t !== HOVER) {
+      const old = HOVER && HOVER.isConnected ? HOVER : null;
+      HOVER = t;
+      const oldChain = old ? chainOf(old) : [], newChain = chainOf(t);
+      if (old) {
+        uaMouse(PointerEvent, old, "pointerout", x, y, { relatedTarget: t });
+        for (const n of oldChain) if (!newChain.includes(n)) uaMouse(PointerEvent, n, "pointerleave", x, y, { relatedTarget: t });
+        uaMouse(MouseEvent, old, "mouseout", x, y, { relatedTarget: t });
+        for (const n of oldChain) if (!newChain.includes(n)) uaMouse(MouseEvent, n, "mouseleave", x, y, { relatedTarget: t });
+      }
+      uaMouse(PointerEvent, t, "pointerover", x, y, { relatedTarget: old });
+      for (const n of newChain.slice().reverse()) if (!oldChain.includes(n)) uaMouse(PointerEvent, n, "pointerenter", x, y, { relatedTarget: old });
+      uaMouse(MouseEvent, t, "mouseover", x, y, { relatedTarget: old });
+      for (const n of newChain.slice().reverse()) if (!oldChain.includes(n)) uaMouse(MouseEvent, n, "mouseenter", x, y, { relatedTarget: old });
+    }
+    uaMouse(PointerEvent, t, "pointermove", x, y, { movementX: mx, movementY: my });
+    uaMouse(MouseEvent, t, "mousemove", x, y, { movementX: mx, movementY: my });
+  }
   H.hookDispatch = function (target, type, init) {
+    if (type === "__move") { const t = wrap(target); if (t) mouseMove(t, init.clientX, init.clientY); return true; }
     if (type === "scroll" || type === "resize") ioSchedule(0);
     const t = target === -1 ? G : target === -2 ? (G.document.__rc_focus || G.document.body || G.document) : wrap(target);
     if (!t) return true;
     let ev;
-    if (/^(click|dblclick|mouse|contextmenu|auxclick)/.test(type)) ev = new MouseEvent(type, init);
-    else if (/^pointer/.test(type)) ev = new PointerEvent(type, init);
+    if (/^(click|dblclick|mouse|contextmenu|auxclick|pointer)/.test(type)) {
+      const x = init.clientX || 0, y = init.clientY || 0;
+      if (/down$/.test(type)) BUTTONS = init.buttons || 1; else if (/up$/.test(type)) BUTTONS = 0;
+      if (t !== HOVER && t.nodeType === 1) mouseMove(t, x, y);
+      const extra = { button: init.button || 0, ctrlKey: !!init.ctrlKey, shiftKey: !!init.shiftKey, altKey: !!init.altKey, metaKey: !!init.metaKey,
+        detail: /^(click|dblclick|auxclick|mousedown|mouseup)$/.test(type) ? (type === "dblclick" ? 2 : 1) : 0 };
+      if (/^(click|mousedown|mouseup|pointerdown|pointerup)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
+      return uaMouse(/^pointer/.test(type) ? PointerEvent : MouseEvent, t, type, x, y, extra);
+    }
+    if (/^pointer/.test(type)) ev = new PointerEvent(type, init);
     else if (/^key/.test(type)) ev = new KeyboardEvent(type, init);
     else if (/^(focus|blur)/.test(type)) ev = new FocusEvent(type, init);
     else ev = new Event(type, init);

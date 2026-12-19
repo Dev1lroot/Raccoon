@@ -265,6 +265,8 @@ pub struct ComputedStyle {
     pub background_position: Vec<(Len, Len)>,
     pub opacity: f32,
     pub visibility_hidden: bool,
+    /// `pointer-events: none`: the box is not a target for the mouse.
+    pub pointer_events_none: bool,
     pub overflow: Overflow,
     pub font_family: Arc<Vec<String>>,
     pub font_size: f32,
@@ -347,6 +349,7 @@ impl Default for ComputedStyle {
             background_position: vec![(Len::ZERO, Len::ZERO)],
             opacity: 1.0,
             visibility_hidden: false,
+            pointer_events_none: false,
             overflow: Overflow::Visible,
             font_family: Arc::new(vec!["serif".into()]),
             font_size: 16.0,
@@ -445,6 +448,7 @@ impl ComputedStyle {
             list_style_inside: parent.list_style_inside,
             list_style_image: parent.list_style_image.clone(),
             visibility_hidden: parent.visibility_hidden,
+            pointer_events_none: parent.pointer_events_none,
             border_spacing: parent.border_spacing,
             border_collapse: parent.border_collapse,
             cursor_pointer: parent.cursor_pointer,
@@ -1898,6 +1902,7 @@ impl<'a> Applier<'a> {
                 s.opacity = o.clamp(0.0, 1.0);
             }
             "visibility" => s.visibility_hidden = matches!(id, "hidden" | "collapse"),
+            "pointer-events" => s.pointer_events_none = id == "none",
             "overflow-x" | "overflow-y" => {
                 let o = match id {
                     "hidden" | "clip" => Overflow::Hidden,
@@ -2198,7 +2203,7 @@ fn is_inherited(name: &str) -> bool {
         name,
         "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "line-height" | "text-align" | "direction"
             | "text-indent" | "text-transform" | "letter-spacing" | "word-spacing" | "white-space"
-            | "list-style-type" | "list-style-position" | "list-style-image" | "visibility"
+            | "list-style-type" | "list-style-position" | "list-style-image" | "visibility" | "pointer-events"
             | "border-spacing" | "border-collapse" | "cursor" | "text-decoration-line"
     )
 }
@@ -2239,6 +2244,7 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "white-space" => s.white_space = src.white_space,
         "list-style-type" => s.list_style = src.list_style,
         "visibility" => s.visibility_hidden = src.visibility_hidden,
+        "pointer-events" => s.pointer_events_none = src.pointer_events_none,
         "opacity" => s.opacity = src.opacity,
         "transform" | "translate" => s.translate = src.translate,
         "content" => s.content = src.content.clone(),

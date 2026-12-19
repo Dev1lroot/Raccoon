@@ -695,6 +695,10 @@ pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32) -> Option<crate
         if !e.clips.iter().all(|c| c.contains(px, py)) {
             continue;
         }
+        // Hidden and pointer-events: none boxes let the mouse through to what is below.
+        if b.style.visibility_hidden || b.style.pointer_events_none {
+            continue;
+        }
         if let Some(ifc) = &b.ifc {
             for l in &b.lines {
                 for f in &l.frags {

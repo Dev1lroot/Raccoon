@@ -692,6 +692,24 @@
     ev.__rc_trusted = true;
     el.dispatchEvent(ev);
   }
+  // <link rel=stylesheet> fires load/error once its sheet has arrived.
+  const LINK_WAIT = new Map();
+  function linkEvent(el, ok) {
+    const ev = new Event(ok ? "load" : "error");
+    ev.__rc_trusted = true;
+    el.dispatchEvent(ev);
+  }
+  function linkCheck(el) {
+    const href = el.href;
+    if (!href) return;
+    LINK_WAIT.delete(el);
+    const s = H.sheetState(href);
+    if (s >= 0) setTimeout(() => linkEvent(el, s === 1), 0);
+    else LINK_WAIT.set(el, href);
+  }
+  H.hookSheetDone = function (url, ok) {
+    for (const [el, href] of [...LINK_WAIT]) if (href === url) { LINK_WAIT.delete(el); linkEvent(el, ok); }
+  };
   H.hookImageDone = function (ids, ok) { for (const id of ids) { const el = wrap(id); if (el) imgEvent(el, ok); } };
   // A source that is already loaded (or failed) still fires its event.
   function imgCheckCached(el) {
@@ -1082,14 +1100,15 @@
       if (n.nodeType !== 1) return;
       const name = n.localName;
       if (name === "script") H.scriptInserted(n.__rc_id);
-      else if (name === "style" || (name === "link" && /stylesheet/i.test(n.getAttribute("rel") || ""))) H.stylesChanged();
+      else if (name === "style") H.stylesChanged();
+      else if (name === "link" && /stylesheet/i.test(n.getAttribute("rel") || "")) { H.stylesChanged(); linkCheck(n); }
     };
     if (!children) check(node);
     if (node.nodeType === 1 || node.nodeType === 11) for (const id of H.descendantElements(node.__rc_id)) check(wrap(id));
   }
   function attrHook(el, name) {
     const tag = el.localName;
-    if (tag === "link" && (name === "href" || name === "rel" || name === "media")) H.stylesChanged();
+    if (tag === "link" && (name === "href" || name === "rel" || name === "media")) { H.stylesChanged(); if (el.isConnected && /stylesheet/i.test(el.getAttribute("rel") || "")) linkCheck(el); }
     else if (tag === "script" && name === "src") H.scriptInserted(el.__rc_id);
     else if (tag === "img" && (name === "src" || name === "srcset")) imgCheckCached(el);
   }

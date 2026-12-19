@@ -622,6 +622,33 @@ impl LayoutBox {
             h = (bh - self.padding.v() - self.border.v()).max(0.0);
         }
         self.content.h = h.max(0.0);
+        // Absolutely positioned descendants laid out before this box's
+        // height was known: redo those that depend on it (top + bottom,
+        // bottom alone, percentages of the height).
+        if s.is_positioned() && s.position != Position::Fixed && definite_h.is_none() {
+            let cb = AbsCb { rect: self.padding_box_with_h(self.content.h), definite_h: true };
+            fn fix(b: &mut LayoutBox, ctx: &mut LayoutCtx, cb: AbsCb) {
+                for ch in &mut b.children {
+                    match ch.style.position {
+                        Position::Absolute => {
+                            let st = &ch.style;
+                            let needs = st.inset[2].is_some()
+                                || st.inset[0].map_or(false, |l| l.has_pct())
+                                || st.height.map_or(false, |l| l.has_pct())
+                                || st.min_height.has_pct()
+                                || st.max_height.map_or(false, |l| l.has_pct());
+                            if needs {
+                                let mb = ch.margin_box();
+                                ch.layout_abs(ctx, mb.x, mb.y, cb);
+                            }
+                        }
+                        Position::Static => fix(ch, ctx, cb),
+                        _ => {}
+                    }
+                }
+            }
+            fix(self, ctx, cb);
+        }
 
         // Margins collapsed through from the first/last child.
         if let Some(a) = self.absorbed_top.take() {

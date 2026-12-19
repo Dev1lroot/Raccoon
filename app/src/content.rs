@@ -1004,6 +1004,16 @@ impl Content {
                     self.styles_ready = true;
                 }
                 self.need_frame = true;
+                drop(d);
+                // <link rel=stylesheet> load/error events.
+                if self.js.is_some() {
+                    let (u, ok) = (url.to_string(), text.is_some());
+                    self.call_js(move |ctx| {
+                        let f: Function = hook(&ctx, "hookSheetDone")?;
+                        f.call::<_, Value>((u, ok))?;
+                        Ok(())
+                    });
+                }
             }
             LoadEvent::Image { id, url, image } => {
                 if id.nav != self.nav {
@@ -2961,6 +2971,14 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             Some(ImageState::Loaded) => 2,
             Some(ImageState::Failed) => 3,
             _ => 0,
+        }
+    });
+    // 1 loaded, 0 failed, -1 not yet.
+    def!("sheetState", |d, url: String| -> i32 {
+        match d.page.sheet_state(&url) {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
         }
     });
     def!("imageSize", |d, id: i64| -> Vec<f64> {

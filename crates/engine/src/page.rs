@@ -270,6 +270,12 @@ impl Page {
     }
 
     /// Provide the body of an external stylesheet (or `None` if it failed).
+    /// Whether the stylesheet at `url` has arrived: `Some(true)` loaded,
+    /// `Some(false)` failed, `None` not yet.
+    pub fn sheet_state(&self, url: &str) -> Option<bool> {
+        self.sheet_cache.get(url).map(|s| s.is_some())
+    }
+
     pub fn add_stylesheet(&mut self, url: &Url, text: Option<&str>) {
         let sheet = text.map(|t| {
             let mut s = css::parse_stylesheet(t);

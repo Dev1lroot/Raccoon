@@ -2607,6 +2607,9 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
     let Some(s) = d.page.computed_style(node).cloned() else {
         return if prop == "display" { "none".into() } else { String::new() };
     };
+    if prop.starts_with("--") {
+        return s.custom_value(prop).unwrap_or_default();
+    }
     let mut rect = || d.page.element_rect(node);
     match prop {
         "display" => kebab(&format!("{:?}", s.display)),

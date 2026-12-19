@@ -1287,7 +1287,7 @@ impl LayoutBox {
                 } else {
                     (ch.intrinsic(ctx).0 - extra).max(0.0)
                 };
-                let min = if cs.min_width != Len::ZERO { ch.content_size(cs.min_width, cw, true) } else { min_auto };
+                let min = if !cs.min_width_auto { ch.content_size(cs.min_width, cw, true) } else { min_auto };
                 let max = cs.max_width.map_or(f32::INFINITY, |m| ch.content_size(m, cw, true));
                 let auto_margins = cs.margin[1].is_none() as u32 + cs.margin[3].is_none() as u32;
                 items.push(Item { idx: i, base, extra, min, max: max.max(min), grow: cs.flex_grow, shrink: cs.flex_shrink, auto_margins });
@@ -1869,7 +1869,13 @@ impl LayoutBox {
             let min = if s.max_width.map_or(false, |m| m.has_pct()) || s.width.map_or(false, |w| w.has_pct()) { 0.0 } else { w };
             (min, w)
         } else if let Some(w) = s.width.filter(|w| !w.has_pct()) {
-            let cw = if s.box_sizing_border { (w.px - edges).max(0.0) } else { w.px };
+            let mut cw = if s.box_sizing_border { (w.px - edges).max(0.0) } else { w.px };
+            if let Some(m) = s.max_width.filter(|m| !m.has_pct()) {
+                cw = cw.min(if s.box_sizing_border { (m.px - edges).max(0.0) } else { m.px });
+            }
+            if !s.min_width.has_pct() {
+                cw = cw.max(if s.box_sizing_border { (s.min_width.px - edges).max(0.0) } else { s.min_width.px });
+            }
             let cw = cw + edges + margin;
             (cw, cw)
         } else {
@@ -1881,7 +1887,13 @@ impl LayoutBox {
                     let mut mx: f32 = 0.0;
                     let mut n = 0;
                     for c in self.children.iter_mut().filter(|c| !c.style.is_out_of_flow()) {
-                        let (a, b) = c.intrinsic(ctx);
+                        let (mut a, b) = c.intrinsic(ctx);
+                        // A shrinkable item with a fixed width can shrink
+                        // to its content-based minimum (min-width wins),
+                        // so that is its min-content contribution.
+                        if row && c.style.flex_shrink > 0.0 && c.style.width.map_or(false, |w| !w.has_pct()) {
+                            a = a.min(c.content_min(ctx));
+                        }
                         n += 1;
                         if row {
                             if s.flex_wrap {
@@ -1981,6 +1993,20 @@ impl LayoutBox {
         };
         self.intrinsic_cache = Some(res);
         res
+    }
+
+    /// Min-content contribution as if `width` were auto: what a
+    /// shrinkable flex item with a fixed width can shrink down to.
+    fn content_min(&mut self, ctx: &mut LayoutCtx) -> f32 {
+        let saved_style = self.style.clone();
+        let saved_cache = self.intrinsic_cache.take();
+        let mut st = (*saved_style).clone();
+        st.width = None;
+        self.style = Arc::new(st);
+        let (mn, _) = self.intrinsic(ctx);
+        self.style = saved_style;
+        self.intrinsic_cache = saved_cache;
+        mn
     }
 
     fn inline_intrinsic(&mut self, ifc: &Ifc, ctx: &mut LayoutCtx) -> (f32, f32) {

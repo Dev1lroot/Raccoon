@@ -245,6 +245,9 @@ pub struct ComputedStyle {
     pub width: Option<Len>,
     pub height: Option<Len>,
     pub min_width: Len,
+    /// `min-width: auto` (the initial value): flex items then get a
+    /// content-based minimum; an explicit `min-width: 0` does not.
+    pub min_width_auto: bool,
     pub min_height: Len,
     pub max_width: Option<Len>,
     pub max_height: Option<Len>,
@@ -331,6 +334,7 @@ impl Default for ComputedStyle {
             width: None,
             height: None,
             min_width: Len::ZERO,
+            min_width_auto: true,
             min_height: Len::ZERO,
             max_width: None,
             max_height: None,
@@ -406,6 +410,15 @@ pub struct BgLayer<'a> {
 }
 
 impl ComputedStyle {
+    /// The computed value of a custom property (`--name`), as
+    /// getComputedStyle reports it: its tokens with var() substituted and
+    /// surrounding whitespace trimmed. None when it is not set.
+    pub fn custom_value(&self, name: &str) -> Option<String> {
+        let raw = self.custom.get(name)?;
+        let v = substitute_vars(raw, &self.custom, 0)?;
+        let text: String = v.iter().map(|c| c.to_string()).collect();
+        Some(text.trim().to_string())
+    }
     pub fn has_background_image(&self) -> bool {
         self.background_image.iter().any(|b| *b != BackgroundImage::None)
     }
@@ -1704,6 +1717,7 @@ impl<'a> Applier<'a> {
             }
             "min-width" => {
                 if let Some(l) = len_auto(first) {
+                    s.min_width_auto = l.is_none();
                     s.min_width = l.unwrap_or(Len::ZERO);
                 }
             }
@@ -2231,7 +2245,10 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "top" | "right" | "bottom" | "left" => s.inset[side(name)] = src.inset[side(name)],
         "width" => s.width = src.width,
         "height" => s.height = src.height,
-        "min-width" => s.min_width = src.min_width,
+        "min-width" => {
+            s.min_width = src.min_width;
+            s.min_width_auto = src.min_width_auto;
+        }
         "min-height" => s.min_height = src.min_height,
         "max-width" => s.max_width = src.max_width,
         "max-height" => s.max_height = src.max_height,

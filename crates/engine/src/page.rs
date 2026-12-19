@@ -627,36 +627,43 @@ impl Page {
     /// Border box of the element's first box, in document coordinates.
     pub fn element_rect(&mut self, node: NodeId) -> Option<Rect> {
         if self.geometry.is_none() {
-            let mut map = HashMap::new();
-            fn walk(b: &LayoutBox, map: &mut HashMap<NodeId, Rect>, doc: &Document) {
+            // Elements with boxes of their own report their border box
+            // (the union, if split). Inline elements report the union of
+            // their text and span fragments: a fragment counts towards
+            // its inline ancestors up to the first one that has a box.
+            let mut map: HashMap<NodeId, Rect> = HashMap::new();
+            fn boxes(b: &LayoutBox, map: &mut HashMap<NodeId, Rect>) {
                 if let Some(n) = b.node {
                     if b.kind != layout::BoxKind::Anonymous {
                         let r = b.border_box();
                         map.entry(n).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
                     }
                 }
+                for c in &b.children {
+                    boxes(c, map);
+                }
+            }
+            fn frags(b: &LayoutBox, boxed: &HashSet<NodeId>, map: &mut HashMap<NodeId, Rect>, doc: &Document) {
                 for l in &b.lines {
                     for f in &l.frags {
                         match f {
                             layout::Frag::Text { x, baseline, w, node, .. } => {
-                                // Inline ancestors of the text get the union of their fragments.
                                 let r = Rect::new(*x, baseline - 14.0, *w, 18.0);
                                 let mut n = doc.node(*node).parent;
                                 while let Some(p) = n {
-                                    if map.contains_key(&p) && b.node == Some(p) {
+                                    if boxed.contains(&p) {
                                         break;
                                     }
                                     map.entry(p).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
-                                    if b.node == Some(p) {
-                                        break;
-                                    }
                                     n = doc.node(p).parent;
                                 }
                             }
                             layout::Frag::Span { rect, span, .. } => {
                                 if let Some(ifc) = &b.ifc {
                                     if let Some(Some(sn)) = ifc.spans.get(*span as usize).map(|sp| sp.node) {
-                                        map.entry(sn).and_modify(|e: &mut Rect| *e = e.union(rect)).or_insert(*rect);
+                                        if !boxed.contains(&sn) {
+                                            map.entry(sn).and_modify(|e: &mut Rect| *e = e.union(rect)).or_insert(*rect);
+                                        }
                                     }
                                 }
                             }
@@ -664,11 +671,13 @@ impl Page {
                     }
                 }
                 for c in &b.children {
-                    walk(c, map, doc);
+                    frags(c, boxed, map, doc);
                 }
             }
             if let Some(r) = &self.root {
-                walk(r, &mut map, &self.doc);
+                boxes(r, &mut map);
+                let boxed: HashSet<NodeId> = map.keys().copied().collect();
+                frags(r, &boxed, &mut map, &self.doc);
             }
             self.geometry = Some(map);
         }

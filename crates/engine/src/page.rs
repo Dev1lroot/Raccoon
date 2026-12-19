@@ -550,6 +550,17 @@ impl Page {
     }
 
     /// Natural size of an `<img>` element's loaded image.
+    /// Note that `url` is being fetched on behalf of an element outside the
+    /// document (e.g. `new Image()`); returns false if it already was.
+    pub fn mark_image_requested(&mut self, url: &Url) -> bool {
+        self.requested_images.insert(url.to_string())
+    }
+
+    /// The resolved source of an `<img>`, in or out of the document.
+    pub fn img_url(&self, node: NodeId) -> Option<Url> {
+        self.doc.element(node).and_then(img_src).and_then(|s| resolve(&self.base, &s))
+    }
+
     /// Record that `url` could not be fetched or decoded.
     pub fn set_image_failed(&mut self, url: &Url) {
         self.failed_images.insert(url.to_string());

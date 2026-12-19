@@ -533,6 +533,7 @@
     setTimeout(() => {
       const s = H.imageState(el._id);
       if (s === 2 || s === 3) imgEvent(el, s === 2);
+      else if (s === 0 && !el.isConnected && el.hasAttribute("src")) { if (!H.loadDetachedImage(el._id)) imgEvent(el, false); }
     }, 0);
   }
   class HTMLImageElement extends HTMLElement {
@@ -1160,6 +1161,7 @@
     FETCHES.delete(id);
     p(status, url, ctype, body, error);
   };
+  const USER_ACTIVATION = { has: false, at: -1e9 };
   G.__rcDispatch = function (target, type, init) {
     const t = target === -1 ? G : target === -2 ? (G.document._focus || G.document.body || G.document) : wrap(target);
     if (!t) return true;
@@ -1170,6 +1172,7 @@
     else if (/^(focus|blur)/.test(type)) ev = new FocusEvent(type, init);
     else ev = new Event(type, init);
     ev.isTrusted = true;
+    if (/^(click|mousedown|mouseup|pointerdown|pointerup|keydown|keyup|touchend)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
     return t.dispatchEvent(ev);
   };
   // Keyboard focus moved by the browser (a click or Tab into a text field).
@@ -1698,7 +1701,52 @@
     "Permissions", "PermissionStatus", "VisualViewport", "BarProp", "External", "Plugin", "PluginArray", "MimeType", "MimeTypeArray",
     "TextTrack", "VideoTrack", "AudioTrack", "AudioContext", "OfflineAudioContext", "AnimationEffect",
     "KeyframeEffect", "Animation", "AnimationTimeline", "DocumentTimeline", "ScrollTimeline", "Highlight", "Sanitizer", "TrustedHTML",
-    "TrustedScript", "TrustedScriptURL", "TrustedTypePolicy", "TrustedTypePolicyFactory", "ReportingObserver", "Report"])
+    "TrustedScript", "TrustedScriptURL", "TrustedTypePolicy", "TrustedTypePolicyFactory", "ReportingObserver", "Report",
+    // Further interfaces Firefox exposes on window (stubs unless implemented above).
+    "SVGAElement", "SVGAngle", "SVGAnimateElement", "SVGAnimateMotionElement", "SVGAnimateTransformElement", "SVGAnimatedAngle",
+    "SVGAnimatedBoolean", "SVGAnimatedEnumeration", "SVGAnimatedInteger", "SVGAnimatedLength", "SVGAnimatedLengthList",
+    "SVGAnimatedNumber", "SVGAnimatedNumberList", "SVGAnimatedPreserveAspectRatio", "SVGAnimatedRect", "SVGAnimatedTransformList",
+    "SVGAnimationElement", "SVGClipPathElement", "SVGComponentTransferFunctionElement", "SVGDefsElement", "SVGDescElement",
+    "SVGEllipseElement", "SVGFEBlendElement", "SVGFEColorMatrixElement", "SVGFEComponentTransferElement", "SVGFECompositeElement",
+    "SVGFEConvolveMatrixElement", "SVGFEDiffuseLightingElement", "SVGFEDisplacementMapElement", "SVGFEDistantLightElement",
+    "SVGFEDropShadowElement", "SVGFEFloodElement", "SVGFEFuncAElement", "SVGFEFuncBElement", "SVGFEFuncGElement", "SVGFEFuncRElement",
+    "SVGFEGaussianBlurElement", "SVGFEImageElement", "SVGFEMergeElement", "SVGFEMergeNodeElement", "SVGFEMorphologyElement",
+    "SVGFEOffsetElement", "SVGFEPointLightElement", "SVGFESpecularLightingElement", "SVGFESpotLightElement", "SVGFETileElement",
+    "SVGFETurbulenceElement", "SVGFilterElement", "SVGForeignObjectElement", "SVGGeometryElement", "SVGGradientElement", "SVGLength",
+    "SVGLengthList", "SVGLineElement", "SVGLinearGradientElement", "SVGMPathElement", "SVGMarkerElement", "SVGMaskElement", "SVGMatrix",
+    "SVGMetadataElement", "SVGNumber", "SVGNumberList", "SVGPatternElement", "SVGPoint", "SVGPointList", "SVGPolygonElement",
+    "SVGPolylineElement", "SVGPreserveAspectRatio", "SVGRadialGradientElement", "SVGRect", "SVGScriptElement", "SVGSetElement",
+    "SVGStopElement", "SVGStringList", "SVGStyleElement", "SVGSwitchElement", "SVGTSpanElement", "SVGTextContentElement",
+    "SVGTextPathElement", "SVGTextPositioningElement", "SVGTitleElement", "SVGTransform", "SVGTransformList", "SVGUnitTypes",
+    "SVGViewElement", "SpeechSynthesis", "SpeechSynthesisErrorEvent", "SpeechSynthesisEvent", "SpeechSynthesisUtterance",
+    "SpeechSynthesisVoice", "AnalyserNode", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioListener", "AudioNode",
+    "AudioParam", "AudioParamMap", "AudioProcessingEvent", "AudioScheduledSourceNode", "AudioWorklet", "AudioWorkletNode",
+    "BaseAudioContext", "BiquadFilterNode", "ChannelMergerNode", "ChannelSplitterNode", "ConstantSourceNode", "ConvolverNode",
+    "DelayNode", "DynamicsCompressorNode", "GainNode", "IIRFilterNode", "MediaElementAudioSourceNode", "MediaStreamAudioDestinationNode",
+    "MediaStreamAudioSourceNode", "OfflineAudioCompletionEvent", "OscillatorNode", "PannerNode", "PeriodicWave", "ScriptProcessorNode",
+    "StereoPannerNode", "WaveShaperNode", "CSSAnimation", "CSSConditionRule", "CSSContainerRule", "CSSCounterStyleRule",
+    "CSSFontFaceRule", "CSSFontFeatureValuesRule", "CSSGroupingRule", "CSSImportRule", "CSSKeyframeRule", "CSSKeyframesRule",
+    "CSSLayerBlockRule", "CSSLayerStatementRule", "CSSNamespaceRule", "CSSPageRule", "CSSPropertyRule", "CSSRuleList", "CSSSupportsRule",
+    "CSSTransition", "IDBCursor", "IDBCursorWithValue", "IDBIndex", "IDBObjectStore", "IDBOpenDBRequest", "IDBTransaction",
+    "IDBVersionChangeEvent", "MediaKeyMessageEvent", "MediaKeySession", "MediaKeyStatusMap", "MediaKeySystemAccess", "MediaKeys",
+    "MediaDeviceInfo", "MediaDevices", "MediaRecorder", "MediaSession", "MediaStream", "MediaStreamTrack", "MediaStreamTrackEvent",
+    "NavigationPreloadManager", "PaintRequest", "PaintRequestList", "PerformanceEventTiming", "PerformanceServerTiming",
+    "PerformanceTiming", "PerformanceNavigation", "ScreenOrientation", "ScrollAreaEvent", "SecurityPolicyViolationEvent",
+    "ServiceWorker", "ServiceWorkerRegistration", "SharedWorker", "StorageManager", "Worklet", "XSLTProcessor", "CaretPosition",
+    "DeviceMotionEvent", "DeviceOrientationEvent", "Credential", "CredentialsContainer", "PublicKeyCredential", "AuthenticatorResponse",
+    "AuthenticatorAttestationResponse", "AuthenticatorAssertionResponse", "GeolocationCoordinates", "GeolocationPosition",
+    "GeolocationPositionError", "GamepadButton", "GamepadEvent", "VTTCue", "VTTRegion", "TextTrackCue", "TextTrackCueList",
+    "TextTrackList", "VideoTrackList", "AudioTrackList", "TrackEvent", "UserActivation", "WebTransport", "Directory", "FileSystem",
+    "FileSystemDirectoryEntry", "FileSystemDirectoryHandle", "FileSystemDirectoryReader", "FileSystemEntry", "FileSystemFileEntry",
+    "FileSystemFileHandle", "FileSystemHandle", "FileSystemWritableFileStream", "Lock", "MediaError", "MessageChannel",
+    "BroadcastChannel", "ByteLengthQueuingStrategy", "CountQueuingStrategy", "ReadableByteStreamController",
+    "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableStreamDefaultController", "ReadableStreamDefaultReader",
+    "WritableStreamDefaultController", "WritableStreamDefaultWriter", "TransformStreamDefaultController", "ImageBitmapRenderingContext",
+    "OffscreenCanvasRenderingContext2D", "CanvasGradient", "CanvasPattern", "TextMetrics", "WebGLActiveInfo", "WebGLBuffer",
+    "WebGLContextEvent", "WebGLFramebuffer", "WebGLProgram", "WebGLQuery", "WebGLRenderbuffer", "WebGLSampler", "WebGLShader",
+    "WebGLShaderPrecisionFormat", "WebGLSync", "WebGLTexture", "WebGLTransformFeedback", "WebGLUniformLocation",
+    "WebGLVertexArrayObject", "XPathExpression", "KeyEvent", "MutationEvent", "PopupBlockedEvent", "ContentVisibilityAutoStateChangeEvent",
+    "ElementInternals", "CustomStateSet", "FragmentDirective", "Navigation", "NavigationHistoryEntry", "NavigateEvent"])
     extraInterfaces[n] = iface(n);
   // Element subclasses must stay in the Element hierarchy.
   for (const n of Object.keys(extraInterfaces)) {
@@ -1709,6 +1757,19 @@
   extraInterfaces.NodeFilter = Object.assign(extraInterfaces.NodeFilter, { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128 });
   for (const n of Object.keys(extraInterfaces)) {
     if (!(n in G)) Object.defineProperty(G, n, { value: extraInterfaces[n], writable: true, configurable: true, enumerable: false });
+  }
+  // Window bars (always visible here) and the user-activation state.
+  for (const n of ["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"]) {
+    const bar = Object.create(G.BarProp.prototype, { visible: { get() { return true; }, enumerable: true, configurable: true } });
+    Object.defineProperty(G, n, { get() { return bar; }, set(v) {}, configurable: true, enumerable: true });
+  }
+  {
+    const ua = Object.create(G.UserActivation.prototype);
+    Object.defineProperties(ua, {
+      hasBeenActive: { get() { return USER_ACTIVATION.has; }, enumerable: true, configurable: true },
+      isActive: { get() { return performance.now() - USER_ACTIVATION.at < 5000; }, enumerable: true, configurable: true },
+    });
+    Object.defineProperty(navigator, "userActivation", { get() { return ua; }, enumerable: true, configurable: true });
   }
 
   // ---------------------------------------------------------------------

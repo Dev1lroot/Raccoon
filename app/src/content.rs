@@ -255,6 +255,8 @@ struct Doc {
     pending_sheets: usize,
     pending_scripts: usize,
     pending_fetches: HashSet<u32>,
+    /// Images fetched for `<img>` elements outside the document, by URL.
+    detached_images: HashMap<String, Vec<NodeId>>,
     media: crate::media::MediaHost,
 }
 
@@ -941,8 +943,12 @@ impl Content {
                 if id.nav != self.nav {
                     return;
                 }
-                self.pending_images = self.pending_images.saturating_sub(1);
                 let Some(doc) = self.doc.clone() else { return };
+                // Fetches for detached images do not count toward `load`.
+                let detached = doc.borrow_mut().detached_images.remove(url.as_str());
+                if detached.is_none() {
+                    self.pending_images = self.pending_images.saturating_sub(1);
+                }
                 let ok = image.is_some();
                 match image {
                     Some(img) => doc.borrow_mut().page.set_image_size(&url, img.natural.0, img.natural.1),
@@ -952,7 +958,13 @@ impl Content {
                 // <img> load/error events (pages such as YouTube keep images
                 // hidden until `load`).
                 if self.js.is_some() {
-                    let nodes: Vec<f64> = doc.borrow().page.img_nodes_for(&url).into_iter().map(|n| n.0 as f64).collect();
+                    let mut nodes: Vec<NodeId> = doc.borrow().page.img_nodes_for(&url);
+                    for n in detached.unwrap_or_default() {
+                        if !nodes.contains(&n) {
+                            nodes.push(n);
+                        }
+                    }
+                    let nodes: Vec<f64> = nodes.into_iter().map(|n| n.0 as f64).collect();
                     if !nodes.is_empty() {
                         self.call_js(move |ctx| {
                             let f: Function = ctx.globals().get("__rcImageDone")?;
@@ -1072,6 +1084,7 @@ impl Content {
             pending_sheets: 0,
             pending_scripts: 0,
             pending_fetches: HashSet::new(),
+            detached_images: HashMap::new(),
             media: self.media_host(),
         };
         let doc = Rc::new(RefCell::new(doc));
@@ -2721,6 +2734,25 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             Some(n) => computed_value(&mut d, n, &prop),
             None => String::new(),
         }
+    });
+    // An <img> outside the document still loads its source (preloading
+    // with `new Image()`); the load/error event follows.
+    def!("loadDetachedImage", |d, id: i64| -> bool {
+        let Some(n) = d.valid(id) else { return false };
+        let Some(url) = d.page.img_url(n) else { return false };
+        if !matches!(url.scheme(), "http" | "https" | "data" | "blob" | "file") {
+            return false;
+        }
+        let first = d.page.mark_image_requested(&url);
+        let waiting = d.detached_images.entry(url.to_string()).or_default();
+        if !waiting.contains(&n) {
+            waiting.push(n);
+        }
+        if first {
+            let referrer = d.page.url.clone();
+            d.loader.image(d.nav_id(), url, Some(&referrer));
+        }
+        true
     });
     def!("imageState", |d, id: i64| -> i32 {
         use raccoon_engine::page::ImageState;

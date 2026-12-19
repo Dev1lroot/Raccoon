@@ -2162,6 +2162,25 @@ impl Content {
 }
 
 /// Run a classic script: global code, sloppy mode (like `<script>`).
+/// A new realm in the same runtime; returns its global object.
+fn new_realm<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    // SAFETY: `ctx` is live and its runtime lock is held by the caller.
+    // JS_NewContext returns a context with one reference; its global object
+    // comes back as a new reference that `Value::from_raw` owns. Contexts
+    // are garbage-collected in QuickJS-ng: the realm's own functions keep
+    // it alive, so our reference can be dropped right away.
+    unsafe {
+        let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+        let nc = rquickjs::qjs::JS_NewContext(rt);
+        if nc.is_null() {
+            return Err(rquickjs::Error::Allocation);
+        }
+        let g = rquickjs::qjs::JS_GetGlobalObject(nc);
+        rquickjs::qjs::JS_FreeContext(nc);
+        Ok(Value::from_raw(ctx.clone(), g))
+    }
+}
+
 /// Run a classic script. `name` is what stack traces and error reports
 /// show: the script URL, or the page URL for inline scripts.
 fn eval_classic<'js>(ctx: &Ctx<'js>, src: String, name: &str) -> rquickjs::Result<Value<'js>> {
@@ -2775,6 +2794,9 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
 
     // --- media (js/media.js) ------------------------------------------
     def!("mediaScript", |_d| -> String { MEDIA_JS.to_owned() });
+    // A fresh JS realm (its own Object, Function, ...) for an about:blank
+    // iframe's window; the prelude fills in the browser parts.
+    h.set("newRealm", Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> { new_realm(&ctx) })?)?;
     def!("mediaSupports", |d, ty: String, mse: bool| -> String {
         let r = crate::media::supports(&ty, &d.media.limits, mse);
         mlog!("supports {ty:?} (mse {mse}) -> {r:?}");

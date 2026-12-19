@@ -679,7 +679,51 @@
   }
   reflectUrl(HTMLFormElement, ["action"]);
   reflect(HTMLFormElement, ["method", "name", "target", "enctype"]);
-  class HTMLIFrameElement extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } }
+  // Same-origin about:blank frames get a window: a separate JS realm (own
+  // intrinsics) with an empty document; browser APIs come from this window.
+  // Frames that load a document are not supported yet (null).
+  const FRAME_WIN = new WeakMap();
+  let PLATFORM_GLOBALS = [];
+  function frameWindow(el) {
+    let w = FRAME_WIN.get(el);
+    if (w) return w;
+    w = H.newRealm();
+    FRAME_WIN.set(el, w);
+    const doc = G.document.implementation.createHTMLDocument("");
+    const val = (k, v) => Object.defineProperty(w, k, { value: v, writable: true, configurable: true, enumerable: true });
+    const get = (k, f) => Object.defineProperty(w, k, { get: f, configurable: true, enumerable: true });
+    for (const k of PLATFORM_GLOBALS) {
+      if (k in w) continue;
+      const d = Object.getOwnPropertyDescriptor(G, k);
+      if (!d) continue;
+      if (d.get || d.set) Object.defineProperty(w, k, { get: d.get ? () => G[k] : undefined, set: d.set ? v => { G[k] = v; } : undefined, configurable: true, enumerable: d.enumerable });
+      else Object.defineProperty(w, k, { value: d.value, writable: true, configurable: true, enumerable: d.enumerable });
+    }
+    get("window", () => w); get("self", () => w); get("frames", () => w);
+    get("parent", () => G); get("top", () => G.top || G);
+    get("frameElement", () => el);
+    get("document", () => doc);
+    val("opener", null);
+    val("name", el.getAttribute("name") || "");
+    val("length", 0);
+    val("location", { href: "about:blank", protocol: "about:", host: "", hostname: "", port: "", pathname: "blank", search: "", hash: "",
+      origin: G.location.origin, ancestorOrigins: [G.location.origin], toString() { return "about:blank"; }, assign() {}, replace() {}, reload() {} });
+    // The frame's own Function.prototype.toString must also see built-ins.
+    const t = function toString() { return nativeToString.call(this); };
+    NATIVE.add(t);
+    try { Object.defineProperty(w.Function.prototype, "toString", { value: t, writable: true, configurable: true, enumerable: false }); } catch (e) {}
+    try { Object.defineProperty(w, Symbol.toStringTag, { value: "Window", configurable: true }); } catch (e) {}
+    return w;
+  }
+  class HTMLIFrameElement extends HTMLElement {
+    get contentWindow() {
+      if (!this.isConnected) return null;
+      const src = (this.getAttribute("src") || "").trim();
+      if (src && src !== "about:blank") return null;
+      return frameWindow(this);
+    }
+    get contentDocument() { const w = this.contentWindow; return w ? w.document : null; }
+  }
   reflectUrl(HTMLIFrameElement, ["src"]);
   // Canvas: a 2D context that accepts drawing calls but does not draw yet,
   // so pages that draw decorations keep working. WebGL is unavailable.
@@ -1671,6 +1715,8 @@
   // Install globals
   // ---------------------------------------------------------------------
   Object.setPrototypeOf(G, Window.prototype);
+  // window.length: the number of child frames.
+  Object.defineProperty(G, "length", { get() { return G.document.getElementsByTagName("iframe").length; }, set(v) {}, configurable: true, enumerable: true });
   const globals = {
     Window, Location, History, Navigator, Screen, Performance, Crypto,
     window: G, self: G, globalThis: G, frames: G, parent: G, top: G, opener: null, frameElement: null,
@@ -1725,6 +1771,7 @@
   // Object.prototype.toString gives "[object Navigator]" as in browsers.
   G.__rcSealNatives = function () {
     delete G.__rcSealNatives;
+    PLATFORM_GLOBALS = Reflect.ownKeys(G).filter(k => typeof k === "string" && !k.startsWith("__rc"));
     markNatives(G);
     for (const n of ["document", "navigator", "location", "history", "screen", "performance", "localStorage", "sessionStorage",
       "crypto", "console", "CSS", "customElements", "visualViewport", "Intl", "indexedDB", "caches", "speechSynthesis", "trustedTypes"]) {

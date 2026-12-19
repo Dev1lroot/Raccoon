@@ -201,7 +201,11 @@
     }
     removeChild(c) { const was = CE.size && c.isConnected; H.remove(idOf(c)); if (was) ceConnected(c, false); changed("childList", this, { removed: c }); return c; }
     replaceChild(n, o) { this.insertBefore(n, o); this.removeChild(o); return o; }
-    cloneNode(deep) { return wrap(H.clone(this._id, !!deep)); }
+    cloneNode(deep) {
+      const c = wrap(H.clone(this._id, !!deep));
+      if (deep) cloneTemplateContents(this, c);
+      return c;
+    }
     isEqualNode(o) { return !!o && this.nodeType === o.nodeType && (this.outerHTML || this.textContent) === (o.outerHTML || o.textContent); }
     isSameNode(o) { return this === o; }
     compareDocumentPosition(o) { return H.comparePosition(this._id, idOf(o)); }
@@ -571,6 +575,17 @@
   // Polymer edit it and stamp copies). Parsed children move into it on
   // first use; markup assigned later replaces it.
   const TEMPLATE_CONTENT = new WeakMap();
+  // The host clones the tree but not template contents (they live in
+  // fragments outside it): copy them for every nested template.
+  function cloneTemplateContents(src, dst) {
+    if ((src.nodeType !== 1 && src.nodeType !== 11) || !src.querySelectorAll) return;
+    const a = src.querySelectorAll("template");
+    if (!a.length) return;
+    const b = dst.querySelectorAll("template");
+    for (let i = 0; i < a.length && i < b.length; i++) {
+      if (TEMPLATE_CONTENT.has(a[i]) && !a[i].firstChild) TEMPLATE_CONTENT.set(b[i], a[i].content.cloneNode(true));
+    }
+  }
   class HTMLTemplateElement extends HTMLElement {
     get content() {
       let f = TEMPLATE_CONTENT.get(this);
@@ -583,7 +598,7 @@
       return f;
     }
     cloneNode(deep) {
-      const c = super.cloneNode(false);
+      const c = wrap(H.clone(this._id, false));
       if (deep) TEMPLATE_CONTENT.set(c, this.content.cloneNode(true));
       return c;
     }
@@ -594,6 +609,10 @@
     set innerHTML(v) {
       Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML").set.call(this, v);
       void this.content;
+    }
+    get outerHTML() {
+      const h = H.html(this._id, true), end = h.lastIndexOf("</template>");
+      return end < 0 ? h : h.slice(0, end) + this.innerHTML + h.slice(end);
     }
   }
   class HTMLInputElement extends HTMLElement {

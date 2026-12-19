@@ -127,6 +127,16 @@ impl<'a> Builder<'a> {
         Some(self.build_box(html, style))
     }
 
+    fn propagates_overflow(&self, node: NodeId) -> bool {
+        let Some(html) = self.doc.html_element() else { return false };
+        if node == html {
+            return true;
+        }
+        self.doc.tag_name(node) == Some("body")
+            && self.doc.parent_element(node) == Some(html)
+            && self.styles.get(html).map_or(true, |s| s.overflow == Overflow::Visible)
+    }
+
     fn kind_for(&self, node: NodeId, style: &ComputedStyle) -> BoxKind {
         let name = self.doc.tag_name(node).unwrap_or("");
         if name == "img" || (name == "input" && self.doc.element(node).and_then(|e| e.attr("type")).map_or(false, |t| t.eq_ignore_ascii_case("image"))) {
@@ -169,6 +179,17 @@ impl<'a> Builder<'a> {
     }
 
     fn build_box(&mut self, node: NodeId, style: Arc<ComputedStyle>) -> LayoutBox {
+        // CSS Overflow §3.3: the root's `overflow` (or body's, when the
+        // root's is `visible`) applies to the viewport, not to the element
+        // itself, so neither box clips its (often absolutely positioned)
+        // content.
+        let style = if style.overflow != Overflow::Visible && self.propagates_overflow(node) {
+            let mut s2 = (*style).clone();
+            s2.overflow = Overflow::Visible;
+            Arc::new(s2)
+        } else {
+            style
+        };
         let kind = self.kind_for(node, &style);
         let mut b = LayoutBox::new(kind.clone(), Some(node), style.clone());
         b.inline_level = style.display.is_inline_level();

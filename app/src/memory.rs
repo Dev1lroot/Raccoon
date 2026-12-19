@@ -318,6 +318,13 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
             DisplayItem::PopClip => w.u8(7),
             DisplayItem::BeginFixed => w.u8(8),
             DisplayItem::EndFixed => w.u8(9),
+            DisplayItem::PushRotate { deg, cx, cy } => {
+                w.u8(10);
+                w.f32(*deg);
+                w.f32(*cx);
+                w.f32(*cy);
+            }
+            DisplayItem::PopRotate => w.u8(11),
         }
     }
     w.0
@@ -360,6 +367,8 @@ pub fn decode_frame(data: &[u8]) -> Option<(DisplayList, f32)> {
             }
             6 => DisplayItem::PushClip(r.rect()?),
             7 => DisplayItem::PopClip,
+            10 => DisplayItem::PushRotate { deg: r.f32()?, cx: r.f32()?, cy: r.f32()? },
+            11 => DisplayItem::PopRotate,
             8 => DisplayItem::BeginFixed,
             9 => DisplayItem::EndFixed,
             _ => return None,

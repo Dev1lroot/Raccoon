@@ -484,6 +484,9 @@ pub struct SceneBuilder {
     pub frame: Frame,
     clip_stack: Vec<[f32; 4]>,
     scale: f32,
+    /// Rotation for instances pushed now: (sin, cos - 1, pivot x, pivot y)
+    /// in device pixels, carried in `color2` (all zero: none).
+    rot: Option<[f32; 4]>,
 }
 
 /// Where and how to draw a display list.
@@ -506,7 +509,7 @@ impl Default for SceneBuilder {
 
 impl SceneBuilder {
     pub fn new() -> SceneBuilder {
-        SceneBuilder { atlas: Atlas::new(ATLAS_SIZE), frame: Frame::default(), clip_stack: Vec::new(), scale: 1.0 }
+        SceneBuilder { atlas: Atlas::new(ATLAS_SIZE), frame: Frame::default(), clip_stack: Vec::new(), scale: 1.0, rot: None }
     }
 
     pub fn begin(&mut self, width: u32, height: u32, clear: Color) {
@@ -571,9 +574,26 @@ impl SceneBuilder {
         r[0] < c[0] + c[2] && r[0] + r[2] > c[0] && r[1] < c[1] + c[3] && r[1] + r[3] > c[1] && c[2] > 0.0 && c[3] > 0.0
     }
 
-    pub fn push(&mut self, inst: Instance) {
-        if !self.visible(&inst.rect) {
-            return;
+    pub fn push(&mut self, mut inst: Instance) {
+        match self.rot {
+            // Gradients use color2 for their second colour: drawn unrotated.
+            Some(r) if inst.params[0] != MODE_GRADIENT => {
+                inst.color2 = r;
+                // Cull by the rotated quad's bounding circle.
+                let [x, y, w, h] = inst.rect;
+                let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+                let (s, c) = (r[0], r[1] + 1.0);
+                let (rx, ry) = (r[2] + c * (cx - r[2]) - s * (cy - r[3]), r[3] + s * (cx - r[2]) + c * (cy - r[3]));
+                let rad = (w * w + h * h).sqrt() / 2.0;
+                if !self.visible(&[rx - rad, ry - rad, rad * 2.0, rad * 2.0]) {
+                    return;
+                }
+            }
+            _ => {
+                if !self.visible(&inst.rect) {
+                    return;
+                }
+            }
         }
         self.frame.instances.push(inst);
         self.frame.batches.last_mut().unwrap().count += 1;
@@ -597,6 +617,9 @@ impl SceneBuilder {
         self.push_clip([p.clip.x, p.clip.y, p.clip.w, p.clip.h]);
         let base_depth = self.clip_stack.len();
         let mut fixed = 0u32;
+        // Active rotations: (degrees, pivot) in device pixels.
+        let mut rots: Vec<(f32, f32, f32)> = Vec::new();
+        let saved_rot = self.rot.take();
         let shadows = quality::shadows();
         let gradients = quality::gradients();
         for item in items {
@@ -741,8 +764,24 @@ impl SceneBuilder {
                 }
                 DisplayItem::BeginFixed => fixed += 1,
                 DisplayItem::EndFixed => fixed = fixed.saturating_sub(1),
+                DisplayItem::PushRotate { deg, cx, cy } => {
+                    // Nested rotations add up about the innermost pivot.
+                    let total = rots.last().map_or(0.0, |r| r.0) + deg;
+                    let (px, py) = (p.origin.0 + cx * s, p.origin.1 + (cy + dy) * s);
+                    rots.push((total, px, py));
+                    let a = total.to_radians();
+                    self.rot = Some([a.sin(), a.cos() - 1.0, px, py]);
+                }
+                DisplayItem::PopRotate => {
+                    rots.pop();
+                    self.rot = rots.last().map(|&(d, px, py)| {
+                        let a = d.to_radians();
+                        [a.sin(), a.cos() - 1.0, px, py]
+                    });
+                }
             }
         }
+        self.rot = saved_rot;
         while self.clip_stack.len() >= base_depth {
             self.pop_clip();
             if self.clip_stack.len() == 1 {

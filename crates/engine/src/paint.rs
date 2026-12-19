@@ -25,6 +25,9 @@ pub enum DisplayItem {
     /// Items until `EndFixed` do not scroll.
     BeginFixed,
     EndFixed,
+    /// Items until `PopRotate` are turned `deg` clockwise about (cx, cy).
+    PushRotate { deg: f32, cx: f32, cy: f32 },
+    PopRotate,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,7 +66,18 @@ type DisplayList_ = Vec<DisplayItem>;
 /// or translucent.
 fn forms_stacking_context(b: &LayoutBox) -> bool {
     let s = &b.style;
-    (s.is_positioned() && s.z_index.is_some()) || matches!(s.position, Position::Fixed | Position::Sticky) || s.opacity < 1.0 || b.fixed
+    (s.is_positioned() && s.z_index.is_some()) || matches!(s.position, Position::Fixed | Position::Sticky) || s.opacity < 1.0 || b.fixed || s.rotation() != 0.0
+}
+
+/// `transform: rotate()` about the transform origin, if any.
+fn rotation_of(b: &LayoutBox) -> Option<DisplayItem> {
+    let deg = b.style.rotation();
+    if deg == 0.0 {
+        return None;
+    }
+    let bb = b.border_box();
+    let (ox, oy) = b.style.transform_origin;
+    Some(DisplayItem::PushRotate { deg, cx: bb.x + ox.resolve(bb.w), cy: bb.y + oy.resolve(bb.h) })
 }
 
 fn radii_of(b: &LayoutBox, rect: &Rect) -> [f32; 4] {
@@ -260,11 +274,19 @@ impl<'a> Painter<'a> {
             Rect::new(bb.x, bb.bottom() - w[2], bb.w, w[2]),
             Rect::new(bb.x, bb.y, w[3], bb.h),
         ];
+        // Sides of different colours meet on a diagonal at the corners
+        // (what CSS triangles and arrows are made of).
+        let mitre = (0..4).any(|i| w[i] > 0.0 && w[(i + 1) % 4] > 0.0 && colors[i] != colors[(i + 1) % 4]);
         for i in 0..4 {
             if w[i] <= 0.0 || colors[i].is_transparent() {
                 continue;
             }
             let r = sides[i];
+            let solid = !matches!(s.border_style[i], BorderStyle::Dashed | BorderStyle::Dotted) && !(s.border_style[i] == BorderStyle::Double && w[i] >= 3.0);
+            if mitre && solid {
+                self.mitred_side(bb, w, i, colors[i]);
+                continue;
+            }
             match s.border_style[i] {
                 BorderStyle::Dashed | BorderStyle::Dotted => {
                     let horizontal = i % 2 == 0;
@@ -293,6 +315,55 @@ impl<'a> Painter<'a> {
                     self.out.push(DisplayItem::Rect { rect: bb2, color: colors[i], radii: [0.0; 4], blur: 0.0 });
                 }
                 _ => self.out.push(DisplayItem::Rect { rect: r, color: colors[i], radii: [0.0; 4], blur: 0.0 }),
+            }
+        }
+    }
+
+    /// One border side as a trapezoid whose ends slant to the corners
+    /// shared with its neighbours, drawn as thin strips.
+    fn mitred_side(&mut self, bb: &Rect, w: [f32; 4], i: usize, color: Color) {
+        let depth = w[i];
+        // Neighbours before and after along the side (top: left, right).
+        let (wa, wb) = match i {
+            0 => (w[3], w[1]),
+            1 => (w[0], w[2]),
+            2 => (w[3], w[1]),
+            _ => (w[0], w[2]),
+        };
+        let steps = depth.ceil().clamp(1.0, 64.0) as usize;
+        let step = depth / steps as f32;
+        let mut push = |r: Rect| {
+            if r.w > 0.0 && r.h > 0.0 {
+                self.out.push(DisplayItem::Rect { rect: r, color, radii: [0.0; 4], blur: 0.0 });
+            }
+        };
+        // Strip edges on whole pixels, so neighbouring strips do not
+        // leave half-covered seams.
+        let span = |from: f32, d0: f32, d1: f32, sign: f32| -> (f32, f32) {
+            let (a, b) = ((from + sign * d0).round(), (from + sign * d1).round());
+            (a.min(b), (a - b).abs())
+        };
+        for k in 0..steps {
+            // Depth into the border at this strip's middle, 0..1.
+            let t = (k as f32 + 0.5) / steps as f32;
+            let (d0, d1) = (k as f32 * step, (k + 1) as f32 * step);
+            match i {
+                0 => {
+                    let (y, h) = span(bb.y, d0, d1, 1.0);
+                    push(Rect::new(bb.x + t * wa, y, bb.w - t * (wa + wb), h))
+                }
+                2 => {
+                    let (y, h) = span(bb.bottom(), d0, d1, -1.0);
+                    push(Rect::new(bb.x + t * wa, y, bb.w - t * (wa + wb), h))
+                }
+                1 => {
+                    let (x, w) = span(bb.right(), d0, d1, -1.0);
+                    push(Rect::new(x, bb.y + t * wa, w, bb.h - t * (wa + wb)))
+                }
+                _ => {
+                    let (x, w) = span(bb.x, d0, d1, 1.0);
+                    push(Rect::new(x, bb.y + t * wa, w, bb.h - t * (wa + wb)))
+                }
             }
         }
     }
@@ -484,6 +555,19 @@ impl<'a> Painter<'a> {
 
     /// Paint a box and its in-flow descendants; positioned descendants are deferred.
     fn paint_flow<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>, skip_bg: bool) {
+        // paint_context (skip_bg) has already applied the box's rotation.
+        let rot = if skip_bg { None } else { rotation_of(b) };
+        let rotated = rot.is_some();
+        if let Some(r) = rot {
+            self.out.push(r);
+        }
+        self.paint_flow_inner(b, opacity, deferred, clips, skip_bg);
+        if rotated {
+            self.out.push(DisplayItem::PopRotate);
+        }
+    }
+
+    fn paint_flow_inner<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>, skip_bg: bool) {
         let opacity = opacity * b.style.opacity;
         if opacity <= 0.003 {
             return;
@@ -700,6 +784,11 @@ impl<'a> Painter<'a> {
         for c in clips {
             self.out.push(DisplayItem::PushClip(*c));
         }
+        let rot = rotation_of(b);
+        let rotated = rot.is_some();
+        if let Some(r) = rot {
+            self.out.push(r);
+        }
         let mut deferred: Vec<Deferred> = Vec::new();
         let mut cl = Vec::new();
         let b_op = opacity * b.style.opacity;
@@ -721,6 +810,9 @@ impl<'a> Painter<'a> {
             self.paint_deferred(d);
         }
         let _ = own_opacity;
+        if rotated {
+            self.out.push(DisplayItem::PopRotate);
+        }
         for _ in clips {
             self.out.push(DisplayItem::PopClip);
         }

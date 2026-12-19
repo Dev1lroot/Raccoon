@@ -23,6 +23,13 @@ void main() {
     vec2 corner = vec2(float(vid & 1), float((vid >> 1) & 1));
     vec2 pos = a_rect.xy + corner * a_rect.zw;
     pos.x += a_extra.z * (1.0 - corner.y) * a_rect.w;
+    // Rotation (sin, cos - 1, pivot) in color2, except for gradients.
+    if (int(a_params.x + 0.5) != 4 && (a_color2.x != 0.0 || a_color2.y != 0.0)) {
+        float sn = a_color2.x;
+        float cs = a_color2.y + 1.0;
+        vec2 d = pos - a_color2.zw;
+        pos = a_color2.zw + vec2(cs * d.x - sn * d.y, sn * d.x + cs * d.y);
+    }
     v_half = a_rect.zw * 0.5;
     v_local = corner * a_rect.zw - v_half;
     v_uv = mix(a_uv.xy, a_uv.zw, corner);

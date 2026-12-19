@@ -332,6 +332,12 @@ pub struct ComputedStyle {
     /// refer to the box's own border box. Other transform functions are
     /// not applied.
     pub translate: Option<(Len, Len)>,
+    /// Rotation from `transform` (rotate(), matrix()) in degrees, clockwise.
+    pub transform_rotate: f32,
+    /// The `rotate` property, in degrees.
+    pub rotate_prop: f32,
+    /// `transform-origin` (x, y) against the border box.
+    pub transform_origin: (Len, Len),
     pub box_shadow: Option<(Color, f32, f32, f32)>,
     pub grid_columns: usize,
     /// `mask-image` is set; we cannot apply masks, so the box's own
@@ -421,6 +427,9 @@ impl Default for ComputedStyle {
             appearance_none: false,
             user_select_none: false,
             accent_color: None,
+            transform_rotate: 0.0,
+            rotate_prop: 0.0,
+            transform_origin: (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 }),
             translate: None,
             box_shadow: None,
             grid_columns: 0,
@@ -1773,7 +1782,51 @@ impl<'a> Applier<'a> {
                     s.inset[side(name)] = l;
                 }
             }
+            "rotate" => {
+                s.rotate_prop = if id == "none" { 0.0 } else { v.iter().find_map(angle_deg).unwrap_or(0.0) };
+            }
+            "transform-origin" | "-webkit-transform-origin" => {
+                let parts: Vec<&Cv> = v.iter().filter(|c| !c.is_ws()).collect();
+                let mut o = (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 });
+                let pct = |p: f32| Len { px: 0.0, pct: p };
+                for (k, c) in parts.iter().take(2).enumerate() {
+                    match c.ident().map(|i| i.to_ascii_lowercase()).as_deref() {
+                        Some("left") => o.0 = pct(0.0),
+                        Some("right") => o.0 = pct(100.0),
+                        Some("top") => o.1 = pct(0.0),
+                        Some("bottom") => o.1 = pct(100.0),
+                        Some("center") => {}
+                        _ => {
+                            if let Some(l) = len(c) {
+                                if k == 0 {
+                                    o.0 = l;
+                                } else {
+                                    o.1 = l;
+                                }
+                            }
+                        }
+                    }
+                }
+                s.transform_origin = o;
+            }
             "transform" | "translate" => {
+                if name == "transform" {
+                    s.transform_rotate = 0.0;
+                    for c in v {
+                        if let Cv::Func(f, args) = c {
+                            match f.to_ascii_lowercase().as_str() {
+                                "rotate" | "rotatez" => s.transform_rotate += args.iter().find_map(angle_deg).unwrap_or(0.0),
+                                "matrix" => {
+                                    let n: Vec<f32> = args.iter().filter_map(|a| match a { Cv::T(Token::Number(n)) => Some(*n), _ => None }).collect();
+                                    if n.len() == 6 {
+                                        s.transform_rotate += n[1].atan2(n[0]).to_degrees();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 let lens = |args: &[Cv]| -> Vec<Len> { args.iter().filter(|c| !c.is_ws() && !matches!(c, Cv::T(Token::Comma))).filter_map(|c| len(c)).collect() };
                 let mut acc = (Len::ZERO, Len::ZERO);
                 let mut any = false;
@@ -2441,7 +2494,12 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "visibility" => s.visibility_hidden = src.visibility_hidden,
         "pointer-events" => s.pointer_events_none = src.pointer_events_none,
         "opacity" => s.opacity = src.opacity,
-        "transform" | "translate" => s.translate = src.translate,
+        "transform" | "translate" => {
+            s.translate = src.translate;
+            s.transform_rotate = src.transform_rotate;
+        }
+        "rotate" => s.rotate_prop = src.rotate_prop,
+        "transform-origin" | "-webkit-transform-origin" => s.transform_origin = src.transform_origin,
         "content" => s.content = src.content.clone(),
         "flex-grow" => s.flex_grow = src.flex_grow,
         "flex-shrink" => s.flex_shrink = src.flex_shrink,
@@ -2744,6 +2802,29 @@ impl<'a> StyleEngine<'a> {
             // nothing
         }
         s
+    }
+}
+
+/// An angle token in degrees (0 may be unitless).
+fn angle_deg(c: &Cv) -> Option<f32> {
+    match c {
+        Cv::T(Token::Dimension(v, u)) => match u.to_ascii_lowercase().as_str() {
+            "deg" => Some(*v),
+            "rad" => Some(v.to_degrees()),
+            "turn" => Some(v * 360.0),
+            "grad" => Some(v * 0.9),
+            _ => None,
+        },
+        Cv::T(Token::Number(n)) if *n == 0.0 => Some(0.0),
+        _ => None,
+    }
+}
+
+impl ComputedStyle {
+    /// Total rotation in degrees (transform plus the rotate property).
+    pub fn rotation(&self) -> f32 {
+        let r = (self.transform_rotate + self.rotate_prop) % 360.0;
+        if r.abs() < 0.01 { 0.0 } else { r }
     }
 }
 

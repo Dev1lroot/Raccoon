@@ -141,19 +141,39 @@ impl SoftRenderer {
                     continue;
                 }
                 let skew = inst.extra[2];
-                let x0 = (r[0].floor() as i32).max(sx0);
-                let y0 = (r[1].floor() as i32).max(sy0);
-                let x1 = ((r[0] + r[2] + skew * r[3]).ceil() as i32).min(sx1);
-                let y1 = ((r[1] + r[3]).ceil() as i32).min(sy1);
-                for py in y0..y1 {
-                    let fy = py as f32 + 0.5;
-                    let cy = (fy - r[1]) / r[3];
-                    if !(0.0..=1.0).contains(&cy) {
-                        continue;
+                // Rotation as in the vertex shader (sin, cos - 1, pivot).
+                let c2 = inst.color2;
+                let rotated = (inst.params[0] + 0.5) as i32 != 4 && (c2[0] != 0.0 || c2[1] != 0.0);
+                let (sn, cs) = (c2[0], c2[1] + 1.0);
+                let (bx0, by0, bx1, by1) = if rotated {
+                    let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                    for (qx, qy) in [(r[0], r[1]), (r[0] + r[2], r[1]), (r[0], r[1] + r[3]), (r[0] + r[2], r[1] + r[3])] {
+                        let (dx, dy) = (qx - c2[2], qy - c2[3]);
+                        let (x, y) = (c2[2] + cs * dx - sn * dy, c2[3] + sn * dx + cs * dy);
+                        b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
                     }
-                    let shift = skew * (1.0 - cy) * r[3];
+                    b
+                } else {
+                    (r[0], r[1], r[0] + r[2] + skew * r[3], r[1] + r[3])
+                };
+                let x0 = (bx0.floor() as i32).max(sx0);
+                let y0 = (by0.floor() as i32).max(sy0);
+                let x1 = (bx1.ceil() as i32).min(sx1);
+                let y1 = (by1.ceil() as i32).min(sy1);
+                for py in y0..y1 {
                     for px in x0..x1 {
-                        let fx = px as f32 + 0.5 - shift;
+                        // Pixel centre back in the quad's unrotated frame.
+                        let (mut fx, mut fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                        if rotated {
+                            let (dx, dy) = (fx - c2[2], fy - c2[3]);
+                            fx = c2[2] + cs * dx + sn * dy;
+                            fy = c2[3] - sn * dx + cs * dy;
+                        }
+                        let cy = (fy - r[1]) / r[3];
+                        if !(0.0..=1.0).contains(&cy) {
+                            continue;
+                        }
+                        let fx = fx - skew * (1.0 - cy) * r[3];
                         let cx = (fx - r[0]) / r[2];
                         if !(0.0..=1.0).contains(&cx) {
                             continue;

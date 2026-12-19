@@ -270,7 +270,11 @@ pub struct ComputedStyle {
     pub visibility_hidden: bool,
     /// `pointer-events: none`: the box is not a target for the mouse.
     pub pointer_events_none: bool,
+    /// Combined overflow of both axes: Scroll if either scrolls, else
+    /// Hidden if either clips (from overflow_x/overflow_y).
     pub overflow: Overflow,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
     pub font_family: Arc<Vec<String>>,
     pub font_size: f32,
     pub font_weight: u16,
@@ -355,6 +359,8 @@ impl Default for ComputedStyle {
             visibility_hidden: false,
             pointer_events_none: false,
             overflow: Overflow::Visible,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
             font_family: Arc::new(vec!["serif".into()]),
             font_size: 16.0,
             font_weight: 400,
@@ -1378,12 +1384,25 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
         "overflow" => {
             if let Some(f) = w.first() {
                 out.push(("overflow-x".into(), vec![(*f).clone()]));
+                out.push(("overflow-y".into(), vec![(*w.get(1).unwrap_or(f)).clone()]));
             }
         }
         "text-decoration" => out.push(("text-decoration-line".into(), v.to_vec())),
         "white-space-collapse" => out.push(("white-space".into(), v.to_vec())),
         "-webkit-box-flex" => out.push(("flex-grow".into(), v.to_vec())),
         _ => out.push((name.to_owned(), v.to_vec())),
+    }
+}
+
+/// One axis visible and the other not makes the visible one auto (CSS
+/// Overflow 3 §3.1), so either axis scrolling makes the box scrollable.
+fn combine_overflow(x: Overflow, y: Overflow) -> Overflow {
+    if x == Overflow::Scroll || y == Overflow::Scroll {
+        Overflow::Scroll
+    } else if x == Overflow::Hidden || y == Overflow::Hidden {
+        Overflow::Hidden
+    } else {
+        Overflow::Visible
     }
 }
 
@@ -1935,9 +1954,12 @@ impl<'a> Applier<'a> {
                     "scroll" | "auto" | "overlay" => Overflow::Scroll,
                     _ => Overflow::Visible,
                 };
-                if name == "overflow-x" || o != Overflow::Visible {
-                    s.overflow = o;
+                if name == "overflow-x" {
+                    s.overflow_x = o;
+                } else {
+                    s.overflow_y = o;
                 }
+                s.overflow = combine_overflow(s.overflow_x, s.overflow_y);
             }
             "font-size" => {}
             "font-family" => {
@@ -2280,7 +2302,11 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "flex-grow" => s.flex_grow = src.flex_grow,
         "flex-shrink" => s.flex_shrink = src.flex_shrink,
         "flex-basis" => s.flex_basis = src.flex_basis,
-        "overflow-x" | "overflow-y" => s.overflow = src.overflow,
+        "overflow-x" | "overflow-y" => {
+            s.overflow_x = src.overflow_x;
+            s.overflow_y = src.overflow_y;
+            s.overflow = src.overflow;
+        }
         "vertical-align" => s.vertical_align = src.vertical_align,
         _ => {}
     }

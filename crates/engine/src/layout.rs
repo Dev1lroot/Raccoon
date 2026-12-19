@@ -1994,7 +1994,12 @@ impl LayoutBox {
                     (mn, mx * n + s.column_gap.px * (n - 1.0))
                 }
                 BoxKind::Table => {
+                    // Columns are as wide as their widest cell, so the
+                    // table's widths are sums of per-column maxima (cells
+                    // spanning columns count towards the row totals).
                     let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
+                    let mut cmin: Vec<f32> = Vec::new();
+                    let mut cmax: Vec<f32> = Vec::new();
                     let mut mn: f32 = 0.0;
                     let mut mx: f32 = 0.0;
                     for r in self.children.iter_mut() {
@@ -2003,11 +2008,31 @@ impl LayoutBox {
                             let n = r.children.len() as f32;
                             mn = mn.max(a + spacing * (n + 1.0));
                             mx = mx.max(b + spacing * (n + 1.0));
+                            let mut c = 0usize;
+                            for cell in r.children.iter_mut() {
+                                let span = match cell.kind {
+                                    BoxKind::TableCell { colspan, .. } => colspan.clamp(1, 1000) as usize,
+                                    _ => 1,
+                                };
+                                if span == 1 {
+                                    let (ca, cb) = cell.intrinsic(ctx);
+                                    if cmin.len() <= c {
+                                        cmin.resize(c + 1, 0.0);
+                                        cmax.resize(c + 1, 0.0);
+                                    }
+                                    cmin[c] = cmin[c].max(ca);
+                                    cmax[c] = cmax[c].max(cb);
+                                }
+                                c += span;
+                            }
                         } else {
                             let (a, _) = r.intrinsic(ctx);
                             mn = mn.max(a);
                         }
                     }
+                    let gaps = spacing * (cmin.len() as f32 + 1.0);
+                    mn = mn.max(cmin.iter().sum::<f32>() + gaps);
+                    mx = mx.max(cmax.iter().sum::<f32>() + gaps);
                     (mn, mx)
                 }
                 BoxKind::TableRow => {

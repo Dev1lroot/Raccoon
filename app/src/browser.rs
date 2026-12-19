@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use raccoon_engine::font::{FaceId, FaceStyle};
 use raccoon_engine::{Color, DisplayList, FontContext, Rect};
@@ -290,6 +290,10 @@ pub struct Browser {
     scale: f32,
     size: (u32, u32),
     drag_scroll: Option<f32>,
+    /// The scroll container the current burst of wheel ticks scrolls, and
+    /// when it last did: ticks it cannot take do not chain to the page
+    /// until the burst ends (as browsers latch wheel transactions).
+    wheel_latch: Option<(raccoon_engine::dom::NodeId, Instant)>,
     touch: Option<(u64, f32, f32, bool)>,
     start_url: Url,
     cursor: CursorIcon,
@@ -361,6 +365,7 @@ impl Browser {
             scale: 1.0,
             size: (1, 1),
             drag_scroll: None,
+            wheel_latch: None,
             touch: None,
             start_url,
             cursor: CursorIcon::Default,
@@ -1916,10 +1921,26 @@ impl Browser {
         // scroll this way takes the wheel; otherwise the page scrolls.
         let c = self.content_rect();
         let (mx, my) = ((self.mouse.0 - c.x) / self.scale, (self.mouse.1 - c.y) / self.scale);
+        let latched = self.wheel_latch.filter(|(_, t)| t.elapsed() < Duration::from_millis(400)).map(|(n, _)| n);
         if let Some(t) = self.tabs.get_mut(self.active) {
             let inside = mx >= 0.0 && my >= 0.0 && self.mouse.0 < c.x + c.w && self.mouse.1 < c.y + c.h;
             if inside {
                 let py = my + t.scroll_y;
+                if let Some(n) = latched {
+                    if let Some(r) = t.scrollers.iter_mut().find(|r| r.node == n) {
+                        let y = if r.fixed { my } else { py };
+                        if r.rect.contains(mx, y) {
+                            self.wheel_latch = Some((n, Instant::now()));
+                            let ny = (r.y + dy).clamp(0.0, r.max_y);
+                            let d = ny - r.y;
+                            if d != 0.0 {
+                                r.y = ny;
+                                t.content.send(Cmd::ScrollBox { node: r.node.0 as i64, dx: 0.0, dy: d });
+                            }
+                            return;
+                        }
+                    }
+                }
                 if let Some(r) = t.scrollers.iter_mut().rev().find(|r| {
                     let y = if r.fixed { my } else { py };
                     r.rect.contains(mx, y) && r.can_scroll(0.0, dy)
@@ -1928,9 +1949,11 @@ impl Browser {
                     let d = ny - r.y;
                     r.y = ny;
                     t.content.send(Cmd::ScrollBox { node: r.node.0 as i64, dx: 0.0, dy: d });
+                    self.wheel_latch = Some((r.node, Instant::now()));
                     return;
                 }
             }
+            self.wheel_latch = None;
             let max = (t.content_height() - vh).max(0.0);
             let ny = (t.scroll_y + dy).clamp(0.0, max);
             if ny != t.scroll_y {

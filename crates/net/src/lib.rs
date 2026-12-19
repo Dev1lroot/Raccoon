@@ -237,6 +237,8 @@ pub enum Dest {
     Style,
     Image,
     Script,
+    /// Web fonts (@font-face).
+    Font,
     /// fetch()/XMLHttpRequest from a page.
     Empty,
 }
@@ -247,6 +249,7 @@ impl Dest {
             Dest::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Dest::Style => "text/css,*/*;q=0.1",
             Dest::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            Dest::Font => "application/font-woff2;q=1.0,application/font-woff;q=0.9,*/*;q=0.8",
             Dest::Script | Dest::Empty => "*/*",
         }
     }
@@ -256,6 +259,7 @@ impl Dest {
             Dest::Style => "style",
             Dest::Image => "image",
             Dest::Script => "script",
+            Dest::Font => "font",
             Dest::Empty => "empty",
         }
     }
@@ -388,7 +392,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
             .set("Sec-Fetch-Mode", match dest {
                 Dest::Document => "navigate",
                 Dest::Image | Dest::Style | Dest::Script => "no-cors",
-                Dest::Empty => "cors",
+                Dest::Empty | Dest::Font => "cors",
             })
             .set("Sec-Fetch-Site", site);
         if dest == Dest::Document {

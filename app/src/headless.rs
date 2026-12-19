@@ -68,6 +68,31 @@ pub fn load_page(url: &Url, opts: &Options, fonts: &mut FontContext) -> Result<(
         }
     }
     page.layout(fonts, vw, vh);
+    // Web fonts, then images (fonts change text sizes and so layout).
+    let mut pending = 0usize;
+    let budget = raccoon_gfx::quality::web_fonts() as usize;
+    loop {
+        for u in page.take_font_requests(budget) {
+            loader.font(id, u, Some(&page.url));
+            pending += 1;
+        }
+        if pending == 0 {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(LoadEvent::Font { url, data, .. }) => {
+                let face = data.and_then(|d| fonts.load_web_font(url.as_str(), d));
+                page.add_font(&url, face);
+                pending -= 1;
+                if pending == 0 {
+                    page.layout(fonts, vw, vh);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     // Images.
     let mut pending = 0usize;
     loop {

@@ -53,6 +53,9 @@ Environment variables:
 images (256 px on Potato, which also skips images entirely), drop shadows and
 gradients, use a 4 MiB instead of 16/64 MiB glyph atlas, and cap animation at
 15 or 30 frames per second. Machines with 1 GB of RAM or less start on Low.
+Web fonts (`@font-face`, WOFF/WOFF2/TTF/OTF) are loaded only for families a
+page's styles actually use, up to 0 (Potato), 2 (Low), 6 (Medium), 12 (High)
+or 24 (Ultra) font files per page; the rest fall back to system fonts.
 The level also bounds video:
 
 | Level | Largest video | Frames drawn | Compressed buffer (video + audio) | Autoplay |

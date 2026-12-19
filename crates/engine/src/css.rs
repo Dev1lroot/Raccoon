@@ -409,6 +409,91 @@ pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     /// `@import` URLs (unresolved), with their media conditions.
     pub imports: Vec<(String, Vec<MediaQueryList>)>,
+    pub font_faces: Vec<FontFaceRule>,
+}
+
+/// An `@font-face` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFaceRule {
+    /// Lower-case family name.
+    pub family: String,
+    /// Usable sources in order (URLs as written until absolutized).
+    pub src: Vec<String>,
+    /// Weight range (a single weight is lo == hi).
+    pub weight: (u16, u16),
+    pub italic: bool,
+    pub media: Vec<MediaQueryList>,
+}
+
+fn parse_font_face(decls: &[Declaration], media: &[MediaQueryList]) -> Option<FontFaceRule> {
+    let mut family = None;
+    let mut src = Vec::new();
+    let mut weight = (400u16, 400u16);
+    let mut italic = false;
+    for d in decls {
+        let toks: Vec<&Cv> = d.value.iter().filter(|c| !c.is_ws()).collect();
+        match d.name.as_str() {
+            "font-family" => {
+                family = match toks.first() {
+                    Some(Cv::T(Token::Str(s))) => Some(s.trim().to_ascii_lowercase()),
+                    _ => {
+                        let words: Vec<&str> = toks.iter().filter_map(|c| c.ident()).collect();
+                        (!words.is_empty()).then(|| words.join(" ").to_ascii_lowercase())
+                    }
+                };
+            }
+            "src" => {
+                // url(...) [format(...)] [tech(...)], ...  local() is skipped:
+                // we do not search system fonts by full name.
+                for part in d.value.split(|c| matches!(c, Cv::T(Token::Comma))) {
+                    let mut url = None;
+                    let mut ok = true;
+                    for c in part {
+                        match c {
+                            Cv::T(Token::Url(u)) => url = Some(u.clone()),
+                            Cv::Func(f, args) if f.eq_ignore_ascii_case("url") => {
+                                if let Some(Cv::T(Token::Str(s))) = args.iter().find(|a| !a.is_ws()) {
+                                    url = Some(s.clone());
+                                }
+                            }
+                            Cv::Func(f, args) if f.eq_ignore_ascii_case("format") => {
+                                let fmt = args.iter().find_map(|a| match a {
+                                    Cv::T(Token::Str(s)) => Some(s.to_ascii_lowercase()),
+                                    Cv::T(Token::Ident(s)) => Some(s.to_ascii_lowercase()),
+                                    _ => None,
+                                });
+                                if let Some(f) = fmt {
+                                    ok = matches!(f.as_str(), "woff2" | "woff" | "truetype" | "opentype" | "woff2-variations" | "woff-variations" | "truetype-variations" | "opentype-variations");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(u) = url.filter(|u| ok && !u.ends_with(".eot") && !u.contains(".svg")) {
+                        src.push(u);
+                    }
+                }
+            }
+            "font-weight" => {
+                let w = |c: &&Cv| match c {
+                    Cv::T(Token::Number(n)) => Some(n.clamp(1.0, 1000.0) as u16),
+                    Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("bold") => Some(700),
+                    Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("normal") => Some(400),
+                    _ => None,
+                };
+                let ws: Vec<u16> = toks.iter().filter_map(w).collect();
+                if let Some(&lo) = ws.first() {
+                    weight = (lo, *ws.get(1).unwrap_or(&lo));
+                }
+            }
+            "font-style" => {
+                italic = toks.first().and_then(|c| c.ident()).map_or(false, |s| s.eq_ignore_ascii_case("italic") || s.eq_ignore_ascii_case("oblique"));
+            }
+            _ => {}
+        }
+    }
+    let family = family?;
+    (!src.is_empty()).then(|| FontFaceRule { family, src, weight, italic, media: media.to_vec() })
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
@@ -528,6 +613,13 @@ fn at_rule(
             if let Some(b) = block {
                 if eval_supports(prelude) {
                     parse_rule_list(b, media, sheet, false);
+                }
+            }
+        }
+        "font-face" => {
+            if let Some(b) = block {
+                if let Some(f) = parse_font_face(&parse_declarations(b), media) {
+                    sheet.font_faces.push(f);
                 }
             }
         }
@@ -1053,12 +1145,24 @@ pub enum MediaFeature {
     Always(bool),
 }
 
+/// A media condition (Media Queries 4): features combined with not,
+/// and, or.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaCond {
+    /// A feature test; range syntax may expand to several (all must hold).
+    Features(Vec<MediaFeature>),
+    Not(Box<MediaCond>),
+    And(Vec<MediaCond>),
+    Or(Vec<MediaCond>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaQuery {
     pub negated: bool,
     /// `None` = all / screen.
     pub matches_type: bool,
-    pub features: Vec<MediaFeature>,
+    /// The condition after the media type (None: no condition).
+    pub cond: Option<MediaCond>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1119,6 +1223,16 @@ fn parse_plain_feature(toks: &[&Cv]) -> MediaFeature {
             Some(MediaFeature::Always(false))
         }
         "color" | "monochrome" | "grid" => Some(MediaFeature::Always(name == "color")),
+        // Preferences we do not have: only "none"/"no-preference" match.
+        "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => {
+            Some(MediaFeature::Always(ident_val.as_deref().map_or(false, |v| v == "no-preference")))
+        }
+        "forced-colors" | "inverted-colors" => Some(MediaFeature::Always(ident_val.as_deref().map_or(false, |v| v == "none"))),
+        "display-mode" => Some(MediaFeature::Always(ident_val.as_deref() == Some("browser"))),
+        "scripting" => Some(MediaFeature::Always(ident_val.as_deref() != Some("none"))),
+        "update" => Some(MediaFeature::Always(ident_val.as_deref() != Some("none"))),
+        "color-gamut" => Some(MediaFeature::Always(ident_val.as_deref() == Some("srgb"))),
+        "dynamic-range" | "video-dynamic-range" => Some(MediaFeature::Always(ident_val.as_deref() == Some("standard"))),
         _ => Some(MediaFeature::Always(false)),
     }
     .unwrap_or(MediaFeature::Always(false))
@@ -1179,38 +1293,117 @@ fn parse_range_feature(toks: &[&Cv]) -> Vec<MediaFeature> {
     }
 }
 
+/// Parse a condition: `not <in-parens>`, or in-parens joined by `and`
+/// or `or`. Each in-parens is a nested condition or a feature.
+fn parse_media_cond(toks: &[&Cv]) -> Option<MediaCond> {
+    let in_parens = |c: &Cv| -> Option<MediaCond> {
+        match c {
+            Cv::Block('(', inner) => {
+                let inner: Vec<&Cv> = inner.iter().filter(|c| !c.is_ws()).collect();
+                let nested = inner.iter().any(|c| matches!(c, Cv::Block('(', _)))
+                    || inner.first().and_then(|c| c.ident()).map_or(false, |i| i.eq_ignore_ascii_case("not"));
+                if nested {
+                    parse_media_cond(&inner)
+                } else {
+                    let owned: Vec<Cv> = inner.into_iter().cloned().collect();
+                    Some(MediaCond::Features(parse_feature(&owned)))
+                }
+            }
+            // Unknown general-enclosed syntax is false.
+            _ => Some(MediaCond::Features(vec![MediaFeature::Always(false)])),
+        }
+    };
+    let first = toks.first()?;
+    if first.ident().map_or(false, |i| i.eq_ignore_ascii_case("not")) {
+        return Some(MediaCond::Not(Box::new(in_parens(toks.get(1)?)?)));
+    }
+    let mut parts = vec![in_parens(first)?];
+    let mut op: Option<bool> = None; // Some(true) = and, Some(false) = or
+    let mut i = 1;
+    while i + 1 < toks.len() {
+        let kw = toks[i].ident().map(|s| s.to_ascii_lowercase());
+        let is_and = match kw.as_deref() {
+            Some("and") => true,
+            Some("or") => false,
+            _ => return None,
+        };
+        if op.map_or(false, |o| o != is_and) {
+            return None; // mixing and/or without parens is invalid
+        }
+        op = Some(is_and);
+        parts.push(in_parens(toks[i + 1])?);
+        i += 2;
+    }
+    Some(match op {
+        None => parts.pop().unwrap(),
+        Some(true) => MediaCond::And(parts),
+        Some(false) => MediaCond::Or(parts),
+    })
+}
+
 pub fn parse_media_query_list(cvs: &[Cv]) -> MediaQueryList {
     let mut list = Vec::new();
     for part in cvs.split(|c| matches!(c, Cv::T(Token::Comma))) {
-        let mut q = MediaQuery { negated: false, matches_type: true, features: Vec::new() };
-        let mut any = false;
-        for c in part {
-            match c {
-                Cv::T(Token::Ident(id)) => {
-                    any = true;
-                    match id.to_ascii_lowercase().as_str() {
-                        "not" => q.negated = true,
-                        "only" | "and" | "all" | "screen" => {}
-                        _ => q.matches_type = false, // print, speech, tv...
-                    }
-                }
-                Cv::Block('(', inner) => {
-                    any = true;
-                    // Nested `(not (...))` / `((a) or (b))` are rare: treat inner blocks.
-                    if inner.iter().any(|c| matches!(c, Cv::Block('(', _))) {
-                        q.features.push(MediaFeature::Always(false));
-                    } else {
-                        q.features.extend(parse_feature(inner));
-                    }
-                }
-                _ => {}
+        let toks: Vec<&Cv> = part.iter().filter(|c| !c.is_ws()).collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let mut q = MediaQuery { negated: false, matches_type: true, cond: None };
+        // [not|only]? type [and condition]?  |  condition
+        let mut i = 0;
+        let lead = toks[0].ident().map(|s| s.to_ascii_lowercase());
+        let typed = match lead.as_deref() {
+            Some("not") | Some("only") => toks.get(1).and_then(|c| c.ident()).is_some(),
+            Some(_) => true,
+            None => false,
+        };
+        if typed {
+            if matches!(lead.as_deref(), Some("not") | Some("only")) {
+                q.negated = lead.as_deref() == Some("not");
+                i += 1;
+            }
+            let ty = toks[i].ident().unwrap_or("").to_ascii_lowercase();
+            q.matches_type = matches!(ty.as_str(), "all" | "screen");
+            i += 1;
+            if toks.get(i).and_then(|c| c.ident()).map_or(false, |k| k.eq_ignore_ascii_case("and")) {
+                i += 1;
             }
         }
-        if any {
-            list.push(q);
+        if i < toks.len() {
+            match parse_media_cond(&toks[i..]) {
+                Some(c) => q.cond = Some(c),
+                // An invalid query never matches ("not all").
+                None => {
+                    q.negated = false;
+                    q.matches_type = false;
+                }
+            }
         }
+        list.push(q);
     }
     MediaQueryList(list)
+}
+
+impl MediaCond {
+    fn eval(&self, env: &MediaEnv) -> bool {
+        match self {
+            MediaCond::Features(fs) => fs.iter().all(|f| match *f {
+                MediaFeature::MinWidth(v) => env.width >= v,
+                MediaFeature::MaxWidth(v) => env.width <= v,
+                MediaFeature::MinHeight(v) => env.height >= v,
+                MediaFeature::MaxHeight(v) => env.height <= v,
+                MediaFeature::Orientation(p) => (env.height >= env.width) == p,
+                MediaFeature::PrefersDark(d) => env.dark == d,
+                MediaFeature::Hover(h) => h != env.touch,
+                MediaFeature::PointerFine(f) => f != env.touch,
+                MediaFeature::ReducedMotion(r) => !r,
+                MediaFeature::Always(b) => b,
+            }),
+            MediaCond::Not(c) => !c.eval(env),
+            MediaCond::And(cs) => cs.iter().all(|c| c.eval(env)),
+            MediaCond::Or(cs) => cs.iter().any(|c| c.eval(env)),
+        }
+    }
 }
 
 impl MediaQueryList {
@@ -1219,19 +1412,7 @@ impl MediaQueryList {
             return true;
         }
         self.0.iter().any(|q| {
-            let m = q.matches_type
-                && q.features.iter().all(|f| match *f {
-                    MediaFeature::MinWidth(v) => env.width >= v,
-                    MediaFeature::MaxWidth(v) => env.width <= v,
-                    MediaFeature::MinHeight(v) => env.height >= v,
-                    MediaFeature::MaxHeight(v) => env.height <= v,
-                    MediaFeature::Orientation(p) => (env.height >= env.width) == p,
-                    MediaFeature::PrefersDark(d) => env.dark == d,
-                    MediaFeature::Hover(h) => h != env.touch,
-                    MediaFeature::PointerFine(f) => f != env.touch,
-                    MediaFeature::ReducedMotion(r) => !r,
-                    MediaFeature::Always(b) => b,
-                });
+            let m = q.matches_type && q.cond.as_ref().map_or(true, |c| c.eval(env));
             m != q.negated
         })
     }
@@ -1240,6 +1421,24 @@ impl MediaQueryList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_conditions() {
+        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
+        let q = |src: &str| {
+            let s = parse_stylesheet(&format!("@media {src} {{ p {{ color: red }} }}"));
+            s.rules.first().map_or(false, |r| r.media.iter().all(|m| m.matches(&env)))
+        };
+        assert!(q("(not (prefers-color-scheme: dark)) and (not (prefers-contrast: more))"));
+        assert!(!q("(prefers-color-scheme: dark) and (not (prefers-contrast: more))"));
+        assert!(!q("(not (prefers-color-scheme: dark)) and (prefers-contrast: more)"));
+        assert!(q("(max-width: 500px) or (min-width: 900px)"));
+        assert!(!q("not all and (min-width: 900px)"));
+        assert!(q("screen and (min-width: 900px)"));
+        assert!(!q("print"));
+        assert!(q("not print"));
+        assert!(!q("(max-width: 500px) and (min-width: 900px) or (color)"));
+    }
 
     #[test]
     fn basic_sheet() {

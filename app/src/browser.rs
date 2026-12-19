@@ -1026,6 +1026,7 @@ impl Browser {
             | LoadEvent::Stylesheet { id, .. }
             | LoadEvent::Image { id, .. }
             | LoadEvent::Script { id, .. }
+            | LoadEvent::Font { id, .. }
             | LoadEvent::Fetch { id, .. } => *id,
         };
         let Some(i) = self.tab_by_id(id.tab) else { return };

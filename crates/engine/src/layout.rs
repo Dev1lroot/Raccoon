@@ -469,13 +469,20 @@ impl LayoutBox {
         }
     }
 
+    /// Apply min/max-width. A NaN `cb_w` means the containing block is
+    /// not known (intrinsic sizing): percentages then do not apply.
     fn clamp_width(&self, w: f32, cb_w: f32) -> f32 {
         let s = &self.style;
         let mut w = w;
-        if let Some(mx) = s.max_width {
-            w = w.min(self.content_size(mx, cb_w, true));
+        let known = |l: Len| !(cb_w.is_nan() && l.has_pct());
+        let cb = if cb_w.is_nan() { 0.0 } else { cb_w };
+        if let Some(mx) = s.max_width.filter(|&m| known(m)) {
+            w = w.min(self.content_size(mx, cb, true));
         }
-        w.max(self.content_size(s.min_width, cb_w, true))
+        if known(s.min_width) {
+            w = w.max(self.content_size(s.min_width, cb, true));
+        }
+        w
     }
 
     fn clamp_height(&self, h: f32, cb_h: Option<f32>) -> f32 {
@@ -507,6 +514,9 @@ impl LayoutBox {
             _ => None,
         };
         let ratio = self.style.aspect_ratio.or(natural.map(|(w, h)| if h > 0.0 { w / h } else { 1.0 }));
+        // NaN cb_w: unknown (intrinsic sizing); clamp_width needs to know.
+        let unknown_cb = cb_w;
+        let cb_w = if cb_w.is_nan() { 0.0 } else { cb_w };
         let sw = self.style.width.filter(|l| !l.has_pct() || cb_w > 0.0).map(|l| self.content_size(l, cb_w, true));
         let sh = self.specified_height(cb_h);
         let (dw, dh) = match self.kind {
@@ -520,7 +530,7 @@ impl LayoutBox {
             (None, None) => natural.unwrap_or((dw, dh)),
         };
         // max-width: 100% etc.
-        let cw = self.clamp_width(w, cb_w);
+        let cw = self.clamp_width(w, unknown_cb);
         if cw != w && sh.is_none() {
             let h2 = ratio.map_or(h, |r| if r > 0.0 { cw / r } else { h });
             return (cw, self.clamp_height(h2, cb_h));
@@ -2015,7 +2025,7 @@ impl LayoutBox {
         let margin = s.margin[1].map_or(0.0, |l| l.px) + s.margin[3].map_or(0.0, |l| l.px);
         let edges = pad + border;
         let res = if self.is_replaced() {
-            let (w, _) = self.replaced_size(ctx, 0.0, None);
+            let (w, _) = self.replaced_size(ctx, f32::NAN, None);
             let w = w + edges + margin;
             let min = if s.max_width.map_or(false, |m| m.has_pct()) || s.width.map_or(false, |w| w.has_pct()) { 0.0 } else { w };
             (min, w)

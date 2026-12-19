@@ -412,6 +412,10 @@ impl Doc {
             let (w, h) = self.viewport;
             let t = std::time::Instant::now();
             self.page.layout(&mut self.fonts, w, h);
+            let budget = raccoon_gfx::quality::web_fonts() as usize;
+            for u in self.page.take_font_requests(budget) {
+                self.loader.font(self.nav_id(), u, Some(&self.page.url));
+            }
             if std::env::var_os("RACCOON_LAYOUT_LOG").is_some() {
                 eprintln!("raccoon[layout] forced {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
             }
@@ -1231,6 +1235,16 @@ impl Content {
                         });
                     }
                 }
+            }
+            LoadEvent::Font { id, url, data } => {
+                if id.nav != self.nav {
+                    return;
+                }
+                let Some(doc) = &self.doc else { return };
+                let mut d = doc.borrow_mut();
+                let face = data.and_then(|bytes| d.fonts.load_web_font(url.as_str(), bytes));
+                d.page.add_font(&url, face);
+                self.need_frame = true;
             }
             LoadEvent::Script { id, url, text } => {
                 if id.nav != self.nav {

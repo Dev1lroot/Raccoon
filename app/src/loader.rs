@@ -21,6 +21,8 @@ pub enum LoadEvent {
     Stylesheet { id: NavId, url: Url, text: Option<String> },
     Image { id: NavId, url: Url, image: Option<Arc<RgbaImage>> },
     Script { id: NavId, url: Url, text: Option<String> },
+    /// A web font, already decoded to sfnt bytes.
+    Font { id: NavId, url: Url, data: Option<Vec<u8>> },
     /// A fetch()/XMLHttpRequest issued by page script.
     Fetch { id: NavId, request: u32, result: Result<Response, String> },
 }
@@ -32,6 +34,7 @@ enum Kind {
     Stylesheet,
     Image,
     Script,
+    Font,
     Fetch(u32, raccoon_net::Request),
 }
 
@@ -96,6 +99,9 @@ impl Loader {
     pub fn script(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Script);
     }
+    pub fn font(&self, id: NavId, url: Url, referrer: Option<&Url>) {
+        self.send(id, url, referrer, Kind::Font);
+    }
     /// A fetch()/XMLHttpRequest from page script.
     pub fn fetch(&self, id: NavId, request: u32, req: raccoon_net::Request) {
         let url = req.url.clone();
@@ -156,6 +162,16 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                     .and_then(|r| raccoon_gfx::decode_image_typed(&r.body, &r.content_type, url.as_str()))
                     .map(Arc::new);
                 sink(LoadEvent::Image { id, url, image });
+            }
+            Kind::Font => {
+                // Fonts over 8 MiB (huge CJK or emoji fonts) are skipped:
+                // they would cost far more memory than they are worth.
+                let data = fetch_as(&url, Dest::Font, r)
+                    .ok()
+                    .filter(|r| r.status < 400 && r.body.len() <= 8 << 20)
+                    .and_then(|r| raccoon_engine::font::decode_web_font(&r.body))
+                    .filter(|d| d.len() <= 16 << 20);
+                sink(LoadEvent::Font { id, url, data });
             }
             Kind::Fetch(request, req) => {
                 let result = raccoon_net::request(&req);

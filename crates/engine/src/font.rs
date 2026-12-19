@@ -159,11 +159,36 @@ fn script_fonts(c: char) -> &'static [&'static str] {
 struct Registry {
     faces: Vec<Arc<Face>>,
     by_key: HashMap<(PathBuf, FaceStyle), FaceId>,
+    /// Font bytes of web fonts (keyed by their pseudo path "web:<url>"),
+    /// which have no file to read back for shaping.
+    web_data: HashMap<PathBuf, Arc<Vec<u8>>>,
 }
 
 fn registry() -> &'static std::sync::Mutex<Registry> {
     static REG: std::sync::OnceLock<std::sync::Mutex<Registry>> = std::sync::OnceLock::new();
-    REG.get_or_init(|| std::sync::Mutex::new(Registry { faces: Vec::new(), by_key: HashMap::new() }))
+    REG.get_or_init(|| std::sync::Mutex::new(Registry { faces: Vec::new(), by_key: HashMap::new(), web_data: HashMap::new() }))
+}
+
+/// Turn a downloaded web font (WOFF, WOFF2, TrueType or OpenType) into
+/// plain sfnt bytes. Call off the UI thread: WOFF2 decoding is slow-ish.
+pub fn decode_web_font(data: &[u8]) -> Option<Vec<u8>> {
+    match data.get(..4)? {
+        b"wOF2" => wuff::decompress_woff2(data).ok(),
+        b"wOFF" => wuff::decompress_woff1(data).ok(),
+        [0, 1, 0, 0] | b"OTTO" | b"true" => Some(data.to_vec()),
+        _ => None,
+    }
+}
+
+/// One `@font-face` the page has loaded, for [`FontContext::set_web_fonts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebFont {
+    /// Lower-case family name.
+    pub family: String,
+    pub weight: u16,
+    pub italic: bool,
+    /// The loaded face (registered with [`FontContext::load_web_font`]).
+    pub face: FaceId,
 }
 
 /// Scanned font files, shared by all contexts (scanning is slow).
@@ -192,6 +217,8 @@ pub struct FontContext {
     char_cache: HashMap<(FaceId, char), Option<(FaceId, u16)>>,
     /// Raw font bytes for faces used with the OpenType shaper.
     blobs: HashMap<FaceId, Option<Arc<Vec<u8>>>>,
+    /// Web fonts of the page being laid out.
+    web: Vec<WebFont>,
 }
 
 /// The system's preferred family for sans-serif (0), serif (1) and
@@ -320,7 +347,83 @@ impl FontContext {
             advance_cache: HashMap::new(),
             char_cache: HashMap::new(),
             blobs: HashMap::new(),
+            web: Vec::new(),
         }
+    }
+
+    /// Register a decoded web font (see [`decode_web_font`]) under `key`
+    /// (its URL); loading the same key again reuses the face.
+    pub fn load_web_font(&mut self, key: &str, data: Vec<u8>) -> Option<FaceId> {
+        let path = PathBuf::from(format!("web:{key}"));
+        let id = {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            let plain = FaceStyle { bold: false, italic: false };
+            match reg.by_key.get(&(path.clone(), plain)) {
+                Some(&id) => id,
+                None => {
+                    if reg.faces.len() >= FaceId::MAX as usize {
+                        return None;
+                    }
+                    let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
+                    let font = fontdue::Font::from_bytes(data.as_slice(), settings).ok()?;
+                    let id = reg.faces.len() as FaceId;
+                    reg.faces.push(Arc::new(Face { font, path: path.clone(), synthetic_bold: false, synthetic_italic: false }));
+                    reg.by_key.insert((path.clone(), plain), id);
+                    reg.web_data.insert(path, Arc::new(data));
+                    id
+                }
+            }
+        };
+        self.sync();
+        Some(id)
+    }
+
+    /// A web font face with synthetic bold/italic added.
+    fn web_variant(&mut self, base: FaceId, synthetic: FaceStyle) -> Option<FaceId> {
+        let path = self.face(base).path.clone();
+        let id = {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&id) = reg.by_key.get(&(path.clone(), synthetic)) {
+                id
+            } else {
+                let data = reg.web_data.get(&path)?.clone();
+                let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
+                let font = fontdue::Font::from_bytes(data.as_slice(), settings).ok()?;
+                let id = reg.faces.len() as FaceId;
+                reg.faces.push(Arc::new(Face { font, path: path.clone(), synthetic_bold: synthetic.bold, synthetic_italic: synthetic.italic }));
+                reg.by_key.insert((path, synthetic), id);
+                id
+            }
+        };
+        self.sync();
+        Some(id)
+    }
+
+    /// The page's loaded web fonts; families named here win over system
+    /// fonts of the same name.
+    pub fn set_web_fonts(&mut self, fonts: &[WebFont]) {
+        if self.web != fonts {
+            self.web = fonts.to_vec();
+            self.resolved.clear();
+        }
+    }
+
+    /// The best web face of `family` for `style` (CSS font matching,
+    /// simplified to weight distance and italic).
+    fn web_face(&mut self, family: &str, style: FaceStyle) -> Option<FaceId> {
+        let want = if style.bold { 700 } else { 400 };
+        let best = self
+            .web
+            .iter()
+            .filter(|w| w.family == family)
+            .min_by_key(|w| ((w.italic != style.italic) as u32) * 10_000 + (w.weight as i32 - want).unsigned_abs())?
+            .clone();
+        // Missing bold or italic is synthesized, as browsers do.
+        let synth = FaceStyle { bold: style.bold && best.weight < 600, italic: style.italic && !best.italic };
+        if synth.bold || synth.italic {
+            return self.web_variant(best.face, synth).or(Some(best.face));
+        }
+        Some(best.face)
     }
 
     pub fn face(&self, id: FaceId) -> &Face {
@@ -414,6 +517,11 @@ impl FontContext {
     pub fn resolve(&mut self, families: &[String], style: FaceStyle) -> FaceId {
         for fam in families {
             let lower = fam.to_ascii_lowercase();
+            if !self.web.is_empty() {
+                if let Some(id) = self.web_face(&lower, style) {
+                    return id;
+                }
+            }
             let list: Vec<&str> = match lower.as_str() {
                 // Generic families: the system's choice (fontconfig), as
                 // other browsers on Linux use.
@@ -567,7 +675,9 @@ impl FontContext {
         if let Some(b) = self.blobs.get(&face) {
             return b.clone();
         }
-        let b = std::fs::read(&self.face(face).path).ok().map(Arc::new);
+        let path = self.face(face).path.clone();
+        let web = registry().lock().unwrap_or_else(|e| e.into_inner()).web_data.get(&path).cloned();
+        let b = web.or_else(|| std::fs::read(&path).ok().map(Arc::new));
         self.blobs.insert(face, b.clone());
         b
     }

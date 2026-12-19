@@ -70,11 +70,11 @@ impl RenderQuality {
     pub fn gfx(self) -> raccoon_gfx::quality::Quality {
         use raccoon_gfx::quality::Quality;
         match self {
-            RenderQuality::Potato => Quality { max_image_edge: 256, atlas_image_edge: 256, atlas_size: 1024, shadows: false, gradients: false, svg_density: 1.0, images: false },
-            RenderQuality::Low => Quality { max_image_edge: 512, atlas_image_edge: 384, atlas_size: 1024, shadows: false, gradients: true, svg_density: 1.0, images: true },
-            RenderQuality::Medium => Quality { max_image_edge: 1024, atlas_image_edge: 768, atlas_size: 2048, shadows: true, gradients: true, svg_density: 1.5, images: true },
-            RenderQuality::High => Quality { max_image_edge: 2048, atlas_image_edge: 1024, atlas_size: 2048, shadows: true, gradients: true, svg_density: 2.0, images: true },
-            RenderQuality::Ultra => Quality { max_image_edge: 4096, atlas_image_edge: 2048, atlas_size: 4096, shadows: true, gradients: true, svg_density: 3.0, images: true },
+            RenderQuality::Potato => Quality { max_image_edge: 256, atlas_image_edge: 256, atlas_size: 1024, shadows: false, gradients: false, svg_density: 1.0, images: false, web_fonts: 0 },
+            RenderQuality::Low => Quality { max_image_edge: 512, atlas_image_edge: 384, atlas_size: 1024, shadows: false, gradients: true, svg_density: 1.0, images: true, web_fonts: 2 },
+            RenderQuality::Medium => Quality { max_image_edge: 1024, atlas_image_edge: 768, atlas_size: 2048, shadows: true, gradients: true, svg_density: 1.5, images: true, web_fonts: 6 },
+            RenderQuality::High => Quality { max_image_edge: 2048, atlas_image_edge: 1024, atlas_size: 2048, shadows: true, gradients: true, svg_density: 2.0, images: true, web_fonts: 12 },
+            RenderQuality::Ultra => Quality { max_image_edge: 4096, atlas_image_edge: 2048, atlas_size: 4096, shadows: true, gradients: true, svg_density: 3.0, images: true, web_fonts: 24 },
         }
     }
 

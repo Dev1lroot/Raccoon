@@ -275,7 +275,7 @@ impl<'a> Builder<'a> {
             run.clear();
         };
         let mut items = Vec::new();
-        self.pseudo(node, true, &mut items);
+        self.pseudo_ex(node, true, &mut items, true);
         let before = std::mem::take(&mut items);
         let push_items = |this: &mut Self, items: Vec<Item>, run: &mut Vec<Item>, out: &mut Vec<LayoutBox>| {
             for it in items {
@@ -317,7 +317,7 @@ impl<'a> Builder<'a> {
             }
         }
         let mut after = Vec::new();
-        self.pseudo(node, false, &mut after);
+        self.pseudo_ex(node, false, &mut after, true);
         push_items(self, after, &mut run, &mut out);
         flush(self, &mut run, &mut out);
         b.children = out;
@@ -385,8 +385,19 @@ impl<'a> Builder<'a> {
     }
 
     fn pseudo(&mut self, node: NodeId, before: bool, items: &mut Vec<Item>) {
+        self.pseudo_ex(node, before, items, false)
+    }
+
+    /// `blockify`: the pseudo-element is a flex/grid item, so it is its
+    /// own block-level box rather than inline content.
+    fn pseudo_ex(&mut self, node: NodeId, before: bool, items: &mut Vec<Item>, blockify: bool) {
         let map = if before { &self.styles.before } else { &self.styles.after };
-        let Some(ps) = map.get(&node).cloned() else { return };
+        let Some(mut ps) = map.get(&node).cloned() else { return };
+        if blockify && !ps.is_out_of_flow() && ps.display != Display::None && ps.display != Display::Contents {
+            let mut s = (*ps).clone();
+            s.display = s.display.blockify();
+            ps = Arc::new(s);
+        }
         let Some(content) = ps.content.clone() else { return };
         let el = self.doc.element(node);
         let mut text = String::new();

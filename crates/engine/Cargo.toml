@@ -8,4 +8,5 @@ license.workspace = true
 [dependencies]
 fontdue = "0.9"
 rustybuzz = "0.20"
+wuff = "0.2"
 url = "2"

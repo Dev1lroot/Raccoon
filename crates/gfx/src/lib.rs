@@ -46,6 +46,8 @@ pub mod quality {
         pub svg_density: f32,
         /// Load images at all.
         pub images: bool,
+        /// Web font files (@font-face) a page may load; 0 = system fonts only.
+        pub web_fonts: u32,
     }
 
     static MAX_EDGE: AtomicU32 = AtomicU32::new(2048);
@@ -55,6 +57,7 @@ pub mod quality {
     static SVG_X100: AtomicU32 = AtomicU32::new(200);
     static IMAGES: AtomicBool = AtomicBool::new(true);
     static ATLAS: AtomicU32 = AtomicU32::new(super::ATLAS_SIZE);
+    static WEB_FONTS: AtomicU32 = AtomicU32::new(12);
 
     pub fn set(q: &Quality) {
         MAX_EDGE.store(q.max_image_edge.max(16), Ordering::Relaxed);
@@ -64,6 +67,11 @@ pub mod quality {
         SVG_X100.store((q.svg_density * 100.0) as u32, Ordering::Relaxed);
         IMAGES.store(q.images, Ordering::Relaxed);
         ATLAS.store(q.atlas_size.max(256), Ordering::Relaxed);
+        WEB_FONTS.store(q.web_fonts, Ordering::Relaxed);
+    }
+
+    pub fn web_fonts() -> u32 {
+        WEB_FONTS.load(Ordering::Relaxed)
     }
 
     pub fn max_image_edge() -> u32 {

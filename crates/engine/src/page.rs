@@ -56,6 +56,11 @@ pub struct Page {
     /// Loaded external sheets by URL (`None` = failed).
     sheet_cache: HashMap<String, Option<Stylesheet>>,
     requested_sheets: HashSet<String>,
+    /// Web fonts the current styles use: (face description, source URL).
+    font_wanted: Vec<(crate::font::WebFont, String)>,
+    requested_fonts: HashSet<String>,
+    /// Arrived web fonts by URL (None: failed to load or decode).
+    font_state: HashMap<String, Option<crate::font::FaceId>>,
     requested_images: HashSet<String>,
     failed_images: HashSet<String>,
     pub images: ImageTable,
@@ -120,6 +125,13 @@ fn absolutize(sheet: &mut Stylesheet, base: &Url) {
     for r in &mut sheet.rules {
         for d in &mut r.declarations {
             walk(&mut d.value, base);
+        }
+    }
+    for f in &mut sheet.font_faces {
+        for u in &mut f.src {
+            if let Some(abs) = resolve(base, u) {
+                *u = abs.to_string();
+            }
         }
     }
     for (u, _) in &mut sheet.imports {
@@ -226,6 +238,9 @@ impl Page {
             slots,
             sheet_cache: HashMap::new(),
             requested_sheets: HashSet::new(),
+            font_wanted: Vec::new(),
+            requested_fonts: HashSet::new(),
+            font_state: HashMap::new(),
             requested_images: HashSet::new(),
             failed_images: HashSet::new(),
             images: ImageTable::default(),
@@ -279,6 +294,89 @@ impl Page {
             }
         }
         out
+    }
+
+    /// Work out which @font-face sources the computed styles use: for each
+    /// (family, bold, italic) in use whose family has @font-face rules,
+    /// the best matching rule's first source.
+    fn update_font_wants(&mut self, styles: &style::Styles, env: &MediaEnv) {
+        let faces: Vec<css::FontFaceRule> = self
+            .author_sheets(env)
+            .into_iter()
+            .flat_map(|s| s.font_faces.iter())
+            .filter(|f| f.media.iter().all(|m| m.matches(env)))
+            .cloned()
+            .collect();
+        self.font_wanted.clear();
+        if faces.is_empty() {
+            return;
+        }
+        let families: HashSet<&str> = faces.iter().map(|f| f.family.as_str()).collect();
+        let mut used: HashSet<(String, bool, bool)> = HashSet::new();
+        let mut seen: HashSet<*const style::ComputedStyle> = HashSet::new();
+        for s in styles.nodes.iter().flatten().chain(styles.before.values()).chain(styles.after.values()).chain(styles.placeholder.values()) {
+            // Many nodes share family lists; skip repeats cheaply.
+            if !seen.insert(Arc::as_ptr(s)) {
+                continue;
+            }
+            if let Some(f) = s.font_family.iter().map(|f| f.to_ascii_lowercase()).find(|f| families.contains(f.as_str())) {
+                used.insert((f, s.bold(), s.font_italic));
+            }
+        }
+        let mut out: Vec<(crate::font::WebFont, String)> = Vec::new();
+        for (fam, bold, italic) in used {
+            let want: i32 = if bold { 700 } else { 400 };
+            let dist = |f: &css::FontFaceRule| {
+                let (lo, hi) = (f.weight.0 as i32, f.weight.1 as i32);
+                let d = if want < lo { lo - want } else if want > hi { want - hi } else { 0 };
+                ((f.italic != italic) as i32) * 10_000 + d
+            };
+            let Some(rule) = faces.iter().filter(|f| f.family == fam).min_by_key(|f| dist(f)) else { continue };
+            let Some(url) = rule.src.first() else { continue };
+            let weight = (want as u16).clamp(rule.weight.0.min(rule.weight.1), rule.weight.1.max(rule.weight.0));
+            let wf = crate::font::WebFont { family: fam.clone(), weight, italic: rule.italic, face: 0 };
+            if !out.iter().any(|(w, u)| u == url && w.family == wf.family && w.weight == wf.weight && w.italic == wf.italic) {
+                out.push((wf, url.clone()));
+            }
+        }
+        // Regular faces first, so a capped budget goes to body text.
+        out.sort_by_key(|(w, _)| (w.italic, (w.weight as i32 - 400).abs()));
+        self.font_wanted = out;
+    }
+
+    /// Faces that have arrived, for the font context.
+    fn loaded_web_fonts(&self) -> Vec<crate::font::WebFont> {
+        self.font_wanted
+            .iter()
+            .filter_map(|(w, u)| match self.font_state.get(u) {
+                Some(Some(face)) => Some(crate::font::WebFont { face: *face, ..w.clone() }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Web font URLs to fetch (each returned once), keeping the page
+    /// within `max` distinct font files.
+    pub fn take_font_requests(&mut self, max: usize) -> Vec<Url> {
+        let mut out = Vec::new();
+        for (_, u) in &self.font_wanted {
+            if self.requested_fonts.contains(u) || self.requested_fonts.len() >= max {
+                continue;
+            }
+            if let Ok(url) = Url::parse(u) {
+                self.requested_fonts.insert(u.clone());
+                out.push(url);
+            }
+        }
+        out
+    }
+
+    /// A requested web font arrived (registered as `face`) or failed.
+    pub fn add_font(&mut self, url: &Url, face: Option<crate::font::FaceId>) {
+        self.font_state.insert(url.to_string(), face);
+        if face.is_some() {
+            self.dirty = true;
+        }
     }
 
     /// Provide the body of an external stylesheet (or `None` if it failed).
@@ -366,14 +464,18 @@ impl Page {
         self.dom_changed();
     }
 
-    fn author_sheets(&self) -> Vec<&Stylesheet> {
-        fn push<'a>(cache: &'a HashMap<String, Option<Stylesheet>>, url: &str, out: &mut Vec<&'a Stylesheet>, depth: u32) {
+    /// Author sheets in order, with @imports whose media conditions
+    /// do not match `env` left out.
+    fn author_sheets(&self, env: &MediaEnv) -> Vec<&Stylesheet> {
+        fn push<'a>(cache: &'a HashMap<String, Option<Stylesheet>>, url: &str, out: &mut Vec<&'a Stylesheet>, depth: u32, env: &MediaEnv) {
             if depth > 8 {
                 return;
             }
             if let Some(Some(s)) = cache.get(url) {
-                for (imp, _) in &s.imports {
-                    push(cache, imp, out, depth + 1);
+                for (imp, media) in &s.imports {
+                    if media.iter().all(|m| m.matches(env)) {
+                        push(cache, imp, out, depth + 1, env);
+                    }
                 }
                 out.push(s);
             }
@@ -382,7 +484,7 @@ impl Page {
         for s in &self.slots {
             match s {
                 SheetSlot::Inline(sheet) => out.push(sheet),
-                SheetSlot::External { url, .. } => push(&self.sheet_cache, url.as_str(), &mut out, 0),
+                SheetSlot::External { url, .. } => push(&self.sheet_cache, url.as_str(), &mut out, 0, env),
             }
         }
         out
@@ -416,7 +518,7 @@ impl Page {
                     _ => None,
                 })
                 .collect();
-            let author = self.author_sheets();
+            let author = self.author_sheets(&env);
             for s in author {
                 // Find whether this sheet came from a link with a media query.
                 let excluded = ext_media.iter().any(|(u, m)| {
@@ -506,6 +608,8 @@ impl Page {
         }
 
         self.svg_urls = inline_svgs(&self.doc, &styles);
+        self.update_font_wants(&styles, &env);
+        fonts.set_web_fonts(&self.loaded_web_fonts());
         let base2 = self.base.clone();
         let resolve_url = move |s: &str| resolve(&base2, s).map(|u| u.to_string());
         let t_build = std::time::Instant::now();

@@ -1175,6 +1175,64 @@ impl Page {
         }
     }
 
+    /// The selection as DOM points: (anchor node, char offset, focus node,
+    /// char offset).
+    pub fn dom_selection(&self) -> Option<(NodeId, usize, NodeId, usize)> {
+        let (sel, root) = (self.selection.as_ref()?, self.root.as_ref()?);
+        let runs = crate::selection::runs(root);
+        let (a, f) = crate::selection::ends(&runs, sel)?;
+        let map = crate::selection::DomMap::new(&runs, &self.doc);
+        let (an, ao) = map.to_dom(&runs, a.0, a.1);
+        let (fn_, fo) = map.to_dom(&runs, f.0, f.1);
+        Some((an, ao, fn_, fo))
+    }
+
+    /// Run positions of the DOM range a..f (in document order), with
+    /// whether `a` comes after `f`.
+    fn dom_run_range(&self, runs: &[crate::selection::Run], a: (NodeId, usize), f: (NodeId, usize)) -> Option<((usize, usize), (usize, usize), bool)> {
+        if runs.is_empty() {
+            return None;
+        }
+        let map = crate::selection::DomMap::new(runs, &self.doc);
+        let ka = crate::selection::boundary_key(&self.doc, &map.idx, a.0, a.1)?;
+        let kf = crate::selection::boundary_key(&self.doc, &map.idx, f.0, f.1)?;
+        let (ks, ke) = if ka <= kf { (ka, kf) } else { (kf, ka) };
+        let ps = map.run_pos_of(runs, ks, true)?;
+        let pe = map.run_pos_of(runs, ke, false)?;
+        Some((ps, pe.max(ps), ka > kf))
+    }
+
+    /// Select from DOM point `a` to `f` (char offsets in text nodes, child
+    /// indices in elements). A collapsed range clears the highlight.
+    pub fn select_dom(&mut self, a: (NodeId, usize), f: (NodeId, usize)) {
+        let sel = self.root.as_ref().and_then(|root| {
+            let runs = crate::selection::runs(root);
+            let (ps, pe, back) = self.dom_run_range(&runs, a, f)?;
+            if pe <= ps {
+                return None;
+            }
+            let (ps, pe) = if back { (pe, ps) } else { (ps, pe) };
+            Some(crate::selection::Selection {
+                anchor: crate::selection::point_of(&runs, ps),
+                focus: crate::selection::point_of(&runs, pe),
+                mode: crate::selection::Granularity::Char,
+            })
+        });
+        self.set_selection(sel);
+    }
+
+    /// Layout rectangles of the text between two DOM points (Range rects).
+    pub fn dom_range_rects(&self, a: (NodeId, usize), f: (NodeId, usize)) -> Vec<crate::layout::Rect> {
+        self.root
+            .as_ref()
+            .and_then(|root| {
+                let runs = crate::selection::runs(root);
+                let (ps, pe, _) = self.dom_run_range(&runs, a, f)?;
+                Some(crate::selection::rects_between(&runs, ps, pe))
+            })
+            .unwrap_or_default()
+    }
+
     pub fn select_all(&mut self) {
         self.set_selection(Some(crate::selection::Selection {
             anchor: (f32::MIN / 4.0, f32::MIN / 4.0),

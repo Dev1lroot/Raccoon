@@ -191,3 +191,166 @@ pub fn text(runs: &[Run], sel: &Selection) -> String {
     }
     out
 }
+
+// --- DOM positions -------------------------------------------------------
+//
+// Scripts see the selection as DOM boundary points (node, offset). Each run
+// is matched against its text node's data to find where it starts, so run
+// positions and DOM offsets (in chars) convert both ways.
+
+/// Maps run characters to DOM text positions. Runs carry the element
+/// whose text they show; that element's child text nodes, concatenated,
+/// are matched against the runs in order to find where each run starts.
+pub struct DomMap {
+    /// Start of each run in its element's concatenated text (chars).
+    starts: Vec<usize>,
+    /// Per element: (text node, start in the concatenation, length).
+    segs: std::collections::HashMap<NodeId, Vec<(NodeId, usize, usize)>>,
+    /// Tree-order index of every node.
+    pub idx: std::collections::HashMap<NodeId, usize>,
+}
+
+impl DomMap {
+    pub fn new(runs: &[Run], doc: &crate::dom::Document) -> DomMap {
+        use std::collections::HashMap;
+        let idx: HashMap<NodeId, usize> = doc.descendants(NodeId::ROOT).into_iter().enumerate().map(|(i, n)| (n, i)).collect();
+        let mut segs: HashMap<NodeId, Vec<(NodeId, usize, usize)>> = HashMap::new();
+        let mut text: HashMap<NodeId, Vec<char>> = HashMap::new();
+        let mut cursor: HashMap<NodeId, usize> = HashMap::new();
+        let mut starts = Vec::with_capacity(runs.len());
+        for r in runs {
+            if !text.contains_key(&r.node) {
+                let mut all = Vec::new();
+                let mut sg = Vec::new();
+                let kids: Vec<NodeId> = match &doc.node(r.node).data {
+                    crate::dom::NodeData::Text(_) => vec![r.node],
+                    _ => doc.node(r.node).children.clone(),
+                };
+                for c in kids {
+                    if let crate::dom::NodeData::Text(t) = &doc.node(c).data {
+                        let n = t.chars().count();
+                        sg.push((c, all.len(), n));
+                        all.extend(t.chars());
+                    }
+                }
+                segs.insert(r.node, sg);
+                text.insert(r.node, all);
+            }
+            let d = &text[&r.node];
+            let cur = cursor.entry(r.node).or_insert(0);
+            let rt: Vec<char> = r.text.chars().collect();
+            let eq = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase()) || (a.is_whitespace() && b.is_whitespace());
+            let found = if rt.len() <= d.len() { (*cur..=d.len() - rt.len()).find(|&p| rt.iter().zip(&d[p..]).all(|(a, b)| eq(*a, *b))) } else { None };
+            let at = found.unwrap_or((*cur).min(d.len()));
+            *cur = (at + rt.len()).min(d.len());
+            starts.push(at);
+        }
+        DomMap { starts, segs, idx }
+    }
+
+    /// The DOM position (text node, char offset) of char `c` of run `i`.
+    pub fn to_dom(&self, runs: &[Run], i: usize, c: usize) -> (NodeId, usize) {
+        let node = runs[i].node;
+        let g = self.starts[i] + c;
+        let Some(sg) = self.segs.get(&node).filter(|s| !s.is_empty()) else { return (node, 0) };
+        // The segment holding g; at a boundary, the earlier one.
+        for &(t, st, n) in sg {
+            if g <= st + n {
+                return (t, g.saturating_sub(st));
+            }
+        }
+        let &(t, _, n) = sg.last().unwrap();
+        (t, n)
+    }
+
+    fn key(&self, p: (NodeId, usize)) -> (usize, usize) {
+        (self.idx.get(&p.0).copied().unwrap_or(usize::MAX), p.1)
+    }
+
+    /// Sortable key of the DOM point before char `c` of run `i`.
+    fn run_key(&self, runs: &[Run], i: usize, c: usize) -> (usize, usize) {
+        self.key(self.to_dom(runs, i, c))
+    }
+
+    /// The run position at a boundary key: `start` picks the first
+    /// position at or after it, else the last one at or before it.
+    pub fn run_pos_of(&self, runs: &[Run], key: (usize, usize), start: bool) -> Option<(usize, usize)> {
+        if runs.is_empty() {
+            return None;
+        }
+        let n = |i: usize| runs[i].chars();
+        if start {
+            for i in 0..runs.len() {
+                if self.run_key(runs, i, n(i)) >= key {
+                    let c = (0..=n(i)).find(|&c| self.run_key(runs, i, c) >= key).unwrap_or(0);
+                    return Some((i, c));
+                }
+            }
+            Some((runs.len() - 1, n(runs.len() - 1)))
+        } else {
+            for i in (0..runs.len()).rev() {
+                if self.run_key(runs, i, 0) <= key {
+                    let c = (0..=n(i)).rev().find(|&c| self.run_key(runs, i, c) <= key).unwrap_or(n(i));
+                    return Some((i, c));
+                }
+            }
+            Some((0, 0))
+        }
+    }
+}
+
+/// A boundary point as a sortable key: (tree index, char offset).
+pub fn boundary_key(doc: &crate::dom::Document, idx: &std::collections::HashMap<NodeId, usize>, node: NodeId, off: usize) -> Option<(usize, usize)> {
+    let n = doc.node(node);
+    match &n.data {
+        crate::dom::NodeData::Text(_) | crate::dom::NodeData::Comment(_) => Some((*idx.get(&node)?, off)),
+        _ => match n.children.get(off) {
+            Some(&c) => Some((*idx.get(&c)?, 0)),
+            None => {
+                // After the last descendant.
+                let mut last = node;
+                while let Some(&c) = doc.node(last).children.last() {
+                    last = c;
+                }
+                Some((*idx.get(&last)?, usize::MAX))
+            }
+        },
+    }
+}
+
+/// A layout point that resolves back to run position `p`.
+pub fn point_of(runs: &[Run], p: (usize, usize)) -> (f32, f32) {
+    let r = &runs[p.0];
+    (r.x_of(p.1), r.line.y + r.line.h / 2.0)
+}
+
+/// Anchor and focus of `sel` as run positions (unsorted).
+pub fn ends(runs: &[Run], sel: &Selection) -> Option<((usize, usize), (usize, usize))> {
+    let (s, e) = resolve(runs, sel)?;
+    let a = position_at(runs, sel.anchor.0, sel.anchor.1)?;
+    let f = position_at(runs, sel.focus.0, sel.focus.1)?;
+    Some(if a <= f { (s, e) } else { (e, s) })
+}
+
+/// Rectangles covering the text between two run positions.
+pub fn rects_between(runs: &[Run], s: (usize, usize), e: (usize, usize)) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    if runs.is_empty() || s > e {
+        return out;
+    }
+    for i in s.0..=e.0.min(runs.len() - 1) {
+        let r = &runs[i];
+        let c0 = if i == s.0 { s.1 } else { 0 };
+        let c1 = if i == e.0 { e.1 } else { r.chars() };
+        let (x0, x1) = (r.x_of(c0), r.x_of(c1));
+        // One rect per line: merge with the previous run's on the same line.
+        match out.last_mut() {
+            Some(l) if i > s.0 && runs[i - 1].line == r.line => {
+                let right = x1.max(l.x + l.w);
+                l.w = right - l.x;
+            }
+            _ => out.push(Rect::new(x0, r.line.y, (x1 - x0).max(0.0), r.line.h)),
+        }
+    }
+    out
+}

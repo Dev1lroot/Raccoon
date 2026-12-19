@@ -1898,7 +1898,7 @@
       if (evIs(e, "UIEvent")) e.__rc_d.view = G;
       return e;
     }
-    createRange() { return { setStart() {}, setEnd() {}, selectNodeContents() {}, collapse() {}, getBoundingClientRect: () => new DOMRect(), getClientRects: () => [], createContextualFragment: (h) => { const t = this.createElement("template"); t.innerHTML = h; return t.content; } }; }
+    createRange() { return new Range(); }
     createTreeWalker(root) { const all = [root, ...root.querySelectorAll("*")]; let i = 0; return { currentNode: root, nextNode() { i++; this.currentNode = all[i] || null; return this.currentNode; } }; }
     createNodeIterator(root) { return this.createTreeWalker(root); }
     importNode(n, deep) { return n && (n.nodeType === 1 || n.nodeType === 11) ? importInto(n, deep) : n.cloneNode(deep); }
@@ -2127,6 +2127,7 @@
         detail: /^(click|dblclick|auxclick|mousedown|mouseup)$/.test(type) ? (type === "dblclick" ? 2 : 1) : 0 };
       if (/^(click|mousedown|mouseup|pointerdown|pointerup)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
       if (type === "pointerdown" && OPEN_POPOVERS.length) lightDismiss(t);
+      if (type === "mouseup" || type === "dblclick") setTimeout(selAfterInput, 0);
       return uaMouse(/^pointer/.test(type) ? PointerEvent : MouseEvent, t, type, x, y, extra);
     }
     if (/^pointer/.test(type)) ev = new PointerEvent(type, init);
@@ -2779,18 +2780,332 @@
     upgrade(root) { if (root && (root.nodeType === 1 || root.nodeType === 11)) ceUpgradeTree(root); },
   };
   // The page text selection (made by the user; ranges are not modelled).
-  const SELECTION = {
-    get rangeCount() { return H.pageSelection() ? 1 : 0; },
-    get isCollapsed() { return !H.pageSelection(); },
-    get type() { return H.pageSelection() ? "Range" : "Caret"; },
-    get anchorNode() { return null; }, get focusNode() { return null; }, anchorOffset: 0, focusOffset: 0,
-    toString() { return H.pageSelection(); },
-    removeAllRanges() { H.clearSelection(); }, empty() { H.clearSelection(); },
-    addRange() {}, getRangeAt() { return G.document.createRange ? G.document.createRange() : null; },
-    collapse() { H.clearSelection(); }, collapseToStart() { H.clearSelection(); }, collapseToEnd() { H.clearSelection(); },
-    selectAllChildren(n) { if (n === G.document.body || n === G.document.documentElement) H.selectAll(); },
-    containsNode() { return false; }, extend() {}, setBaseAndExtent() {}, modify() {}, deleteFromDocument() {},
+  // --- DOM Range and Selection -----------------------------------------
+  // Ranges are boundary points over the DOM; the page's highlighted
+  // selection is kept by the engine (in layout terms) and converted both
+  // ways through H.domSelection / H.selectDom. Offsets in text nodes are
+  // UTF-16 here and chars on the engine side.
+  const isCharData = n => n.nodeType === 3 || n.nodeType === 4 || n.nodeType === 7 || n.nodeType === 8;
+  const nodeLength = n => isCharData(n) ? (n.data || "").length : n.childNodes.length;
+  const childIndex = n => { let i = 0; for (let c = n.previousSibling; c; c = c.previousSibling) i++; return i; };
+  const rootOf = n => { while (n.parentNode) n = n.parentNode; return n; };
+  const inclContains = (a, b) => { for (let x = b; x; x = x.parentNode) if (x === a) return true; return false; };
+  const u16ToChars = (n, o) => n.nodeType === 3 ? Array.from(n.data.slice(0, o)).length : o;
+  const charsToU16 = (n, c) => {
+    if (n.nodeType !== 3) return c;
+    const d = n.data; let i = 0;
+    while (c > 0 && i < d.length) { i += d.codePointAt(i) > 0xffff ? 2 : 1; c--; }
+    return i;
   };
+  // Position of boundary point (a, ao) relative to (b, bo): -1, 0 or 1.
+  function cmpPoints(a, ao, b, bo) {
+    if (a === b) return ao === bo ? 0 : ao < bo ? -1 : 1;
+    if (inclContains(a, b)) {
+      let c = b; while (c.parentNode !== a) c = c.parentNode;
+      return childIndex(c) < ao ? 1 : -1;
+    }
+    if (inclContains(b, a)) return -cmpPoints(b, bo, a, ao);
+    const pos = a.compareDocumentPosition(b);
+    return pos & 4 ? -1 : 1;
+  }
+  function checkPoint(n, o) {
+    if (!n || typeof n.nodeType !== "number") throw new TypeError("Argument 1 is not an object.");
+    if (n.nodeType === 10) throw new DOMException("The supplied node is incorrect or has an incorrect ancestor for this operation.", "InvalidNodeTypeError");
+    if (o > nodeLength(n)) throw new DOMException("The index is not in the allowed range.", "IndexSizeError");
+  }
+  class AbstractRange {
+    constructor() { if (new.target === AbstractRange) throw new TypeError("Illegal constructor."); }
+    get startContainer() { return this.__s[0]; }
+    get startOffset() { return this.__s[1]; }
+    get endContainer() { return this.__e[0]; }
+    get endOffset() { return this.__e[1]; }
+    get collapsed() { return this.__s[0] === this.__e[0] && this.__s[1] === this.__e[1]; }
+  }
+  class StaticRange extends AbstractRange {
+    constructor(init) {
+      super();
+      if (!init || typeof init !== "object") throw new TypeError("StaticRange constructor: Argument 1 is not an object.");
+      for (const k of ["startContainer", "endContainer"]) if (init[k] && (init[k].nodeType === 10 || init[k].nodeType === 2)) throw new DOMException("Invalid container", "InvalidNodeTypeError");
+      this.__s = [init.startContainer, init.startOffset >>> 0]; this.__e = [init.endContainer, init.endOffset >>> 0];
+    }
+  }
+  class Range extends AbstractRange {
+    constructor() { super(); this.__s = [G.document, 0]; this.__e = [G.document, 0]; }
+    // Offsets clamp to the current node length (ranges are not live here).
+    get startOffset() { return Math.min(this.__s[1], nodeLength(this.__s[0])); }
+    get endOffset() { return Math.min(this.__e[1], nodeLength(this.__e[0])); }
+    get commonAncestorContainer() { let a = this.__s[0]; while (a && !inclContains(a, this.__e[0])) a = a.parentNode; return a; }
+    __sync() { if (SEL.range === this) selApply(); }
+    setStart(n, o) {
+      o = o >>> 0; checkPoint(n, o);
+      this.__s = [n, o];
+      if (rootOf(n) !== rootOf(this.__e[0]) || cmpPoints(n, o, this.__e[0], this.__e[1]) > 0) this.__e = [n, o];
+      this.__sync();
+    }
+    setEnd(n, o) {
+      o = o >>> 0; checkPoint(n, o);
+      this.__e = [n, o];
+      if (rootOf(n) !== rootOf(this.__s[0]) || cmpPoints(this.__s[0], this.__s[1], n, o) > 0) this.__s = [n, o];
+      this.__sync();
+    }
+    __parentOf(n) { const p = n && n.parentNode; if (!p) throw new DOMException("The node has no parent.", "InvalidNodeTypeError"); return p; }
+    setStartBefore(n) { this.setStart(this.__parentOf(n), childIndex(n)); }
+    setStartAfter(n) { this.setStart(this.__parentOf(n), childIndex(n) + 1); }
+    setEndBefore(n) { this.setEnd(this.__parentOf(n), childIndex(n)); }
+    setEndAfter(n) { this.setEnd(this.__parentOf(n), childIndex(n) + 1); }
+    collapse(toStart) { if (toStart) this.__e = this.__s.slice(); else this.__s = this.__e.slice(); this.__sync(); }
+    selectNode(n) { const p = this.__parentOf(n), i = childIndex(n); this.__s = [p, i]; this.__e = [p, i + 1]; this.__sync(); }
+    selectNodeContents(n) {
+      if (!n || n.nodeType === 10) throw new DOMException("Invalid node", "InvalidNodeTypeError");
+      this.__s = [n, 0]; this.__e = [n, nodeLength(n)]; this.__sync();
+    }
+    compareBoundaryPoints(how, src) {
+      if (!(src instanceof Range)) throw new TypeError("Argument 2 is not a Range.");
+      if (how > 3) throw new DOMException("Bad comparison type", "NotSupportedError");
+      if (rootOf(this.__s[0]) !== rootOf(src.__s[0])) throw new DOMException("Ranges are in different documents", "WrongDocumentError");
+      const [a, b] = [[this.__s, src.__s], [this.__e, src.__s], [this.__e, src.__e], [this.__s, src.__e]][how];
+      return cmpPoints(a[0], a[1], b[0], b[1]);
+    }
+    comparePoint(n, o) {
+      if (rootOf(n) !== rootOf(this.__s[0])) throw new DOMException("Node is in another document", "WrongDocumentError");
+      o = o >>> 0; checkPoint(n, o);
+      if (cmpPoints(n, o, this.__s[0], this.__s[1]) < 0) return -1;
+      if (cmpPoints(n, o, this.__e[0], this.__e[1]) > 0) return 1;
+      return 0;
+    }
+    isPointInRange(n, o) {
+      if (!n || rootOf(n) !== rootOf(this.__s[0])) return false;
+      o = o >>> 0; checkPoint(n, o);
+      return cmpPoints(n, o, this.__s[0], this.__s[1]) >= 0 && cmpPoints(n, o, this.__e[0], this.__e[1]) <= 0;
+    }
+    intersectsNode(n) {
+      if (rootOf(n) !== rootOf(this.__s[0])) return false;
+      const p = n.parentNode;
+      if (!p) return true;
+      const i = childIndex(n);
+      return cmpPoints(p, i, this.__e[0], this.__e[1]) < 0 && cmpPoints(p, i + 1, this.__s[0], this.__s[1]) > 0;
+    }
+    __contains(n) {
+      const p = n.parentNode;
+      if (!p) return false;
+      const i = childIndex(n);
+      return cmpPoints(p, i, this.__s[0], this.__s[1]) >= 0 && cmpPoints(p, i + 1, this.__e[0], this.__e[1]) <= 0;
+    }
+    toString() {
+      const [sc, so] = [this.__s[0], this.startOffset], [ec, eo] = [this.__e[0], this.endOffset];
+      if (sc === ec && sc.nodeType === 3) return sc.data.slice(so, eo);
+      let out = sc.nodeType === 3 ? sc.data.slice(so) : "";
+      const root = this.commonAncestorContainer;
+      const walk = n => {
+        for (let c = n.firstChild; c; c = c.nextSibling) {
+          if (c.nodeType === 3) { if (c !== sc && c !== ec && this.__contains(c)) out += c.data; }
+          else if (c.firstChild && this.intersectsNode(c)) walk(c);
+        }
+      };
+      if (root) walk(root);
+      if (ec.nodeType === 3 && ec !== sc) out += ec.data.slice(0, eo);
+      return out;
+    }
+    __contents(extract) {
+      const doc = G.document, frag = doc.createDocumentFragment();
+      if (this.collapsed) return frag;
+      const [sc, so] = [this.__s[0], this.startOffset], [ec, eo] = [this.__e[0], this.endOffset];
+      if (sc === ec && isCharData(sc)) {
+        const c = sc.cloneNode(false); c.data = sc.data.slice(so, eo); frag.appendChild(c);
+        if (extract) { sc.data = sc.data.slice(0, so) + sc.data.slice(eo); this.__e = [sc, so]; }
+        return frag;
+      }
+      const common = this.commonAncestorContainer;
+      const kids = Array.from(common.childNodes);
+      const firstPartial = inclContains(sc, ec) ? null : kids.find(c => inclContains(c, sc)) || null;
+      const lastPartial = inclContains(ec, sc) ? null : kids.slice().reverse().find(c => inclContains(c, ec)) || null;
+      const contained = kids.filter(c => this.__contains(c));
+      let nn = sc, no = so;
+      if (extract && !inclContains(sc, ec)) {
+        let ref = sc;
+        while (ref.parentNode && !inclContains(ref.parentNode, ec)) ref = ref.parentNode;
+        nn = ref.parentNode; no = childIndex(ref) + 1;
+      }
+      const sub = (s, e) => { const r = new Range(); r.__s = s; r.__e = e; return r.__contents(extract); };
+      if (firstPartial) {
+        if (isCharData(firstPartial)) {
+          const c = firstPartial.cloneNode(false); c.data = sc.data.slice(so); frag.appendChild(c);
+          if (extract) sc.data = sc.data.slice(0, so);
+        } else {
+          const c = firstPartial.cloneNode(false); frag.appendChild(c);
+          c.appendChild(sub([sc, so], [firstPartial, nodeLength(firstPartial)]));
+        }
+      }
+      for (const k of contained) frag.appendChild(extract ? k : k.cloneNode(true));
+      if (lastPartial) {
+        if (isCharData(lastPartial)) {
+          const c = lastPartial.cloneNode(false); c.data = ec.data.slice(0, eo); frag.appendChild(c);
+          if (extract) ec.data = ec.data.slice(eo);
+        } else {
+          const c = lastPartial.cloneNode(false); frag.appendChild(c);
+          c.appendChild(sub([lastPartial, 0], [ec, eo]));
+        }
+      }
+      if (extract) { this.__s = [nn, no]; this.__e = [nn, no]; }
+      return frag;
+    }
+    cloneContents() { return this.__contents(false); }
+    extractContents() { const f = this.__contents(true); this.__sync(); return f; }
+    deleteContents() { this.__contents(true); this.__sync(); }
+    insertNode(node) {
+      const [sc, so] = [this.__s[0], this.startOffset];
+      if (sc.nodeType === 8 || sc.nodeType === 7 || (sc.nodeType === 3 && !sc.parentNode) || sc === node)
+        throw new DOMException("Cannot insert here", "HierarchyRequestError");
+      let ref = sc.nodeType === 3 ? sc : sc.childNodes[so] || null;
+      const parent = ref ? ref.parentNode : sc;
+      if (sc.nodeType === 3) {
+        if (sc.splitText) ref = sc.splitText(so);
+        else { const t = G.document.createTextNode(sc.data.slice(so)); sc.data = sc.data.slice(0, so); parent.insertBefore(t, sc.nextSibling); ref = t; }
+      }
+      if (node === ref) ref = ref.nextSibling;
+      if (node.parentNode) node.parentNode.removeChild(node);
+      let off = ref ? childIndex(ref) : parent.childNodes.length;
+      off += node.nodeType === 11 ? node.childNodes.length : 1;
+      parent.insertBefore(node, ref);
+      if (this.collapsed) this.__e = [parent, off];
+      this.__sync();
+    }
+    surroundContents(n) {
+      const f = this.extractContents();
+      while (n.firstChild) n.removeChild(n.firstChild);
+      this.insertNode(n);
+      n.appendChild(f);
+      this.selectNode(n);
+    }
+    cloneRange() { const r = new Range(); r.__s = this.__s.slice(); r.__e = this.__e.slice(); return r; }
+    detach() {}
+    getClientRects() {
+      const [sc, ec] = [this.__s[0], this.__e[0]];
+      if (!sc.__rc_id && sc !== G.document) return [];
+      const f = H.rangeRects(idOf(sc), u16ToChars(sc, this.startOffset), idOf(ec), u16ToChars(ec, this.endOffset));
+      const out = [];
+      for (let i = 0; i + 3 < f.length; i += 4) out.push(new DOMRect(f[i] - G.scrollX, f[i + 1] - G.scrollY, f[i + 2], f[i + 3]));
+      if (!out.length && this.collapsed && sc.nodeType === 1 && sc.getBoundingClientRect) { const r = sc.getBoundingClientRect(); out.push(new DOMRect(r.x, r.y, 0, r.height)); }
+      return out;
+    }
+    getBoundingClientRect() {
+      const rs = this.getClientRects();
+      if (!rs.length) return new DOMRect(0, 0, 0, 0);
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const r of rs) { x0 = Math.min(x0, r.left); y0 = Math.min(y0, r.top); x1 = Math.max(x1, r.right); y1 = Math.max(y1, r.bottom); }
+      return new DOMRect(x0, y0, x1 - x0, y1 - y0);
+    }
+    createContextualFragment(h) { const t = G.document.createElement("template"); t.innerHTML = h; return t.content; }
+  }
+  for (const [k, v] of Object.entries({ START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 })) {
+    Object.defineProperty(Range, k, { value: v, enumerable: true });
+    Object.defineProperty(Range.prototype, k, { value: v, enumerable: true });
+  }
+
+  // The selection: one range plus a direction, synced with the page.
+  const SEL = { range: null, backward: false, natKey: "", seenKey: "" };
+  const natSel = () => H.domSelection();
+  function selApply() {
+    const r = SEL.range;
+    if (!r || r.collapsed) H.clearSelection();
+    else {
+      const [a, b] = SEL.backward ? [r.__e, r.__s] : [r.__s, r.__e];
+      H.selectDom(idOf(a[0]), u16ToChars(a[0], Math.min(a[1], nodeLength(a[0]))), idOf(b[0]), u16ToChars(b[0], Math.min(b[1], nodeLength(b[0]))));
+    }
+    SEL.natKey = natSel().join(",");
+    selChanged();
+  }
+  // Pick up a selection the user made with the mouse or keyboard.
+  function selRefresh() {
+    const nat = natSel(), key = nat.join(",");
+    if (key === SEL.natKey) return;
+    SEL.natKey = key;
+    if (!nat.length) { if (SEL.range && !SEL.range.collapsed) SEL.range = null; return; }
+    const a = wrap(nat[0]), f = wrap(nat[2]);
+    if (!a || !f) { SEL.range = null; return; }
+    const ao = charsToU16(a, nat[1]), fo = charsToU16(f, nat[3]);
+    const r = new Range();
+    SEL.backward = cmpPoints(a, ao, f, fo) > 0;
+    if (SEL.backward) { r.__s = [f, fo]; r.__e = [a, ao]; } else { r.__s = [a, ao]; r.__e = [f, fo]; }
+    SEL.range = r;
+  }
+  let SEL_EVENT = false;
+  function selChanged() {
+    if (SEL_EVENT) return;
+    SEL_EVENT = true;
+    setTimeout(() => { SEL_EVENT = false; SEL.seenKey = SEL.natKey; G.document.dispatchEvent(new Event("selectionchange")); }, 0);
+  }
+  // After user input: fire selectionchange if the page selection moved.
+  function selAfterInput() {
+    const key = natSel().join(",");
+    if (key !== SEL.seenKey) { SEL.seenKey = key; selRefresh(); G.document.dispatchEvent(new Event("selectionchange")); }
+  }
+  class Selection {
+    constructor() { throw new TypeError("Illegal constructor."); }
+    get rangeCount() { selRefresh(); return SEL.range ? 1 : 0; }
+    get isCollapsed() { selRefresh(); return !SEL.range || SEL.range.collapsed; }
+    get type() { selRefresh(); return !SEL.range ? "None" : SEL.range.collapsed ? "Caret" : "Range"; }
+    get direction() { selRefresh(); return !SEL.range || SEL.range.collapsed ? "none" : SEL.backward ? "backward" : "forward"; }
+    get anchorNode() { selRefresh(); return SEL.range ? (SEL.backward ? SEL.range.__e : SEL.range.__s)[0] : null; }
+    get anchorOffset() { selRefresh(); return SEL.range ? (SEL.backward ? SEL.range.endOffset : SEL.range.startOffset) : 0; }
+    get focusNode() { selRefresh(); return SEL.range ? (SEL.backward ? SEL.range.__s : SEL.range.__e)[0] : null; }
+    get focusOffset() { selRefresh(); return SEL.range ? (SEL.backward ? SEL.range.startOffset : SEL.range.endOffset) : 0; }
+    getRangeAt(i) {
+      selRefresh();
+      if (!SEL.range || i !== 0) throw new DOMException("Selection.getRangeAt: " + i + " is out of range", "IndexSizeError");
+      return SEL.range;
+    }
+    addRange(r) {
+      if (!(r instanceof Range)) throw new TypeError("Selection.addRange: Argument 1 does not implement interface Range.");
+      selRefresh();
+      if (SEL.range && !SEL.range.collapsed) return;
+      SEL.range = r; SEL.backward = false; selApply();
+    }
+    removeRange(r) { if (r === SEL.range) this.removeAllRanges(); else throw new DOMException("Range not in selection", "NotFoundError"); }
+    removeAllRanges() { SEL.range = null; selApply(); }
+    empty() { this.removeAllRanges(); }
+    collapse(n, o) {
+      if (n === null || n === undefined) return this.removeAllRanges();
+      o = (o || 0) >>> 0; checkPoint(n, o);
+      const r = new Range(); r.__s = [n, o]; r.__e = [n, o]; SEL.range = r; SEL.backward = false; selApply();
+    }
+    setPosition(n, o) { this.collapse(n, o); }
+    collapseToStart() { selRefresh(); if (!SEL.range) throw new DOMException("No selection", "InvalidStateError"); this.collapse(SEL.range.__s[0], SEL.range.startOffset); }
+    collapseToEnd() { selRefresh(); if (!SEL.range) throw new DOMException("No selection", "InvalidStateError"); this.collapse(SEL.range.__e[0], SEL.range.endOffset); }
+    extend(n, o) {
+      selRefresh();
+      if (!SEL.range) throw new DOMException("No selection", "InvalidStateError");
+      o = (o || 0) >>> 0; checkPoint(n, o);
+      const anchor = SEL.backward ? SEL.range.__e : SEL.range.__s;
+      this.setBaseAndExtent(anchor[0], anchor[1], n, o);
+    }
+    setBaseAndExtent(an, ao, fn, fo) {
+      ao = ao >>> 0; fo = fo >>> 0; checkPoint(an, ao); checkPoint(fn, fo);
+      const r = new Range();
+      SEL.backward = rootOf(an) === rootOf(fn) && cmpPoints(an, ao, fn, fo) > 0;
+      if (SEL.backward) { r.__s = [fn, fo]; r.__e = [an, ao]; } else { r.__s = [an, ao]; r.__e = [fn, fo]; }
+      SEL.range = r; selApply();
+    }
+    selectAllChildren(n) {
+      if (!n || n.nodeType === 10) throw new DOMException("Invalid node", "InvalidNodeTypeError");
+      const r = new Range(); r.__s = [n, 0]; r.__e = [n, nodeLength(n)]; SEL.range = r; SEL.backward = false; selApply();
+    }
+    containsNode(n, partly) {
+      selRefresh();
+      if (!SEL.range || !n) return false;
+      return partly ? SEL.range.intersectsNode(n) : SEL.range.__contains(n);
+    }
+    deleteFromDocument() { selRefresh(); if (SEL.range) { SEL.range.deleteContents(); selApply(); } }
+    modify() {}
+    toString() {
+      const f = G.document.activeElement;
+      if (f && (f.localName === "input" || f.localName === "textarea")) return H.pageSelection();
+      selRefresh();
+      if (!SEL.range || SEL.range.collapsed) return "";
+      return H.pageSelection() || SEL.range.toString();
+    }
+  }
+  const SELECTION = Object.create(Selection.prototype);
   function getSelection() { return SELECTION; }
 
   // Interface objects, so `x instanceof Window` and friends work.
@@ -3016,7 +3331,7 @@
     fetch, Headers, Request, Response, XMLHttpRequest, AbortController, AbortSignal, FormData, Blob, File,
     URL, URLSearchParams, TextEncoder, TextDecoder, btoa, atob, Storage,
     DOMParser, XMLSerializer, DOMImplementation: Object,
-    matchMedia, getComputedStyle, getSelection, Worker, SharedWorker: Worker, BroadcastChannel, MessageChannel, MessagePort,
+    matchMedia, getComputedStyle, getSelection, Selection, Range, StaticRange, AbstractRange, Worker, SharedWorker: Worker, BroadcastChannel, MessageChannel, MessagePort,
     structuredClone: v => structuredClone(v), FileReader,
     reportError, alert() {}, confirm() { return false; }, prompt() { return null; }, print() {}, open() { return null; }, close() {}, stop() {}, focus() {}, blur() {},
     postMessage(data) { setTimeout(() => G.dispatchEvent(new MessageEvent("message", { data, origin: location.origin, source: G })), 0); },
@@ -3158,12 +3473,7 @@
     "SubtleCrypto.sign": notSupported, "SubtleCrypto.unwrapKey": notSupported, "SubtleCrypto.verify": notSupported, "SubtleCrypto.wrapKey": notSupported,
     "WakeLock.request": notAllowed, "ScreenOrientation.lock": notSupported, "FontFaceSet.load": () => Promise.resolve([]), "FontFaceSet.check": () => true,
     "FontFaceSet.has": () => false, "FontFaceSet.forEach"() {}, "FontFaceSet.entries": () => [][Symbol.iterator](), "FontFaceSet.values": () => [][Symbol.iterator](), "FontFaceSet.keys": () => [][Symbol.iterator](),
-    "Headers.getSetCookie": () => [], "Range.toString": () => "", "Selection.toString": () => "", "Range.getClientRects": () => [],
-    "Range.getBoundingClientRect": () => new DOMRect(0, 0, 0, 0), "Selection.getRangeAt": () => { throw new DOMException("Selection.getRangeAt: 0 is out of range", "IndexSizeError"); },
-    "Range.cloneRange"() { return Object.create(Object.getPrototypeOf(this)); }, "Range.cloneContents": () => G.document.createDocumentFragment(),
-    "Range.extractContents": () => G.document.createDocumentFragment(), "Range.createContextualFragment"(h) { const t = G.document.createElement("template"); t.innerHTML = h; return t.content; },
-    "Range.isPointInRange": () => false, "Range.intersectsNode": () => false, "Range.comparePoint": () => 0, "Range.compareBoundaryPoints": () => 0,
-    "Selection.containsNode": () => false,
+    "Headers.getSetCookie": () => [],
   };
   const shapeAttr = { get: Element.prototype.getAttribute, has: Element.prototype.hasAttribute, set: Element.prototype.setAttribute, del: Element.prototype.removeAttribute };
   let SHAPED = false;

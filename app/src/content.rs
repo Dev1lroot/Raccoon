@@ -4034,6 +4034,26 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("clearSelection", |d| -> () {
         d.page.set_selection(None);
     });
+    // The page selection as DOM points: [anchor id, offset, focus id,
+    // offset] (char offsets), or [] when nothing is selected.
+    def!("domSelection", |d| -> Vec<i64> {
+        d.ensure_layout();
+        match d.page.dom_selection() {
+            Some((a, ao, f, fo)) => vec![a.0 as i64, ao as i64, f.0 as i64, fo as i64],
+            None => Vec::new(),
+        }
+    });
+    def!("selectDom", |d, a: i64, ao: i64, f: i64, fo: i64| -> () {
+        let (Some(a), Some(f)) = (d.valid(a), d.valid(f)) else { return };
+        d.ensure_layout();
+        d.page.select_dom((a, ao.max(0) as usize), (f, fo.max(0) as usize));
+    });
+    // Client rects of a range: flat [x, y, w, h, ...] in page coordinates.
+    def!("rangeRects", |d, a: i64, ao: i64, f: i64, fo: i64| -> Vec<f64> {
+        let (Some(a), Some(f)) = (d.valid(a), d.valid(f)) else { return Vec::new() };
+        d.ensure_layout();
+        d.page.dom_range_rects((a, ao.max(0) as usize), (f, fo.max(0) as usize)).iter().flat_map(|r| [r.x as f64, r.y as f64, r.w as f64, r.h as f64]).collect()
+    });
     def!("selectAll", |d| -> () {
         d.page.select_all();
     });

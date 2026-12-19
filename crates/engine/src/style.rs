@@ -272,6 +272,8 @@ pub struct ComputedStyle {
     pub pointer_events_none: bool,
     /// `resize: none` (hides a textarea's resize grip).
     pub resize_none: bool,
+    /// text-align: -webkit-center / -moz-center (also centres child blocks).
+    pub center_blocks: bool,
     /// Combined overflow of both axes: Scroll if either scrolls, else
     /// Hidden if either clips (from overflow_x/overflow_y).
     pub overflow: Overflow,
@@ -407,6 +409,7 @@ impl Default for ComputedStyle {
             visibility_hidden: false,
             pointer_events_none: false,
             resize_none: false,
+            center_blocks: false,
             overflow: Overflow::Visible,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
@@ -531,6 +534,7 @@ impl ComputedStyle {
             font_italic: parent.font_italic,
             line_height: parent.line_height,
             text_align: parent.text_align,
+            center_blocks: parent.center_blocks,
             rtl: parent.rtl,
             text_indent: parent.text_indent,
             text_transform: parent.text_transform,
@@ -1146,7 +1150,9 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
                 push("margin-right", "auto");
             }
             "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "tr" | "tbody" | "thead" => {
-                if matches!(a.as_str(), "left" | "right" | "center" | "justify") {
+                if a == "center" || a == "middle" {
+                    push("text-align", "-webkit-center");
+                } else if matches!(a.as_str(), "left" | "right" | "justify") {
                     push("text-align", &a);
                 }
             }
@@ -2481,6 +2487,7 @@ impl<'a> Applier<'a> {
                 }
             }
             "text-align" => {
+                let cb = matches!(id, "-webkit-center" | "-moz-center");
                 s.text_align = match id {
                     "start" => TextAlign::Start,
                     "end" => TextAlign::End,
@@ -2489,7 +2496,8 @@ impl<'a> Applier<'a> {
                     "center" | "-webkit-center" | "-moz-center" => TextAlign::Center,
                     "justify" => TextAlign::Justify,
                     _ => return,
-                }
+                };
+                s.center_blocks = cb;
             }
             "direction" => match id {
                 "rtl" => s.rtl = true,
@@ -2890,7 +2898,10 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "font-weight" => s.font_weight = src.font_weight,
         "font-style" => s.font_italic = src.font_italic,
         "line-height" => s.line_height = src.line_height,
-        "text-align" => s.text_align = src.text_align,
+        "text-align" => {
+            s.text_align = src.text_align;
+            s.center_blocks = src.center_blocks;
+        }
         "direction" => s.rtl = src.rtl,
         "text-decoration-line" => s.text_decoration = src.text_decoration,
         "white-space" => s.white_space = src.white_space,
@@ -3354,7 +3365,7 @@ pub fn quirks_stylesheet() -> &'static Stylesheet {
     static Q: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
     Q.get_or_init(|| {
         css::parse_stylesheet(
-            "table { font-size: medium; font-weight: normal; font-style: normal; line-height: normal; white-space: normal; }\n\
+            "table { font-size: medium; font-weight: normal; font-style: normal; font-variant: normal; line-height: normal; white-space: normal; text-align: start; }\n\
              form { margin-bottom: 1em; }\n",
         )
     })

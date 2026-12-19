@@ -57,7 +57,7 @@ sub { vertical-align: sub; font-size: smaller; }
 sup { vertical-align: super; font-size: smaller; }
 mark { background-color: yellow; color: black; }
 abbr[title] { text-decoration: underline; }
-center { text-align: center; }
+center { text-align: -webkit-center; }
 nobr { white-space: nowrap; }
 
 a:link, a:visited { color: #0000ee; text-decoration: underline; cursor: pointer; }

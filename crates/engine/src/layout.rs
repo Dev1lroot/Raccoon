@@ -956,6 +956,14 @@ impl LayoutBox {
             if (want_top - bb.y).abs() > 0.001 {
                 child.translate(0.0, want_top - bb.y);
             }
+            // <center> (text-align: -webkit-center) centres narrower blocks.
+            if self.style.center_blocks && !child.inline_level {
+                let mb = child.margin_box();
+                let free = bx + bw - (mb.x + mb.w);
+                if free > 0.5 && (mb.x - bx).abs() < 0.5 {
+                    child.translate(free / 2.0, 0.0);
+                }
+            }
             if through_top && !empty {
                 self.absorbed_top = Some(new_mt);
             }

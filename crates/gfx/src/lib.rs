@@ -23,6 +23,65 @@ pub const ATLAS_SIZE: u32 = 2048;
 /// Largest image edge stored in the atlas; bigger images are downscaled.
 pub const MAX_IMAGE_EDGE: u32 = 1024;
 
+/// Process-wide render quality, set from the settings page.
+pub mod quality {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    /// Concrete knobs behind a quality preset.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Quality {
+        /// Decoded images are downscaled so their longer edge is at most this.
+        pub max_image_edge: u32,
+        /// Largest image edge copied into the atlas.
+        pub atlas_image_edge: u32,
+        /// Glyph/image atlas edge (RGBA, so 1024 = 4 MiB, 2048 = 16 MiB).
+        pub atlas_size: u32,
+        /// Draw box-shadows and blurred shapes.
+        pub shadows: bool,
+        /// Draw gradients (otherwise a solid average color).
+        pub gradients: bool,
+        /// Raster density of SVG images.
+        pub svg_density: f32,
+        /// Load images at all.
+        pub images: bool,
+    }
+
+    static MAX_EDGE: AtomicU32 = AtomicU32::new(2048);
+    static ATLAS_EDGE: AtomicU32 = AtomicU32::new(super::MAX_IMAGE_EDGE);
+    static SHADOWS: AtomicBool = AtomicBool::new(true);
+    static GRADIENTS: AtomicBool = AtomicBool::new(true);
+    static SVG_X100: AtomicU32 = AtomicU32::new(200);
+    static IMAGES: AtomicBool = AtomicBool::new(true);
+
+    pub fn set(q: &Quality) {
+        MAX_EDGE.store(q.max_image_edge.max(16), Ordering::Relaxed);
+        ATLAS_EDGE.store(q.atlas_image_edge.max(16), Ordering::Relaxed);
+        SHADOWS.store(q.shadows, Ordering::Relaxed);
+        GRADIENTS.store(q.gradients, Ordering::Relaxed);
+        SVG_X100.store((q.svg_density * 100.0) as u32, Ordering::Relaxed);
+        IMAGES.store(q.images, Ordering::Relaxed);
+    }
+
+    pub fn max_image_edge() -> u32 {
+        MAX_EDGE.load(Ordering::Relaxed)
+    }
+    pub fn atlas_image_edge() -> u32 {
+        ATLAS_EDGE.load(Ordering::Relaxed)
+    }
+    pub fn shadows() -> bool {
+        SHADOWS.load(Ordering::Relaxed)
+    }
+    pub fn gradients() -> bool {
+        GRADIENTS.load(Ordering::Relaxed)
+    }
+    pub fn svg_density() -> f32 {
+        SVG_X100.load(Ordering::Relaxed) as f32 / 100.0
+    }
+    pub fn images() -> bool {
+        IMAGES.load(Ordering::Relaxed)
+    }
+}
+
 pub const MODE_SOLID: f32 = 0.0;
 pub const MODE_RING: f32 = 1.0;
 pub const MODE_GLYPH: f32 = 2.0;
@@ -73,8 +132,6 @@ pub struct RgbaImage {
     pub pixels: Vec<u8>,
 }
 
-/// Rasterization density for vector images.
-const SVG_DENSITY: f32 = 2.0;
 
 /// Decode an image, using the content type and URL to recognise SVG.
 pub fn decode_image_typed(bytes: &[u8], content_type: &str, url: &str) -> Option<RgbaImage> {
@@ -108,7 +165,8 @@ pub fn decode_svg(bytes: &[u8]) -> Option<RgbaImage> {
     if !(nw > 0.0 && nh > 0.0) {
         return None;
     }
-    let scale = (SVG_DENSITY).min(2048.0 / nw.max(nh)).max(0.01);
+    let edge = quality::max_image_edge() as f32;
+    let scale = quality::svg_density().min(edge / nw.max(nh)).max(0.01);
     let w = ((nw * scale).ceil() as u32).clamp(1, 4096);
     let h = ((nh * scale).ceil() as u32).clamp(1, 4096);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
@@ -133,8 +191,9 @@ pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
     if w == 0 || h == 0 || w > 16384 || h > 16384 {
         return None;
     }
-    let img = if w.max(h) > 2048 {
-        img.resize(2048, 2048, image::imageops::FilterType::Triangle)
+    let edge = quality::max_image_edge();
+    let img = if w.max(h) > edge {
+        img.resize(edge, edge, image::imageops::FilterType::Triangle)
     } else {
         img
     };
@@ -215,6 +274,17 @@ impl Atlas {
             images: HashMap::new(),
             overflowed: false,
         }
+    }
+
+    /// Change the atlas edge (dropping its contents).
+    pub fn resize(&mut self, size: u32) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        self.pixels = vec![0; (size * size * 4) as usize];
+        self.pixels.shrink_to_fit();
+        self.clear();
     }
 
     pub fn clear(&mut self) {
@@ -306,7 +376,8 @@ impl Atlas {
         if let Some(e) = self.images.get(url) {
             return Some(*e);
         }
-        let scale = (MAX_IMAGE_EDGE as f32 / src.width.max(src.height) as f32).min(1.0);
+        let edge = quality::atlas_image_edge().min(self.size / 2);
+        let scale = (edge as f32 / src.width.max(src.height) as f32).min(1.0);
         let w = ((src.width as f32 * scale).round() as u32).max(1);
         let h = ((src.height as f32 * scale).round() as u32).max(1);
         let (ax, ay) = self.alloc(w, h)?;
@@ -499,10 +570,26 @@ impl SceneBuilder {
         self.push_clip([p.clip.x, p.clip.y, p.clip.w, p.clip.h]);
         let base_depth = self.clip_stack.len();
         let mut fixed = 0u32;
+        let shadows = quality::shadows();
+        let gradients = quality::gradients();
         for item in items {
             let dy = if fixed > 0 { 0.0 } else { -p.scroll_y };
             let tr = |r: &Rect| -> [f32; 4] { [p.origin.0 + r.x * s, p.origin.1 + (r.y + dy) * s, r.w * s, r.h * s] };
             match item {
+                DisplayItem::Rect { blur, .. } if *blur > 0.0 && !shadows => {}
+                DisplayItem::Shadow { .. } if !shadows => {}
+                DisplayItem::Gradient { rect, stops, radii, .. } if !gradients => {
+                    // One flat quad in the middle color.
+                    if let Some(&(c, _)) = stops.get(stops.len() / 2) {
+                        self.push(Instance {
+                            rect: tr(rect),
+                            color: col(c),
+                            radii: radii.map(|x| x * s),
+                            params: [MODE_SOLID, 0.0, 0.0, 0.0],
+                            ..Default::default()
+                        });
+                    }
+                }
                 DisplayItem::Rect { rect, color, radii, blur } => {
                     let mut r = tr(rect);
                     // A blurred shape is drawn on a quad grown by 2*blur; the

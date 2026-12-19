@@ -6,17 +6,21 @@ pub mod headless;
 pub mod content;
 pub mod loader;
 pub mod settings;
+pub mod profile;
+pub mod plugins;
+pub mod memory;
 
 use raccoon_net::Url;
 use winit::event_loop::EventLoop;
 
+pub use browser::StartOptions;
 use browser::{Browser, UserEvent};
 
 /// Run the browser on desktop platforms.
 #[cfg(not(target_os = "android"))]
-pub fn run(start: Url) -> Result<(), String> {
+pub fn run(start: Url, opts: StartOptions) -> Result<(), String> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
-    let mut app = Browser::new(event_loop.create_proxy(), start);
+    let mut app = Browser::with_options(event_loop.create_proxy(), start, opts);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 

@@ -27,6 +27,8 @@ pub enum LoadEvent {
 
 enum Kind {
     Document,
+    /// A form POST navigation.
+    DocumentPost(raccoon_net::Request),
     Stylesheet,
     Image,
     Script,
@@ -72,6 +74,18 @@ impl Loader {
 
     pub fn document(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Document);
+    }
+    /// Navigate by submitting a urlencoded form body.
+    pub fn document_post(&self, id: NavId, url: Url, referrer: Option<&Url>, body: Vec<u8>) {
+        let req = raccoon_net::Request {
+            url: url.clone(),
+            method: "POST".into(),
+            headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+            body: Some(body),
+            dest: raccoon_net::Dest::Document,
+            referrer: referrer.cloned(),
+        };
+        self.send(id, url, referrer, Kind::DocumentPost(req));
     }
     pub fn stylesheet(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Stylesheet);
@@ -120,6 +134,10 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                 let result = fetch_as(&url, Dest::Document, r);
                 sink(LoadEvent::Document { id, requested: url, result });
             }
+            Kind::DocumentPost(req) => {
+                let result = raccoon_net::request(&req);
+                sink(LoadEvent::Document { id, requested: url, result });
+            }
             Kind::Stylesheet => {
                 let text = text_of(Dest::Style);
                 sink(LoadEvent::Stylesheet { id, url, text });
@@ -127,6 +145,9 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
             Kind::Script => {
                 let text = text_of(Dest::Script);
                 sink(LoadEvent::Script { id, url, text });
+            }
+            Kind::Image if !raccoon_gfx::quality::images() => {
+                sink(LoadEvent::Image { id, url, image: None });
             }
             Kind::Image => {
                 let image = fetch_as(&url, Dest::Image, r)

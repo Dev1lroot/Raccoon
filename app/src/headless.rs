@@ -112,6 +112,7 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
         let _ = tx.send(Ev::Load(e));
     })));
     let mut settings = Settings::load();
+    settings.apply_global();
     settings.freeze_background_tabs = false;
     if std::env::var("RACCOON_JS").map_or(false, |v| v == "0") {
         settings.javascript = false;
@@ -130,7 +131,7 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
     let vh = opts.height.unwrap_or(800) as f32;
     content.send(Cmd::Viewport { w: vw, h: vh });
     let mut nav = 1;
-    content.send(Cmd::Navigate { nav, url: url.clone(), referrer: None });
+    content.send(Cmd::Navigate { nav, url: url.clone(), referrer: None, post: None });
     let start = Instant::now();
     let deadline = start + opts.timeout;
     let settle = Duration::from_millis(std::env::var("RACCOON_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(800));
@@ -169,14 +170,14 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
                     loaded_at.get_or_insert_with(Instant::now);
                 }
                 Update::Loading(true) => loaded_at = None,
-                Update::Navigate { url, new_tab: false, referrer, .. } if redirects < 5 => {
+                Update::Navigate { url, new_tab: false, referrer, post, .. } if redirects < 5 => {
                     redirects += 1;
                     nav += 1;
                     frame = None;
                     loaded_at = None;
                     images.clear();
                     eprintln!("raccoon: page navigated to {url}");
-                    content.send(Cmd::Navigate { nav, url, referrer });
+                    content.send(Cmd::Navigate { nav, url, referrer, post });
                 }
                 Update::Stats(st) => {
                     if let crate::content::JsState::Stopped(r) = &st.state {

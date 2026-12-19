@@ -14,14 +14,13 @@ use std::time::Duration;
 
 pub use url::Url;
 
-/// Sites gate their markup on the User-Agent, so like other independent
-/// engines we present a Gecko-compatible token followed by our own product.
-#[cfg(target_os = "android")]
-pub const USER_AGENT: &str = concat!("Mozilla/5.0 (Android 14; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
-#[cfg(windows)]
-pub const USER_AGENT: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
-#[cfg(not(any(windows, target_os = "android")))]
-pub const USER_AGENT: &str = concat!("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
+pub mod privacy;
+
+/// The User-Agent sent right now (depends on the privacy level).
+pub fn user_agent() -> &'static str {
+    privacy::user_agent()
+}
+
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -107,7 +106,6 @@ fn agent() -> &'static ureq::Agent {
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(30))
             .redirects(0)
-            .user_agent(USER_AGENT)
             .build()
     })
 }
@@ -361,7 +359,14 @@ pub fn request(r: &Request) -> Result<Response, String> {
 
 fn http_request(r: &Request) -> Result<Response, String> {
     let dest = r.dest;
-    let mut url = r.url.clone();
+    let top_level = dest == Dest::Document;
+    if privacy::should_block(&r.url, top_level) {
+        return Err(format!("blocked tracker {}", r.url.host_str().unwrap_or("")));
+    }
+    // The page the request is made for (for third-party cookie decisions).
+    let page = r.referrer.clone();
+    // Navigations (and their redirects) lose tracking parameters.
+    let mut url = if top_level { privacy::clean_url(&r.url) } else { r.url.clone() };
     let mut method = r.method.to_ascii_uppercase();
     let mut body = r.body.clone();
     let mut referrer = r.referrer.clone();
@@ -374,8 +379,11 @@ fn http_request(r: &Request) -> Result<Response, String> {
         };
         let mut req = agent()
             .request(&method, url.as_str())
+            .set("User-Agent", privacy::user_agent())
             .set("Accept", dest.accept())
-            .set("Accept-Language", "en-US,en;q=0.7")
+            .set("Accept-Language", privacy::accept_language())
+            .set("DNT", "1")
+            .set("Sec-GPC", "1")
             .set("Sec-Fetch-Dest", dest.name())
             .set("Sec-Fetch-Mode", match dest {
                 Dest::Document => "navigate",
@@ -396,7 +404,11 @@ fn http_request(r: &Request) -> Result<Response, String> {
                 req = req.set("Origin", &p.origin().ascii_serialization());
             }
         }
-        let cookies = cookie_header(&url, true);
+        if privacy::should_block(&url, top_level) {
+            return Err(format!("blocked tracker {}", url.host_str().unwrap_or("")));
+        }
+        let cookies_ok = privacy::allow_cookies(&url, page.as_ref(), top_level);
+        let cookies = if cookies_ok { cookie_header(&url, true) } else { String::new() };
         if !cookies.is_empty() {
             req = req.set("Cookie", &cookies);
         }
@@ -409,7 +421,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
             } else {
                 format!("{}/", p.origin().ascii_serialization())
             };
-            if !(p.scheme() == "https" && url.scheme() == "http") {
+            if !(p.scheme() == "https" && url.scheme() == "http") && privacy::allow_referrer(p, &url) {
                 req = req.set("Referer", &value);
             }
         }
@@ -423,7 +435,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
             Err(e) => return Err(e.to_string()),
         };
         // Keep cookies from every hop, including redirects.
-        {
+        if cookies_ok {
             let mut jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
             for h in resp.all("set-cookie") {
                 if let Ok(c) = RawCookie::parse(h.to_owned()) {
@@ -439,7 +451,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
                     body = None;
                 }
                 referrer = Some(url.clone());
-                url = next;
+                url = if top_level { privacy::clean_url(&next) } else { next };
                 continue;
             }
         }
@@ -452,7 +464,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
 }
 
 /// Rough registrable domain (last two labels) for Sec-Fetch-Site.
-fn registrable(host: &str) -> &str {
+pub(crate) fn registrable(host: &str) -> &str {
     let mut dots = host.rmatch_indices('.');
     dots.next();
     match dots.next() {

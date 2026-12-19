@@ -41,7 +41,7 @@ impl Harness {
         );
         content.send(Cmd::Viewport { w: 800.0, h: 600.0 });
         let url = Url::parse(&format!("data:text/html,{}", html.replace('%', "%25").replace('#', "%23"))).unwrap();
-        content.send(Cmd::Navigate { nav: 1, url, referrer: None });
+        content.send(Cmd::Navigate { nav: 1, url, referrer: None, post: None });
         Harness { content, _loader: loader, rx }
     }
 

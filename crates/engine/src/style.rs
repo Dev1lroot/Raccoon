@@ -2412,7 +2412,7 @@ mod tests {
         let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
         let cascade = Cascade::new(&refs, &env);
         let state = ElementState::default();
-        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) } };
+        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) }, scripting: false };
         let styles = eng.compute_all();
         let n = doc.find_element(tag).unwrap();
         styles.get(n).unwrap().clone()

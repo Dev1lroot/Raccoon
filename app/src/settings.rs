@@ -4,6 +4,99 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Duration;
+
+pub use raccoon_net::privacy::Level as PrivacyLevel;
+
+/// Render quality presets, from "runs on anything" to "looks best".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RenderQuality {
+    Potato = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Ultra = 4,
+}
+
+impl RenderQuality {
+    pub const ALL: [RenderQuality; 5] = [RenderQuality::Potato, RenderQuality::Low, RenderQuality::Medium, RenderQuality::High, RenderQuality::Ultra];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RenderQuality::Potato => "Potato",
+            RenderQuality::Low => "Low",
+            RenderQuality::Medium => "Medium",
+            RenderQuality::High => "High",
+            RenderQuality::Ultra => "Ultra",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RenderQuality::Potato => "potato",
+            RenderQuality::Low => "low",
+            RenderQuality::Medium => "medium",
+            RenderQuality::High => "high",
+            RenderQuality::Ultra => "ultra",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<RenderQuality> {
+        RenderQuality::ALL.into_iter().find(|q| q.key().eq_ignore_ascii_case(s.trim()))
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            RenderQuality::Potato => "No images, shadows or gradients; 15 frames per second. For 512 MB boards.",
+            RenderQuality::Low => "Small images, no shadows; 30 frames per second.",
+            RenderQuality::Medium => "Images up to 1024 px, shadows on; 60 frames per second.",
+            RenderQuality::High => "Images up to 2048 px and sharp SVG.",
+            RenderQuality::Ultra => "Full-size images and the largest glyph atlas.",
+        }
+    }
+
+    pub fn gfx(self) -> raccoon_gfx::quality::Quality {
+        use raccoon_gfx::quality::Quality;
+        match self {
+            RenderQuality::Potato => Quality { max_image_edge: 256, atlas_image_edge: 256, atlas_size: 1024, shadows: false, gradients: false, svg_density: 1.0, images: false },
+            RenderQuality::Low => Quality { max_image_edge: 512, atlas_image_edge: 384, atlas_size: 1024, shadows: false, gradients: true, svg_density: 1.0, images: true },
+            RenderQuality::Medium => Quality { max_image_edge: 1024, atlas_image_edge: 768, atlas_size: 2048, shadows: true, gradients: true, svg_density: 1.5, images: true },
+            RenderQuality::High => Quality { max_image_edge: 2048, atlas_image_edge: 1024, atlas_size: 2048, shadows: true, gradients: true, svg_density: 2.0, images: true },
+            RenderQuality::Ultra => Quality { max_image_edge: 4096, atlas_image_edge: 2048, atlas_size: 4096, shadows: true, gradients: true, svg_density: 3.0, images: true },
+        }
+    }
+
+    /// Minimum time between animation frames.
+    pub fn frame_interval(self) -> Duration {
+        match self {
+            RenderQuality::Potato => Duration::from_millis(66),
+            RenderQuality::Low => Duration::from_millis(33),
+            _ => Duration::from_millis(16),
+        }
+    }
+
+    /// Minimum time between relayouts while a page is loading.
+    pub fn relayout_interval(self) -> Duration {
+        match self {
+            RenderQuality::Potato => Duration::from_millis(500),
+            RenderQuality::Low => Duration::from_millis(250),
+            _ => Duration::from_millis(120),
+        }
+    }
+}
+
+/// Total physical memory in MiB, if known.
+pub fn total_memory_mb() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    meminfo_field(&text, "MemTotal:").map(|kb| kb / 1024)
+}
+
+pub(crate) fn meminfo_field(text: &str, name: &str) -> Option<u64> {
+    text.lines().find(|l| l.starts_with(name))?.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Machines with this much RAM or less get the low-memory defaults.
+pub const SMALL_MACHINE_MB: u64 = 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -16,11 +109,27 @@ pub struct Settings {
     pub js_time_limit_s: u32,
     /// Pause all script execution in tabs that are not on screen.
     pub freeze_background_tabs: bool,
+    pub render: RenderQuality,
+    pub privacy: PrivacyLevel,
+    /// Remember passwords and form entries in the (encrypted) profile.
+    pub save_form_data: bool,
+    /// When free memory runs low, move background tabs to disk.
+    pub memory_saver: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { javascript: true, js_memory_mb: 256, js_time_limit_s: 10, freeze_background_tabs: true }
+        let small = total_memory_mb().map_or(false, |m| m <= SMALL_MACHINE_MB);
+        Settings {
+            javascript: true,
+            js_memory_mb: if small { 64 } else { 256 },
+            js_time_limit_s: 10,
+            freeze_background_tabs: true,
+            render: if small { RenderQuality::Low } else { RenderQuality::High },
+            privacy: PrivacyLevel::Enhanced,
+            save_form_data: true,
+            memory_saver: true,
+        }
     }
 }
 
@@ -34,7 +143,7 @@ pub fn set_config_dir(dir: PathBuf) {
     let _ = CONFIG_DIR.set(dir);
 }
 
-fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     if let Some(d) = CONFIG_DIR.get() {
         return Some(d.clone());
     }
@@ -75,6 +184,10 @@ impl Settings {
                 "js_memory_mb" => s.js_memory_mb = v.parse().unwrap_or(s.js_memory_mb).clamp(16, 16384),
                 "js_time_limit_s" => s.js_time_limit_s = v.parse().unwrap_or(s.js_time_limit_s).clamp(1, 600),
                 "freeze_background_tabs" => s.freeze_background_tabs = flag,
+                "render" => s.render = RenderQuality::from_key(v).unwrap_or(s.render),
+                "privacy" => s.privacy = PrivacyLevel::from_key(v).unwrap_or(s.privacy),
+                "save_form_data" => s.save_form_data = flag,
+                "memory_saver" => s.memory_saver = flag,
                 _ => {}
             }
         }
@@ -88,12 +201,27 @@ impl Settings {
         }
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
-             javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n",
-            self.javascript, self.js_memory_mb, self.js_time_limit_s, self.freeze_background_tabs
+             javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
+             render = {}\nprivacy = {}\nsave_form_data = {}\nmemory_saver = {}\n",
+            self.javascript,
+            self.js_memory_mb,
+            self.js_time_limit_s,
+            self.freeze_background_tabs,
+            self.render.key(),
+            self.privacy.key(),
+            self.save_form_data,
+            self.memory_saver
         );
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    /// Push the process-wide parts (privacy, render quality) to the
+    /// network and graphics layers.
+    pub fn apply_global(&self) {
+        raccoon_net::privacy::set_level(self.privacy);
+        raccoon_gfx::quality::set(&self.render.gfx());
     }
 
     pub fn path_display() -> String {

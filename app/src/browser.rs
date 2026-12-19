@@ -21,7 +21,10 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::content::{Cmd, ContentHandle, JsState, JsStats, Mods, Update};
 use crate::loader::{LoadEvent, Loader};
-use crate::settings::{self, Settings};
+use crate::memory::{self, Pressure, SwapDir};
+use crate::plugins::{self, ActivePlugin, PluginInfo};
+use crate::profile::{self, Profile};
+use crate::settings::{self, PrivacyLevel, RenderQuality, Settings};
 
 pub enum UserEvent {
     Load(LoadEvent),
@@ -35,6 +38,19 @@ const CHROME_H: f32 = TAB_H + TOOLBAR_H;
 const SCROLLBAR_W: f32 = 10.0;
 const UI_FONT: f32 = 13.5;
 const SETTINGS_URL: &str = "about:settings";
+const UNLOCK_URL: &str = "about:unlock";
+const HISTORY_URL: &str = "about:history";
+/// How often free memory is checked while the memory saver is on.
+const MEMORY_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How the browser was started.
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    /// Profile to unlock (default: "default").
+    pub profile: Option<String>,
+    /// Do not use a profile at all: nothing is stored.
+    pub private: bool,
+}
 
 mod theme {
     use raccoon_engine::Color;
@@ -88,6 +104,11 @@ struct Tab {
     hover_link: Option<Url>,
     pointer: bool,
     js: Option<JsStats>,
+    /// A text field in the page has keyboard focus.
+    editing: bool,
+    /// The content thread was dropped and the last frame moved to disk.
+    hibernated: bool,
+    last_active: Instant,
 }
 
 impl Tab {
@@ -95,14 +116,22 @@ impl Tab {
         self.history.get(self.pos).map(|h| &h.url)
     }
 
-    /// Showing the native settings page instead of web content.
+    /// Showing a native page (settings, profile unlock) instead of web content.
     fn is_settings(&self) -> bool {
-        self.url().map_or(false, |u| u.as_str() == SETTINGS_URL)
+        self.url().map_or(false, |u| is_native_url(u.as_str()))
+    }
+
+    fn is_unlock(&self) -> bool {
+        self.url().map_or(false, |u| u.as_str() == UNLOCK_URL)
     }
 
     fn content_height(&self) -> f32 {
         self.frame.as_ref().map_or(0.0, |f| f.height)
     }
+}
+
+fn is_native_url(u: &str) -> bool {
+    u == SETTINGS_URL || u == UNLOCK_URL
 }
 
 /// Clickable controls on the native settings page.
@@ -114,6 +143,41 @@ enum SettingsAction {
     TimeDown,
     TimeUp,
     ToggleFreeze,
+    Render(RenderQuality),
+    Privacy(PrivacyLevel),
+    ToggleSaveForms,
+    ToggleMemorySaver,
+    ClearHistory,
+    ClearForms,
+    OpenHistory,
+    LockProfile,
+    TogglePlugin(usize),
+}
+
+/// Controls of the profile unlock page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LockAction {
+    Field(usize),
+    Submit,
+    Private,
+    Pick(usize),
+}
+
+/// The profile unlock / create page.
+#[derive(Default)]
+struct LockScreen {
+    /// name, password, confirmation
+    fields: [TextField; 3],
+    focus: usize,
+    error: String,
+    hits: Vec<(Rect, LockAction)>,
+    profiles: Vec<String>,
+}
+
+impl LockScreen {
+    fn creating(&self) -> bool {
+        !profile::exists(self.fields[0].text.trim())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -194,6 +258,15 @@ struct Gpu {
 
 pub struct Browser {
     proxy: EventLoopProxy<UserEvent>,
+    profile: Option<Profile>,
+    lock: Option<LockScreen>,
+    /// Verified plugin scripts of the unlocked profile.
+    active_plugins: Arc<Vec<ActivePlugin>>,
+    plugin_list: Vec<(PluginInfo, plugins::Status)>,
+    swap: Option<SwapDir>,
+    last_memory_check: Instant,
+    settings_scroll: f32,
+    settings_height: f32,
     loader: Arc<Loader>,
     settings: Settings,
     settings_hits: Vec<(Rect, SettingsAction)>,
@@ -226,9 +299,27 @@ pub struct Browser {
 
 impl Browser {
     pub fn new(proxy: EventLoopProxy<UserEvent>, start_url: Url) -> Browser {
+        Self::with_options(proxy, start_url, StartOptions::default())
+    }
+
+    pub fn with_options(proxy: EventLoopProxy<UserEvent>, start_url: Url, opts: StartOptions) -> Browser {
         let p2 = proxy.clone();
+        let small = settings::total_memory_mb().map_or(false, |m| m <= settings::SMALL_MACHINE_MB);
+        let settings = Settings::load();
+        settings.apply_global();
+        let lock = if opts.private {
+            None
+        } else {
+            let mut l = LockScreen { profiles: profile::list_profiles(), ..Default::default() };
+            let name = opts.profile.clone().or_else(|| l.profiles.first().cloned()).unwrap_or_else(|| "default".into());
+            l.fields[0].set(&name);
+            l.focus = 1;
+            Some(l)
+        };
+        let mut scene = SceneBuilder::new();
+        scene.atlas.resize(settings.render.gfx().atlas_size);
         let loader = Arc::new(Loader::new(
-            8,
+            if small { 3 } else { 8 },
             Arc::new(move |e| {
                 let _ = p2.send_event(UserEvent::Load(e));
             }),
@@ -239,14 +330,22 @@ impl Browser {
         let ui_bold = fonts.resolve(&fams, FaceStyle { bold: true, italic: false });
         Browser {
             proxy,
+            profile: None,
+            lock,
+            active_plugins: Arc::new(Vec::new()),
+            plugin_list: Vec::new(),
+            swap: None,
+            last_memory_check: Instant::now(),
+            settings_scroll: 0.0,
+            settings_height: 0.0,
             loader,
-            settings: Settings::load(),
+            settings,
             settings_hits: Vec::new(),
             gpu: None,
             fonts,
             ui_face,
             ui_bold,
-            scene: SceneBuilder::new(),
+            scene,
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
@@ -382,14 +481,7 @@ impl Browser {
     fn open_tab_from(&mut self, url: Url, activate: bool, referrer: Option<Url>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let proxy = self.proxy.clone();
-        let sink: crate::content::UpdateSink = Arc::new(move |tab, update| {
-            let _ = proxy.send_event(UserEvent::Content { tab, update });
-        });
-        let frozen = self.settings.freeze_background_tabs && !activate;
-        let content = ContentHandle::spawn(id, self.loader.clone(), self.settings.clone(), sink, activate, frozen);
-        let (vw, vh) = self.viewport_css();
-        content.send(Cmd::Viewport { w: vw, h: vh });
+        let content = self.spawn_content(id, activate);
         self.tabs.push(Tab {
             id,
             nav: 0,
@@ -407,12 +499,276 @@ impl Browser {
             hover_link: None,
             pointer: false,
             js: None,
+            editing: false,
+            hibernated: false,
+            last_active: Instant::now(),
         });
         let idx = self.tabs.len() - 1;
         self.navigate_from(idx, url, true, referrer);
         if activate {
             self.activate(idx);
         }
+    }
+
+    /// A content thread (page sandbox) for tab `id`.
+    fn spawn_content(&self, id: u64, visible: bool) -> ContentHandle {
+        let proxy = self.proxy.clone();
+        let sink: crate::content::UpdateSink = Arc::new(move |tab, update| {
+            let _ = proxy.send_event(UserEvent::Content { tab, update });
+        });
+        let frozen = self.settings.freeze_background_tabs && !visible;
+        let content = ContentHandle::spawn(id, self.loader.clone(), self.settings.clone(), sink, visible, frozen);
+        let (vw, vh) = self.viewport_css();
+        content.send(Cmd::Viewport { w: vw, h: vh });
+        content.send(Cmd::Plugins(self.active_plugins.clone()));
+        content
+    }
+
+    // ------------------------------------------------------------------
+    // Low memory: hibernating tabs to disk
+    // ------------------------------------------------------------------
+
+    /// Move a background tab to disk: its last frame is saved, and its DOM,
+    /// layout, script heap and images are freed.
+    fn hibernate(&mut self, idx: usize) -> bool {
+        if idx == self.active || idx >= self.tabs.len() {
+            return false;
+        }
+        {
+            let t = &self.tabs[idx];
+            if t.hibernated || t.is_settings() || t.loading || t.frame.is_none() {
+                return false;
+            }
+        }
+        if self.swap.is_none() {
+            self.swap = SwapDir::new();
+        }
+        let Some(swap) = self.swap.as_ref() else { return false };
+        let t = &self.tabs[idx];
+        let f = t.frame.as_ref().unwrap();
+        if let Err(e) = swap.put(t.id, &memory::encode_frame(&f.list, f.height)) {
+            eprintln!("raccoon: cannot hibernate tab: {e}");
+            return false;
+        }
+        let fresh = self.spawn_content(self.tabs[idx].id, false);
+        let t = &mut self.tabs[idx];
+        t.frame = None;
+        t.images = HashMap::new();
+        t.js = None;
+        t.editing = false;
+        // Dropping the old handle ends its thread and frees its page.
+        t.content = fresh;
+        t.hibernated = true;
+        true
+    }
+
+    /// Bring a hibernated tab back: show its saved frame and reload it live.
+    fn wake(&mut self, idx: usize) {
+        let id = self.tabs[idx].id;
+        self.tabs[idx].hibernated = false;
+        let snapshot = self.swap.as_ref().and_then(|s| s.take(id)).and_then(|b| memory::decode_frame(&b));
+        let tab = &mut self.tabs[idx];
+        tab.restore_scroll = Some(tab.scroll_y);
+        if let Some(url) = tab.url().cloned() {
+            self.navigate(idx, url, false);
+        }
+        if let Some((list, height)) = snapshot {
+            self.tabs[idx].frame = Some(Frame { list: Arc::new(list), height });
+        }
+    }
+
+    fn check_memory(&mut self) {
+        if !self.settings.memory_saver || self.last_memory_check.elapsed() < MEMORY_CHECK {
+            return;
+        }
+        self.last_memory_check = Instant::now();
+        let p = memory::pressure();
+        if p == Pressure::None {
+            return;
+        }
+        // Least recently used background tab first.
+        let victim = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i != self.active && !t.hibernated && t.frame.is_some() && !t.is_settings())
+            .min_by_key(|(_, t)| t.last_active)
+            .map(|(i, _)| i);
+        let mut freed = victim.map_or(false, |i| self.hibernate(i));
+        if p == Pressure::Critical {
+            self.scene.atlas.clear();
+            let active = self.active;
+            for (i, t) in self.tabs.iter_mut().enumerate() {
+                if i != active && !t.images.is_empty() {
+                    t.images = HashMap::new();
+                    freed = true;
+                }
+            }
+        }
+        if freed {
+            memory::trim();
+            self.request_redraw();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Profiles
+    // ------------------------------------------------------------------
+
+    /// After a document commits: remember the visit and offer autofill.
+    fn after_commit(&mut self, i: usize, url: &Url) {
+        let save_forms = self.settings.save_form_data;
+        let Some(p) = self.profile.as_mut() else { return };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        if let Err(e) = p.record_visit(url.as_str(), "") {
+            eprintln!("raccoon: cannot record history: {e}");
+        }
+        if save_forms {
+            let site = url.origin().ascii_serialization();
+            let logins: Vec<(String, String)> = p.logins(&site).unwrap_or_default().into_iter().map(|l| (l.username, l.password)).collect();
+            let fields = p.fields(&site).unwrap_or_default();
+            if !logins.is_empty() || !fields.is_empty() {
+                self.tabs[i].content.send(Cmd::Autofill { site, logins, fields });
+            }
+        }
+    }
+
+    fn set_profile(&mut self, p: Option<Profile>) {
+        self.profile = p;
+        self.refresh_plugins();
+    }
+
+    /// Re-check installed plugins against the hashes in the profile. A
+    /// plugin whose files changed stops running at once.
+    fn refresh_plugins(&mut self) {
+        match &self.profile {
+            Some(p) => {
+                let (active, all) = plugins::verify(&p.enabled_plugins());
+                self.active_plugins = Arc::new(active);
+                self.plugin_list = all;
+            }
+            None => {
+                self.active_plugins = Arc::new(Vec::new());
+                self.plugin_list.clear();
+            }
+        }
+        for t in &self.tabs {
+            t.content.send(Cmd::Plugins(self.active_plugins.clone()));
+        }
+    }
+
+    /// Leave the unlock page for the page the user wanted.
+    fn leave_lock(&mut self) {
+        self.lock = None;
+        let start = std::mem::replace(&mut self.start_url, Url::parse("about:home").unwrap());
+        let idxs: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].is_unlock()).collect();
+        for i in idxs {
+            self.navigate(i, start.clone(), false);
+        }
+        self.sync_address();
+        if start.as_str() == "about:home" {
+            self.focus_address();
+        }
+        self.request_redraw();
+    }
+
+    fn submit_lock(&mut self) {
+        let Some(l) = self.lock.as_mut() else { return };
+        let name = l.fields[0].text.trim().to_owned();
+        let creating = l.creating();
+        let result = if creating {
+            if l.fields[1].text != l.fields[2].text {
+                Err("The passwords do not match.".to_string())
+            } else {
+                Profile::create(&name, &l.fields[1].text)
+            }
+        } else {
+            Profile::unlock(&name, &l.fields[1].text)
+        };
+        for f in &mut l.fields[1..] {
+            zeroize::Zeroize::zeroize(&mut f.text);
+            f.caret = 0;
+        }
+        match result {
+            Ok(p) => {
+                self.set_profile(Some(p));
+                self.leave_lock();
+            }
+            Err(e) => {
+                let mut e = e;
+                if let Some(c) = e.get_mut(..1) {
+                    c.make_ascii_uppercase();
+                }
+                l.error = e;
+                l.focus = 1;
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn lock_profile(&mut self) {
+        let name = self.profile.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "default".into());
+        self.set_profile(None);
+        let mut l = LockScreen { profiles: profile::list_profiles(), focus: 1, ..Default::default() };
+        l.fields[0].set(&name);
+        self.lock = Some(l);
+        let a = self.active;
+        self.navigate(a, Url::parse(UNLOCK_URL).unwrap(), true);
+        self.sync_address();
+    }
+
+    fn lock_key(&mut self, key: &Key, text: Option<&str>, ctrl: bool) {
+        let pasted = if ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) { self.paste() } else { None };
+        let Some(l) = self.lock.as_mut() else { return };
+        let n = if l.creating() { 3 } else { 2 };
+        l.focus = l.focus.min(n - 1);
+        match key {
+            Key::Named(NamedKey::Enter) => {
+                if l.focus + 1 < n && l.fields[l.focus + 1].text.is_empty() {
+                    l.focus += 1;
+                } else {
+                    return self.submit_lock();
+                }
+            }
+            Key::Named(NamedKey::Tab) => {
+                l.focus = if self.modifiers.shift_key() { (l.focus + n - 1) % n } else { (l.focus + 1) % n };
+            }
+            Key::Named(NamedKey::Backspace) => l.fields[l.focus].backspace(),
+            Key::Named(NamedKey::Delete) => l.fields[l.focus].delete(),
+            _ => {
+                if let Some(p) = pasted {
+                    l.fields[l.focus].insert(p.trim_end_matches(['\r', '\n']));
+                } else if let Some(t) = text {
+                    if !ctrl && !t.chars().all(|c| c.is_control()) {
+                        l.fields[l.focus].insert(t);
+                    }
+                }
+            }
+        }
+        l.error.clear();
+        self.request_redraw();
+    }
+
+    fn lock_click(&mut self, x: f32, y: f32) {
+        let Some(l) = self.lock.as_mut() else { return };
+        let Some(&(_, a)) = l.hits.iter().find(|(r, _)| r.contains(x, y)) else { return };
+        match a {
+            LockAction::Field(i) => l.focus = i,
+            LockAction::Pick(i) => {
+                if let Some(n) = l.profiles.get(i).cloned() {
+                    l.fields[0].set(&n);
+                    l.focus = 1;
+                }
+            }
+            LockAction::Submit => return self.submit_lock(),
+            LockAction::Private => {
+                self.set_profile(None);
+                return self.leave_lock();
+            }
+        }
+        self.request_redraw();
     }
 
     /// Make a tab the visible one; others are hidden (and frozen if set).
@@ -422,6 +778,10 @@ impl Browser {
         }
         let old = self.active;
         self.active = idx;
+        self.tabs[idx].last_active = Instant::now();
+        if self.tabs[idx].hibernated {
+            self.wake(idx);
+        }
         if old != idx {
             if let Some(t) = self.tabs.get(old) {
                 t.content.send(Cmd::Visible(false));
@@ -445,7 +805,11 @@ impl Browser {
             return;
         }
         // Dropping the handle stops the tab's content thread and sandbox.
-        self.tabs.remove(idx);
+        let t = self.tabs.remove(idx);
+        if let Some(s) = &self.swap {
+            s.remove(t.id);
+        }
+        drop(t);
         if self.tabs.is_empty() {
             event_loop.exit();
             return;
@@ -475,6 +839,22 @@ impl Browser {
     }
 
     fn navigate_from(&mut self, idx: usize, url: Url, push: bool, referrer: Option<Url>) {
+        self.navigate_post(idx, url, push, referrer, None);
+    }
+
+    fn navigate_post(&mut self, idx: usize, url: Url, push: bool, referrer: Option<Url>, post: Option<Vec<u8>>) {
+        let url = raccoon_net::privacy::clean_url(&url);
+        // Only the history page itself may clear the history.
+        if url.as_str().starts_with(HISTORY_URL) && url.query() == Some("clear=1") {
+            if referrer.as_ref().map_or(false, |r| r.as_str().starts_with(HISTORY_URL)) {
+                if let Some(p) = self.profile.as_mut() {
+                    if let Err(e) = p.clear_history() {
+                        eprintln!("raccoon: cannot clear history: {e}");
+                    }
+                }
+            }
+            return self.navigate_post(idx, Url::parse(HISTORY_URL).unwrap(), false, None, None);
+        }
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let cur_doc = tab.history.get(tab.pos).map(|h| h.doc);
         // Same-document fragment navigation.
@@ -515,11 +895,15 @@ impl Browser {
             h.url = url.clone();
             h.doc = tab.nav;
         }
-        if url.as_str() == SETTINGS_URL {
+        if is_native_url(url.as_str()) {
             // Native page: nothing to load.
             tab.loading = false;
-            tab.title = "Settings".into();
+            tab.title = if url.as_str() == UNLOCK_URL { "Profile".into() } else { "Settings".into() };
             tab.hover_link = None;
+            self.settings_scroll = 0.0;
+            if url.as_str() == SETTINGS_URL {
+                self.refresh_plugins();
+            }
             if idx == self.active {
                 self.sync_address();
             }
@@ -528,7 +912,13 @@ impl Browser {
         }
         tab.loading = true;
         tab.load_started = Instant::now();
-        tab.content.send(Cmd::Navigate { nav: tab.nav, url, referrer });
+        if url.scheme() == "about" && url.path() == "history" {
+            let html = history_page(self.profile.as_mut(), url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).as_deref());
+            let tab = &mut self.tabs[idx];
+            tab.content.send(Cmd::LoadHtml { nav: tab.nav, url, html });
+        } else {
+            tab.content.send(Cmd::Navigate { nav: tab.nav, url, referrer, post });
+        }
         self.request_redraw();
     }
 
@@ -546,7 +936,7 @@ impl Browser {
         tab.pos = np as usize;
         let entry = &tab.history[tab.pos];
         let url = entry.url.clone();
-        if entry.doc == from_doc && !from_settings && url.as_str() != SETTINGS_URL && tab.frame.is_some() {
+        if entry.doc == from_doc && !from_settings && !is_native_url(url.as_str()) && tab.frame.is_some() {
             // Same document: popstate instead of a reload.
             let state = entry.state.clone();
             tab.scroll_y = entry.scroll;
@@ -609,7 +999,7 @@ impl Browser {
         let (_, vh) = self.viewport_css();
         let tab = &mut self.tabs[i];
         match update {
-            Update::Committed { nav, url } => {
+            Update::Committed { nav, url, ok } => {
                 if nav != tab.nav {
                     return;
                 }
@@ -622,8 +1012,28 @@ impl Browser {
                     }
                 }
                 tab.title = display_url(tab.url().unwrap());
+                tab.editing = false;
+                let url = tab.url().cloned().unwrap();
                 if active && !self.address.focused {
                     self.sync_address();
+                }
+                if ok {
+                    self.after_commit(i, &url);
+                }
+            }
+            Update::Editing(e) => {
+                tab.editing = e;
+            }
+            Update::FormSubmitted { site, login, fields } => {
+                if let (Some(p), true) = (self.profile.as_mut(), self.settings.save_form_data) {
+                    if let Some((user, pass)) = login {
+                        if let Err(e) = p.save_login(&site, &user, &pass) {
+                            eprintln!("raccoon: cannot save login: {e}");
+                        }
+                    }
+                    for (k, v) in fields {
+                        let _ = p.save_field(&site, &k, &v);
+                    }
                 }
             }
             Update::Frame { nav, list, height } => {
@@ -647,6 +1057,9 @@ impl Browser {
             }
             Update::Title(t) => {
                 if !tab.is_settings() {
+                    if let (Some(p), Some(u)) = (self.profile.as_mut(), tab.url()) {
+                        let _ = p.set_title(u.as_str(), t.trim());
+                    }
                     tab.title = if t.trim().is_empty() { tab.url().map(display_url).unwrap_or_default() } else { t };
                 }
             }
@@ -662,11 +1075,15 @@ impl Browser {
                     self.update_cursor();
                 }
             }
-            Update::Navigate { url, replace, new_tab, referrer } => {
+            Update::Navigate { url, replace, new_tab, referrer, post } => {
+                // Pages may not open the browser's own pages.
+                if is_native_url(url.as_str()) || (url.scheme() == "about" && url.path() == "history" && referrer.as_ref().map_or(true, |r| r.scheme() != "about")) {
+                    return;
+                }
                 if new_tab {
                     self.open_tab_from(url, false, referrer);
                 } else {
-                    self.navigate_from(i, url, !replace, referrer);
+                    self.navigate_post(i, url, !replace, referrer, post);
                     if active {
                         self.sync_address();
                     }
@@ -724,6 +1141,54 @@ impl Browser {
             SettingsAction::TimeDown => s.js_time_limit_s = settings::step(settings::TIME_STEPS_S, s.js_time_limit_s, false),
             SettingsAction::TimeUp => s.js_time_limit_s = settings::step(settings::TIME_STEPS_S, s.js_time_limit_s, true),
             SettingsAction::ToggleFreeze => s.freeze_background_tabs = !s.freeze_background_tabs,
+            SettingsAction::Render(q) => {
+                s.render = q;
+                s.apply_global();
+                self.scene.atlas.resize(q.gfx().atlas_size);
+                self.scene.atlas.clear();
+            }
+            SettingsAction::Privacy(l) => {
+                s.privacy = l;
+                s.apply_global();
+            }
+            SettingsAction::ToggleSaveForms => s.save_form_data = !s.save_form_data,
+            SettingsAction::ToggleMemorySaver => s.memory_saver = !s.memory_saver,
+            SettingsAction::ClearHistory => {
+                if let Some(p) = self.profile.as_mut() {
+                    if let Err(e) = p.clear_history() {
+                        eprintln!("raccoon: cannot clear history: {e}");
+                    }
+                }
+                self.request_redraw();
+                return;
+            }
+            SettingsAction::ClearForms => {
+                if let Some(p) = self.profile.as_mut() {
+                    if let Err(e) = p.clear_forms() {
+                        eprintln!("raccoon: cannot clear saved logins: {e}");
+                    }
+                }
+                self.request_redraw();
+                return;
+            }
+            SettingsAction::OpenHistory => {
+                let a = self.active;
+                self.navigate(a, Url::parse(HISTORY_URL).unwrap(), true);
+                self.sync_address();
+                return;
+            }
+            SettingsAction::LockProfile => return self.lock_profile(),
+            SettingsAction::TogglePlugin(i) => {
+                if let (Some(p), Some((info, st))) = (self.profile.as_ref(), self.plugin_list.get(i)) {
+                    let r = if *st == plugins::Status::Enabled { p.disable_plugin(&info.id) } else { p.enable_plugin(&info.id) };
+                    if let Err(e) = r {
+                        eprintln!("raccoon: cannot change plugin: {e}");
+                    }
+                }
+                self.refresh_plugins();
+                self.request_redraw();
+                return;
+            }
         }
         if let Err(e) = self.settings.save() {
             eprintln!("raccoon: cannot save settings: {e}");
@@ -758,7 +1223,15 @@ impl Browser {
         self.scene.begin(w, h, bg);
         let content = self.content_rect();
         let scale = self.scale;
-        if settings_page {
+        if settings_page && self.tabs.get(self.active).map_or(false, |t| t.is_unlock()) {
+            if self.lock.is_none() {
+                // Reached from history with no lock pending: start one.
+                let mut l = LockScreen { profiles: profile::list_profiles(), focus: 1, ..Default::default() };
+                l.fields[0].set(self.profile.as_ref().map_or("default", |p| p.name.as_str()));
+                self.lock = Some(l);
+            }
+            self.draw_lock();
+        } else if settings_page {
             self.draw_settings();
         } else if let Some(tab) = self.tabs.get(self.active) {
             if let Some(f) = &tab.frame {
@@ -773,6 +1246,75 @@ impl Browser {
         self.draw_chrome();
     }
 
+    // ------------------------------------------------------------------
+    // Native pages: widgets
+    // ------------------------------------------------------------------
+
+    fn card(&mut self, r: Rect) {
+        let s = self.scale;
+        self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER, 12.0 * s);
+        self.scene.rect(r, theme::TOOLBAR, 12.0 * s);
+    }
+
+    fn heading(&mut self, x: f32, y: f32, text: &str) -> f32 {
+        let h2 = 16.0 * self.scale;
+        let bold = self.ui_bold;
+        self.scene.text(&mut self.fonts, bold, h2, x, (y + h2).round(), theme::TEXT, text);
+        h2 + 14.0 * self.scale
+    }
+
+    /// Title + description on the left of a settings row.
+    fn row_text(&mut self, x: f32, y: f32, w: f32, title: &str, desc: &str) {
+        let s = self.scale;
+        let (label, small) = (14.0 * s, 12.5 * s);
+        let face = self.ui_face;
+        self.scene.text(&mut self.fonts, face, label, x, (y + label).round(), theme::TEXT, title);
+        let d = self.ellipsize(face, small, desc, w);
+        self.scene.text(&mut self.fonts, face, small, x, (y + label + 8.0 * s + small).round(), theme::MUTED, &d);
+    }
+
+    fn checkbox(&mut self, right: f32, cy: f32, on: bool) {
+        let s = self.scale;
+        let sz = 22.0 * s;
+        let r = Rect::new(right - sz, cy - sz / 2.0, sz, sz);
+        if on {
+            self.scene.rect(r, theme::ACCENT, 5.0 * s);
+            self.icon(r, "✓", Color::WHITE, 16.0 * s);
+        } else {
+            self.scene.rect(r, theme::DISABLED, 5.0 * s);
+            let inner = Rect::new(r.x + 2.0 * s, r.y + 2.0 * s, r.w - 4.0 * s, r.h - 4.0 * s);
+            self.scene.rect(inner, Color::WHITE, 3.5 * s);
+        }
+    }
+
+    fn button(&mut self, r: Rect, label: &str, action: SettingsAction, danger: bool) {
+        let s = self.scale;
+        let hovered = r.contains(self.mouse.0, self.mouse.1);
+        let bg = if hovered { theme::TAB_HOVER } else { theme::FIELD };
+        self.scene.rect(r, bg, 8.0 * s);
+        let color = if danger { Color::rgb(0xb0, 0x30, 0x30) } else { theme::TEXT };
+        self.icon(r, label, color, 13.0 * s);
+        self.settings_hits.push((r, action));
+    }
+
+    /// A row of mutually exclusive choices.
+    fn segmented(&mut self, r: Rect, options: &[(&str, SettingsAction, bool)]) {
+        let s = self.scale;
+        self.scene.rect(r, theme::FIELD, 9.0 * s);
+        let n = options.len().max(1) as f32;
+        let w = (r.w - 4.0 * s) / n;
+        for (i, (label, action, on)) in options.iter().enumerate() {
+            let cell = Rect::new((r.x + 2.0 * s + w * i as f32).round(), r.y + 2.0 * s, w.round(), r.h - 4.0 * s);
+            if *on {
+                self.scene.rect(cell, theme::ACCENT, 7.0 * s);
+            } else if cell.contains(self.mouse.0, self.mouse.1) {
+                self.scene.rect(cell, theme::TAB_HOVER, 7.0 * s);
+            }
+            self.icon(cell, label, if *on { Color::WHITE } else { theme::TEXT }, 13.0 * s);
+            self.settings_hits.push((cell, *action));
+        }
+    }
+
     /// The native about:settings page.
     fn draw_settings(&mut self) {
         self.settings_hits.clear();
@@ -783,80 +1325,92 @@ impl Browser {
         let bold = self.ui_bold;
         let col_w = (c.w - sc(48.0)).min(sc(720.0));
         let x0 = (c.x + (c.w - col_w) / 2.0).round();
-        let mut y = c.y + sc(36.0);
+        let top = c.y + sc(36.0) - self.settings_scroll * s;
+        let mut y = top;
         self.scene.push_clip_rect(c);
+        let pad = sc(20.0);
+        let inner_w = col_w - 2.0 * pad;
+        let right = x0 + col_w - pad;
+        let small = 12.5 * s;
+        let label = 14.0 * s;
+        let row_h = sc(64.0);
 
         let h1 = 26.0 * s;
         self.scene.text(&mut self.fonts, bold, h1, x0, (y + h1).round(), theme::TEXT, "Settings");
         y += h1 + sc(24.0);
 
-        // Section card.
-        let card_h = sc(4.0 * 64.0 + 56.0);
-        let card = Rect::new(x0, y, col_w, card_h);
-        self.scene.rect(Rect::new(card.x - 1.0, card.y - 1.0, card.w + 2.0, card.h + 2.0), theme::BORDER, sc(12.0));
-        self.scene.rect(card, theme::TOOLBAR, sc(12.0));
-        let pad = sc(20.0);
-        let mut ry = y + pad;
-        let h2 = 16.0 * s;
-        self.scene.text(&mut self.fonts, bold, h2, x0 + pad, (ry + h2).round(), theme::TEXT, "JavaScript");
-        ry += h2 + sc(16.0);
+        // --- Rendering -------------------------------------------------
+        y += self.heading(x0, y, "Rendering");
+        let card = Rect::new(x0, y, col_w, sc(118.0));
+        self.card(card);
+        let q = self.settings.render;
+        self.row_text(x0 + pad, y + pad, inner_w, &format!("Quality: {}", q.name()), q.describe());
+        let opts: Vec<(&str, SettingsAction, bool)> = RenderQuality::ALL.iter().map(|&r| (r.name(), SettingsAction::Render(r), r == q)).collect();
+        self.segmented(Rect::new(x0 + pad, y + sc(66.0), inner_w, sc(34.0)), &opts);
+        y += card.h + sc(28.0);
 
-        let row_h = sc(64.0);
-        let rows: [(&str, String, Option<SettingsAction>, Option<(SettingsAction, SettingsAction, String)>, bool); 4] = [
-            (
-                "Enable JavaScript",
-                "Runs page scripts in a separate sandbox for each page. Applies to pages you open or reload.".into(),
-                Some(SettingsAction::ToggleJs),
-                None,
-                self.settings.javascript,
-            ),
-            (
-                "Memory limit per page",
-                "A page whose scripts need more than this has its scripts stopped.".into(),
-                None,
-                Some((SettingsAction::MemoryDown, SettingsAction::MemoryUp, format_mb(self.settings.js_memory_mb))),
-                false,
-            ),
-            (
-                "Time limit per script task",
-                "A script, timer or event handler that runs longer than this is interrupted.".into(),
-                None,
-                Some((SettingsAction::TimeDown, SettingsAction::TimeUp, format!("{} s", self.settings.js_time_limit_s))),
-                false,
-            ),
-            (
-                "Freeze tabs that are not open",
-                "Pauses all scripts, timers and animations in background tabs until you switch to them.".into(),
-                Some(SettingsAction::ToggleFreeze),
-                None,
-                self.settings.freeze_background_tabs,
-            ),
+        // --- Privacy ---------------------------------------------------
+        y += self.heading(x0, y, "Privacy");
+        let has_profile = self.profile.is_some();
+        let card = Rect::new(x0, y, col_w, sc(118.0) + row_h + sc(56.0));
+        self.card(card);
+        let lvl = self.settings.privacy;
+        self.row_text(x0 + pad, y + pad, inner_w, &format!("Protection: {}", lvl.name()), lvl.describe());
+        let opts: Vec<(&str, SettingsAction, bool)> = PrivacyLevel::ALL.iter().map(|&l| (l.name(), SettingsAction::Privacy(l), l == lvl)).collect();
+        self.segmented(Rect::new(x0 + pad, y + sc(66.0), inner_w, sc(34.0)), &opts);
+        let mut ry = y + sc(118.0) + sc(8.0);
+        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+        let desc = if has_profile { "Logins and form entries are encrypted in your profile and filled in on the same site." } else { "Needs an unlocked profile; without one nothing is saved." };
+        self.row_text(x0 + pad, ry, inner_w - sc(60.0), "Remember passwords and form entries", desc);
+        self.checkbox(right, ry + sc(18.0), self.settings.save_form_data);
+        self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::ToggleSaveForms));
+        ry += row_h;
+        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+        let bw = (inner_w - sc(16.0)) / 3.0;
+        let bh = sc(34.0);
+        self.button(Rect::new(x0 + pad, ry, bw, bh), "View history", SettingsAction::OpenHistory, false);
+        if has_profile {
+            self.button(Rect::new(x0 + pad + bw + sc(8.0), ry, bw, bh), "Clear history", SettingsAction::ClearHistory, true);
+            self.button(Rect::new(x0 + pad + 2.0 * (bw + sc(8.0)), ry, bw, bh), "Clear saved logins", SettingsAction::ClearForms, true);
+        }
+        y += card.h + sc(28.0);
+
+        // --- Memory ----------------------------------------------------
+        y += self.heading(x0, y, "Memory");
+        let card = Rect::new(x0, y, col_w, row_h + sc(56.0));
+        self.card(card);
+        let ry = y + pad;
+        self.row_text(x0 + pad, ry, inner_w - sc(60.0), "Memory saver", "When the system runs low on RAM, background tabs are moved to disk and reloaded when you return.");
+        self.checkbox(right, ry + sc(18.0), self.settings.memory_saver);
+        self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::ToggleMemorySaver));
+        let on_disk = self.tabs.iter().filter(|t| t.hibernated).count();
+        let info = match (memory::info(), memory::resident_mb()) {
+            (Some(m), Some(r)) => format!("System: {} MB free of {} MB · Raccoon UI process: {} MB · {} tab(s) on disk", m.available_mb, m.total_mb, r, on_disk),
+            _ => format!("{on_disk} tab(s) on disk"),
+        };
+        let info = self.ellipsize(face, small, &info, inner_w);
+        self.scene.text(&mut self.fonts, face, small, x0 + pad, (ry + row_h + small).round(), theme::MUTED, &info);
+        y += card.h + sc(28.0);
+
+        // --- JavaScript -------------------------------------------------
+        y += self.heading(x0, y, "JavaScript");
+        let card = Rect::new(x0, y, col_w, sc(4.0 * 64.0 + 16.0));
+        self.card(card);
+        let mut ry = y + pad;
+        let rows: [(&str, &str, Option<SettingsAction>, Option<(SettingsAction, SettingsAction, String)>, bool); 4] = [
+            ("Enable JavaScript", "Runs page scripts in a separate sandbox for each page. Applies to pages you open or reload.", Some(SettingsAction::ToggleJs), None, self.settings.javascript),
+            ("Memory limit per page", "A page whose scripts need more than this has its scripts stopped.", None, Some((SettingsAction::MemoryDown, SettingsAction::MemoryUp, format_mb(self.settings.js_memory_mb))), false),
+            ("Time limit per script task", "A script, timer or event handler that runs longer than this is interrupted.", None, Some((SettingsAction::TimeDown, SettingsAction::TimeUp, format!("{} s", self.settings.js_time_limit_s))), false),
+            ("Freeze tabs that are not open", "Pauses all scripts, timers and animations in background tabs until you switch to them.", Some(SettingsAction::ToggleFreeze), None, self.settings.freeze_background_tabs),
         ];
-        let label = 14.0 * s;
-        let small = 12.5 * s;
         for (i, (title, desc, toggle, stepper, on)) in rows.into_iter().enumerate() {
             if i > 0 {
-                self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), col_w - 2.0 * pad, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+                self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
             }
-            let text_w = col_w - 2.0 * pad - sc(170.0);
-            self.scene.text(&mut self.fonts, face, label, x0 + pad, (ry + label).round(), theme::TEXT, title);
-            let d = self.ellipsize(face, small, &desc, text_w);
-            self.scene.text(&mut self.fonts, face, small, x0 + pad, (ry + label + sc(8.0) + small).round(), theme::MUTED, &d);
-            let right = x0 + col_w - pad;
+            self.row_text(x0 + pad, ry, inner_w - sc(170.0), title, desc);
             let cy = ry + sc(18.0);
             if let Some(action) = toggle {
-                // Checkbox.
-                let sz = sc(22.0);
-                let r = Rect::new(right - sz, cy - sz / 2.0, sz, sz);
-                if on {
-                    self.scene.rect(r, theme::ACCENT, sc(5.0));
-                    self.icon(r, "✓", Color::WHITE, sc(16.0));
-                } else {
-                    self.scene.rect(r, theme::DISABLED, sc(5.0));
-                    let inner = Rect::new(r.x + sc(2.0), r.y + sc(2.0), r.w - sc(4.0), r.h - sc(4.0));
-                    self.scene.rect(inner, Color::WHITE, sc(3.5));
-                }
-                // The whole row toggles.
+                self.checkbox(right, cy, on);
                 self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), action));
             }
             if let Some((down, up, value)) = stepper {
@@ -876,19 +1430,78 @@ impl Browser {
             }
             ry += row_h;
         }
-        y += card_h + sc(28.0);
+        y += card.h + sc(28.0);
 
-        // Running pages: one sandbox per tab.
-        self.scene.text(&mut self.fonts, bold, h2, x0, (y + h2).round(), theme::TEXT, "Script sandboxes");
-        y += h2 + sc(14.0);
+        // --- Profile ---------------------------------------------------
+        y += self.heading(x0, y, "Profile");
+        let card = Rect::new(x0, y, col_w, row_h + sc(16.0));
+        self.card(card);
+        let ry = y + pad;
+        let (title, desc, btn) = match &self.profile {
+            Some(p) => (
+                format!("Profile \"{}\" is unlocked", p.name),
+                "History, logins and plugin approvals are stored encrypted with your password.".to_string(),
+                "Lock profile",
+            ),
+            None => ("No profile".to_string(), "This is a private session: nothing is written to disk.".to_string(), "Unlock or create"),
+        };
+        self.row_text(x0 + pad, ry, inner_w - sc(170.0), &title, &desc);
+        self.button(Rect::new(right - sc(150.0), ry + sc(1.0), sc(150.0), sc(34.0)), btn, SettingsAction::LockProfile, false);
+        y += card.h + sc(28.0);
+
+        // --- Plugins ---------------------------------------------------
+        y += self.heading(x0, y, "Plugins");
+        let dir = profile::plugins_dir().map(|d| d.display().to_string()).unwrap_or_default();
+        if !has_profile || self.plugin_list.is_empty() {
+            let card = Rect::new(x0, y, col_w, sc(64.0));
+            self.card(card);
+            let msg = if !has_profile {
+                "Plugins only run in an unlocked profile, which records which plugins you approved.".to_string()
+            } else {
+                format!("No plugins installed. Put a plugin folder (plugin.conf + content.js) in {dir}.")
+            };
+            let msg = self.ellipsize(face, small, &msg, inner_w);
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + sc(26.0) + small / 2.0).round(), theme::MUTED, &msg);
+            y += card.h + sc(28.0);
+        } else {
+            let n = self.plugin_list.len();
+            let card = Rect::new(x0, y, col_w, row_h * n as f32 + sc(16.0));
+            self.card(card);
+            let mut ry = y + pad;
+            let list: Vec<(String, String, plugins::Status)> = self.plugin_list.iter().map(|(p, st)| (p.name.clone(), p.description.clone(), *st)).collect();
+            for (i, (name, desc, st)) in list.into_iter().enumerate() {
+                if i > 0 {
+                    self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+                }
+                let desc = match st {
+                    plugins::Status::Modified => "Its files changed since you enabled it, so it does not run. Click to trust this version.".to_string(),
+                    _ => desc,
+                };
+                self.row_text(x0 + pad, ry, inner_w - sc(60.0), &name, &desc);
+                if st == plugins::Status::Modified {
+                    let r = Rect::new(right - sc(22.0), ry + sc(7.0), sc(22.0), sc(22.0));
+                    self.scene.rect(r, Color::rgb(0xb0, 0x30, 0x30), sc(5.0));
+                    self.icon(r, "!", Color::WHITE, sc(15.0));
+                } else {
+                    self.checkbox(right, ry + sc(18.0), st == plugins::Status::Enabled);
+                }
+                self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::TogglePlugin(i)));
+                ry += row_h;
+            }
+            y += card.h + sc(28.0);
+        }
+
+        // --- Script sandboxes ------------------------------------------
+        y += self.heading(x0, y, "Script sandboxes");
         let rows: Vec<(String, String, String, f32)> = self
             .tabs
             .iter()
             .filter(|t| !t.is_settings())
             .map(|t| {
-                let (state, mem, frac) = match &t.js {
-                    None => ("Starting".to_string(), String::new(), 0.0),
-                    Some(js) => {
+                let (state, mem, frac) = match (&t.js, t.hibernated) {
+                    (_, true) => ("On disk".to_string(), "Saved to disk to free memory; reloads when opened.".to_string(), 0.0),
+                    (None, _) => ("Starting".to_string(), String::new(), 0.0),
+                    (Some(js), _) => {
                         let st = match &js.state {
                             JsState::Disabled => "JavaScript off".to_string(),
                             JsState::Idle => "No scripts".to_string(),
@@ -920,9 +1533,8 @@ impl Browser {
             self.scene.text(&mut self.fonts, face, label, x0 + sc(14.0), (y + sc(10.0) + label).round(), theme::TEXT, &t);
             self.scene.text(&mut self.fonts, face, small, x0 + sc(14.0), (y + sc(16.0) + label + small).round(), theme::MUTED, &mem);
             let sw = self.text_width(face, small, &state);
-            let color = if state.starts_with("Stopped") { Color::rgb(0xb0, 0x30, 0x30) } else if state == "Frozen" { theme::ACCENT } else { theme::MUTED };
+            let color = if state.starts_with("Stopped") { Color::rgb(0xb0, 0x30, 0x30) } else if state == "Frozen" || state == "On disk" { theme::ACCENT } else { theme::MUTED };
             self.scene.text(&mut self.fonts, face, small, (x0 + col_w - sc(14.0) - sw).round(), (y + sc(10.0) + label).round(), color, &state);
-            // Memory meter.
             let mw = sc(120.0);
             let m = Rect::new(x0 + col_w - sc(14.0) - mw, y + rh - sc(16.0), mw, sc(4.0));
             self.scene.rect(m, theme::FIELD, sc(2.0));
@@ -935,7 +1547,121 @@ impl Browser {
         let note = format!("Saved to {}", Settings::path_display());
         let note = self.ellipsize(face, small, &note, col_w);
         self.scene.text(&mut self.fonts, face, small, x0, (y + small).round(), theme::MUTED, &note);
+        y += small + sc(36.0);
+        self.settings_height = (y - top) / s;
+        // Clicks only count inside the visible page area.
+        self.settings_hits.retain(|(r, _)| r.y + r.h > c.y && r.y < c.y + c.h);
         self.scene.pop_clip_rect();
+    }
+
+    /// The native profile unlock / create page.
+    fn draw_lock(&mut self) {
+        let Some(mut l) = self.lock.take() else { return };
+        l.hits.clear();
+        let c = self.content_rect();
+        let s = self.scale;
+        let sc = move |v: f32| v * s;
+        let face = self.ui_face;
+        let bold = self.ui_bold;
+        let creating = l.creating();
+        let w = (c.w - sc(48.0)).min(sc(440.0));
+        let x0 = (c.x + (c.w - w) / 2.0).round();
+        let nfields = if creating { 3 } else { 2 };
+        let chips = !l.profiles.is_empty();
+        let h = sc(150.0) + sc(70.0) * nfields as f32 + sc(56.0) + if chips { sc(44.0) } else { 0.0 } + if l.error.is_empty() { 0.0 } else { sc(26.0) };
+        let mut y = (c.y + ((c.h - h) / 2.0).max(sc(24.0))).round();
+        self.scene.push_clip_rect(c);
+        let card = Rect::new(x0, y, w, h);
+        self.card(card);
+        let pad = sc(28.0);
+        let iw = w - 2.0 * pad;
+        y += pad;
+        let h1 = 22.0 * s;
+        let title = if creating { "Create a profile" } else { "Unlock your profile" };
+        self.scene.text(&mut self.fonts, bold, h1, x0 + pad, (y + h1).round(), theme::TEXT, title);
+        y += h1 + sc(10.0);
+        let small = 12.5 * s;
+        let sub = if creating {
+            "Your history, logins and plugin approvals are encrypted with this password. It cannot be recovered."
+        } else {
+            "Enter the password of this profile. Only what a page needs is decrypted, when it is needed."
+        };
+        // Two lines of description.
+        let words: Vec<&str> = sub.split(' ').collect();
+        let mut line = String::new();
+        let mut lines = Vec::new();
+        for wd in words {
+            let cand = if line.is_empty() { wd.to_string() } else { format!("{line} {wd}") };
+            if self.text_width(face, small, &cand) > iw && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line = wd.to_string();
+            } else {
+                line = cand;
+            }
+        }
+        lines.push(line);
+        for ln in lines.iter().take(3) {
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), theme::MUTED, ln);
+            y += small + sc(6.0);
+        }
+        y += sc(14.0);
+        if chips {
+            let mut x = x0 + pad;
+            for (i, name) in l.profiles.clone().iter().enumerate() {
+                let tw = self.text_width(face, small, name) + sc(24.0);
+                if x + tw > x0 + pad + iw {
+                    break;
+                }
+                let r = Rect::new(x, y, tw, sc(30.0));
+                let sel = l.fields[0].text.trim() == name;
+                self.scene.rect(r, if sel { theme::ACCENT } else { theme::FIELD }, sc(15.0));
+                self.icon(r, name, if sel { Color::WHITE } else { theme::TEXT }, small);
+                l.hits.push((r, LockAction::Pick(i)));
+                x += tw + sc(8.0);
+            }
+            y += sc(44.0);
+        }
+        let labels = ["Profile name", "Password", "Repeat password"];
+        for i in 0..nfields {
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), theme::MUTED, labels[i]);
+            y += small + sc(8.0);
+            let r = Rect::new(x0 + pad, y, iw, sc(38.0));
+            let focused = l.focus == i;
+            if focused {
+                self.scene.rect(Rect::new(r.x - sc(2.0), r.y - sc(2.0), r.w + sc(4.0), r.h + sc(4.0)), theme::ACCENT, sc(10.0));
+            }
+            self.scene.rect(r, if focused { theme::FIELD_FOCUS } else { theme::FIELD }, sc(8.0));
+            let shown = if i == 0 { l.fields[i].text.clone() } else { "•".repeat(l.fields[i].text.chars().count()) };
+            let fs = UI_FONT * s;
+            let tx = r.x + sc(12.0);
+            let base = r.y + r.h / 2.0 + fs * 0.36;
+            self.scene.text(&mut self.fonts, face, fs, tx.round(), base.round(), theme::TEXT, &shown);
+            if focused {
+                let before: String = if i == 0 { l.fields[i].text.chars().take(l.fields[i].caret).collect() } else { "•".repeat(l.fields[i].caret) };
+                let cx = tx + self.text_width(face, fs, &before);
+                self.scene.rect(Rect::new(cx.round(), r.y + sc(9.0), sc(1.5).max(1.0), r.h - sc(18.0)), theme::TEXT, 0.0);
+            }
+            l.hits.push((r, LockAction::Field(i)));
+            y += sc(38.0) + sc(24.0) - small - sc(8.0) + sc(8.0);
+        }
+        if !l.error.is_empty() {
+            let e = self.ellipsize(face, small, &l.error, iw);
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), Color::rgb(0xb0, 0x30, 0x30), &e);
+            y += sc(26.0);
+        }
+        y += sc(6.0);
+        let r = Rect::new(x0 + pad, y, iw, sc(40.0));
+        let hovered = r.contains(self.mouse.0, self.mouse.1);
+        self.scene.rect(r, if hovered { Color::rgb(0x5a, 0x4c, 0x80) } else { theme::ACCENT }, sc(9.0));
+        self.icon(r, if creating { "Create profile" } else { "Unlock" }, Color::WHITE, 14.0 * s);
+        l.hits.push((r, LockAction::Submit));
+        y += sc(52.0);
+        let r = Rect::new(x0 + pad, y, iw, sc(28.0));
+        let hovered = r.contains(self.mouse.0, self.mouse.1);
+        self.icon(r, "Continue without a profile (nothing is saved)", if hovered { theme::ACCENT } else { theme::MUTED }, small);
+        l.hits.push((r, LockAction::Private));
+        self.scene.pop_clip_rect();
+        self.lock = Some(l);
     }
 
     fn text_width(&mut self, face: FaceId, size: f32, s: &str) -> f32 {
@@ -1146,6 +1872,15 @@ impl Browser {
 
     fn scroll_by(&mut self, dy: f32) {
         let (_, vh) = self.viewport_css();
+        if self.tabs.get(self.active).map_or(false, |t| t.is_settings() && !t.is_unlock()) {
+            let max = (self.settings_height - vh).max(0.0);
+            let ny = (self.settings_scroll + dy).clamp(0.0, max);
+            if ny != self.settings_scroll {
+                self.settings_scroll = ny;
+                self.request_redraw();
+            }
+            return;
+        }
         if let Some(t) = self.tabs.get_mut(self.active) {
             let max = (t.content_height() - vh).max(0.0);
             let ny = (t.scroll_y + dy).clamp(0.0, max);
@@ -1184,7 +1919,8 @@ impl Browser {
         let hit = self.hover;
         let (link, pointer) = match self.tabs.get(self.active) {
             Some(t) if hit == Hit::Content && !t.is_settings() => (t.hover_link.clone(), t.pointer),
-            Some(t) if hit == Hit::Content => (None, self.settings_hits.iter().any(|(r, _)| r.contains(self.mouse.0, self.mouse.1)) || t.pointer && false),
+            Some(t) if hit == Hit::Content && t.is_unlock() => (None, self.lock.as_ref().map_or(false, |l| l.hits.iter().any(|(r, a)| r.contains(self.mouse.0, self.mouse.1) && !matches!(a, LockAction::Field(_))))),
+            Some(_) if hit == Hit::Content => (None, self.settings_hits.iter().any(|(r, _)| r.contains(self.mouse.0, self.mouse.1))),
             _ => (None, false),
         };
         let cursor = if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload) {
@@ -1255,7 +1991,12 @@ impl Browser {
             }
             (Hit::Content, _) => {
                 let settings_page = self.tabs.get(self.active).map_or(false, |t| t.is_settings());
-                if settings_page {
+                let unlock_page = self.tabs.get(self.active).map_or(false, |t| t.is_unlock());
+                if unlock_page {
+                    if button == MouseButton::Left {
+                        self.lock_click(x, y);
+                    }
+                } else if settings_page {
                     if button == MouseButton::Left {
                         if let Some(&(_, a)) = self.settings_hits.iter().find(|(r, _)| r.contains(x, y)) {
                             self.change_setting(a);
@@ -1381,6 +2122,10 @@ impl Browser {
             _ => {}
         }
 
+        if !self.address.focused && self.lock.is_some() && self.tabs.get(self.active).map_or(false, |t| t.is_unlock()) {
+            return self.lock_key(key, text, ctrl);
+        }
+
         if self.address.focused {
             match key {
                 Key::Named(NamedKey::Enter) => {
@@ -1435,17 +2180,24 @@ impl Browser {
             return;
         }
 
-        // Keys go to the page's scripts too.
+        // Keys go to the page (its scripts and focused text field).
+        let editing = self.tabs.get(self.active).map_or(false, |t| t.editing);
         if let Some(t) = self.tabs.get(self.active) {
             let name = match key {
                 Key::Character(c) => Some(c.to_string()),
+                Key::Named(NamedKey::Space) => Some(" ".to_string()),
                 Key::Named(n) => Some(format!("{n:?}")),
                 _ => None,
             };
             if let Some(k) = name {
                 let m = self.modifiers;
-                t.content.send(Cmd::Key { key: k, code: String::new(), mods: Mods { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() } });
+                let mods = Mods { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() };
+                t.content.send(Cmd::Key { key: k, code: String::new(), mods, text: text.map(str::to_owned) });
             }
+        }
+        if editing {
+            // The key edits the page's text field instead of scrolling.
+            return;
         }
         // Page keyboard scrolling.
         let (_, vh) = self.viewport_css();
@@ -1574,7 +2326,7 @@ fn split_for_display(text: &str, focused: bool) -> (usize, Color) {
 impl ApplicationHandler<UserEvent> for Browser {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            self.request_redraw();
+            self.check_memory();
         }
     }
 
@@ -1583,10 +2335,14 @@ impl ApplicationHandler<UserEvent> for Browser {
             self.create_gpu(event_loop);
         }
         if self.tabs.is_empty() {
-            let url = self.start_url.clone();
-            self.open_tab(url, true);
-            if self.start_url.as_str() == "about:home" {
-                self.focus_address();
+            if self.lock.is_some() {
+                self.open_tab(Url::parse(UNLOCK_URL).unwrap(), true);
+            } else {
+                let url = self.start_url.clone();
+                self.open_tab(url, true);
+                if self.start_url.as_str() == "about:home" {
+                    self.focus_address();
+                }
             }
         }
         self.request_redraw();
@@ -1730,13 +2486,71 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::Wait);
+        if self.settings.memory_saver && memory::info().is_some() {
+            self.check_memory();
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_memory_check + MEMORY_CHECK));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Tear down GPU resources while the window still exists.
         self.gpu = None;
         self.tabs.clear();
+        // Wipes the swap directory and its key.
+        self.swap = None;
+        self.profile = None;
         let _ = &self.proxy;
     }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// about:history, generated from the profile. Only the rows shown are
+/// decrypted.
+fn history_page(profile: Option<&mut Profile>, query: Option<&str>) -> String {
+    let mut out = String::from(
+        "<!DOCTYPE html><html><head><meta charset=utf-8><title>History</title><style>\
+         html{background:#f6f5f9}body{font-family:system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 20px;color:#1f2330;background:#f6f5f9}\
+         h1{font-size:26px;margin:0 0 18px}form{display:flex;gap:8px;margin-bottom:18px}\
+         input{flex:1;padding:8px 10px;border:1px solid #d6d3df;border-radius:8px;font-size:14px}\
+         button{padding:8px 14px;border:0;border-radius:8px;background:#6b5b95;color:#fff;font-size:14px}\
+         .e{display:block;padding:10px 14px;margin:0 0 6px;background:#fff;border:1px solid #e3e1ea;border-radius:10px;text-decoration:none;color:#1f2330}\
+         .t{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.u{font-size:12px;color:#6a7080;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
+         .m{color:#6a7080;font-size:13px}.d{color:#b03030}</style></head><body><h1>History</h1>",
+    );
+    let Some(p) = profile else {
+        out.push_str("<p class=m>No profile is unlocked, so nothing is remembered. Unlock a profile from Settings to keep history.</p></body></html>");
+        return out;
+    };
+    let q = query.unwrap_or("").trim();
+    out.push_str(&format!(
+        "<form action='about:history'><input name=q placeholder='Search history' value=\"{}\"><button>Search</button></form>",
+        html_escape(q)
+    ));
+    let entries = if q.is_empty() { p.recent(300, 0) } else { p.search(q, 300) };
+    match entries {
+        Err(e) => out.push_str(&format!("<p class=d>Cannot read history: {}</p>", html_escape(&e))),
+        Ok(v) if v.is_empty() => out.push_str("<p class=m>Nothing here yet.</p>"),
+        Ok(v) => {
+            let total = p.history_count().unwrap_or(v.len());
+            out.push_str(&format!("<p class=m>{} of {} pages · stored encrypted in profile \"{}\" · <a class=d href='about:history?clear=1'>Clear all history</a></p>", v.len(), total, html_escape(&p.name)));
+            for e in v {
+                let title = if e.title.is_empty() { e.url.clone() } else { e.title.clone() };
+                out.push_str(&format!(
+                    "<a class=e href=\"{0}\"><div class=t>{1}</div><div class=u>{2} · {3} visit{4}</div></a>",
+                    html_escape(&e.url),
+                    html_escape(&title),
+                    html_escape(&e.url),
+                    e.visits,
+                    if e.visits == 1 { "" } else { "s" }
+                ));
+            }
+        }
+    }
+    out.push_str("</body></html>");
+    out
 }

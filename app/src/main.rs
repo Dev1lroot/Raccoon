@@ -5,7 +5,9 @@ use std::time::Duration;
 fn usage() -> ! {
     eprintln!(
         "Raccoon {} - an independent web browser (AGPL-3.0-or-later)\n\n\
-         Usage:\n  raccoon [URL]\n  raccoon --screenshot OUT.png [--width W] [--height H] URL\n",
+         Usage:\n  raccoon [--profile NAME | --private] [URL]\n  raccoon --screenshot OUT.png [--width W] [--height H] URL\n\n\
+         --profile NAME  unlock (or create) this encrypted profile\n\
+         --private       use no profile: nothing is written to disk\n",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(2);
@@ -17,12 +19,15 @@ fn main() {
     let mut width = 1280u32;
     let mut height: Option<u32> = None;
     let mut url: Option<String> = None;
+    let mut opts = raccoon_app::StartOptions::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--screenshot" => { i += 1; shot = Some(args.get(i).cloned().unwrap_or_else(|| usage())); }
             "--width" => { i += 1; width = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()); }
             "--height" => { i += 1; height = Some(args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage())); }
+            "--profile" => { i += 1; opts.profile = Some(args.get(i).cloned().unwrap_or_else(|| usage())); }
+            "--private" => opts.private = true,
             "-h" | "--help" => usage(),
             a => url = Some(a.to_owned()),
         }
@@ -37,7 +42,7 @@ fn main() {
         }
         return;
     }
-    if let Err(e) = raccoon_app::run(url) {
+    if let Err(e) = raccoon_app::run(url, opts) {
         eprintln!("raccoon: {e}");
         std::process::exit(1);
     }

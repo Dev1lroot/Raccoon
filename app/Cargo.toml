@@ -27,6 +27,13 @@ raccoon-gfx = { path = "../crates/gfx", default-features = false }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 rquickjs = { version = "0.9", features = ["loader", "classes", "properties"] }
 getrandom = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = "1"
+url = "2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

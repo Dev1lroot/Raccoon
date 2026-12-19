@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>New Tab</title>
+<style>
+  :root { --accent: #6b5b95; --ink: #1f2330; --muted: #6a7080; }
+  html { background: #f4f2f8; }
+  body { font-family: sans-serif; color: var(--ink); margin: 0; }
+  main { max-width: 760px; margin: 0 auto; padding: 72px 24px; }
+  h1 { font-size: 44px; margin: 0 0 4px; letter-spacing: -1px; }
+  h1 span { color: var(--accent); }
+  .tag { color: var(--muted); font-size: 18px; margin: 0 0 40px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 16px; }
+  .card { flex: 1 1 200px; background: #fff; border: 1px solid #e2dfea; border-radius: 12px; padding: 18px 20px;
+          box-shadow: 0 2px 8px rgba(40, 30, 80, 0.08); }
+  .card h3 { margin: 0 0 6px; font-size: 17px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
+  a { color: var(--accent); text-decoration: none; }
+  ul.links { padding: 0; list-style: none; margin: 36px 0 0; }
+  ul.links li { display: inline-block; margin: 0 14px 10px 0; }
+  ul.links a { display: inline-block; padding: 8px 14px; border-radius: 999px; background: #fff; border: 1px solid #e2dfea; }
+  footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Raccoon <span>Browser</span></h1>
+  <p class="tag">An independent, free (AGPL) web browser with its own engine.</p>
+  <div class="grid">
+    <div class="card"><h3>Own engine</h3><p>The HTML parser, CSS cascade, layout and painting are written from scratch. No Gecko, Blink, WebKit or Chromium.</p></div>
+    <div class="card"><h3>Native rendering</h3><p>Pages and the browser interface are drawn with Vulkan, with an OpenGL / GLES fallback.</p></div>
+    <div class="card"><h3>Everywhere</h3><p>Runs on Linux natively, with ports to Windows and Android built from the same code.</p></div>
+  </div>
+  <ul class="links">
+    <li><a href="https://en.wikipedia.org/wiki/Raccoon">Wikipedia: Raccoon</a></li>
+    <li><a href="https://www.gnu.org/licenses/agpl-3.0.html">AGPL v3</a></li>
+    <li><a href="https://html.duckduckgo.com/html/">DuckDuckGo (HTML)</a></li>
+    <li><a href="https://lite.cnn.com/">CNN Lite</a></li>
+    <li><a href="about:test">Engine test page</a></li>
+  </ul>
+  <footer>Press Ctrl+L to type an address &middot; Ctrl+T for a new tab &middot; Ctrl+W to close it</footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Raccoon resource loading: `http(s):`, `file:`, `data:` and `about:` URLs.
+//!
+//! TLS is provided by rustls (no OpenSSL), so the same code works on Linux,
+//! Windows and Android.
+
+#![forbid(unsafe_code)]
+
+use std::io::Read;
+use std::sync::{Mutex, OnceLock};
+
+use cookie_store::{CookieStore, RawCookie};
+use std::time::Duration;
+
+pub use url::Url;
+
+/// Sites gate their markup on the User-Agent, so like other independent
+/// engines we present a Gecko-compatible token followed by our own product.
+#[cfg(target_os = "android")]
+pub const USER_AGENT: &str = concat!("Mozilla/5.0 (Android 14; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
+#[cfg(windows)]
+pub const USER_AGENT: &str = concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
+#[cfg(not(any(windows, target_os = "android")))]
+pub const USER_AGENT: &str = concat!("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0 Raccoon/", env!("CARGO_PKG_VERSION"));
+const MAX_BODY: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    /// Final URL after redirects.
+    pub url: Url,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn mime(&self) -> String {
+        self.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+    }
+
+    pub fn is_html(&self) -> bool {
+        let m = self.mime();
+        m.is_empty() || m == "text/html" || m == "application/xhtml+xml"
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.mime().starts_with("image/")
+    }
+
+    /// Decode the body as text, honouring the HTTP charset, a BOM or a
+    /// `<meta charset>` declaration.
+    pub fn text(&self) -> String {
+        decode_text(&self.body, &self.content_type)
+    }
+}
+
+pub fn decode_text(body: &[u8], content_type: &str) -> String {
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(body) {
+        return enc.decode_without_bom_handling(&body[bom_len..]).0.into_owned();
+    }
+    let label = charset_param(content_type).or_else(|| sniff_meta_charset(body));
+    let enc = label
+        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let (text, _, had_errors) = enc.decode(body);
+    if had_errors && enc == encoding_rs::UTF_8 && label_is_none(content_type, body) {
+        // Undeclared legacy pages are usually windows-1252.
+        return encoding_rs::WINDOWS_1252.decode(body).0.into_owned();
+    }
+    text.into_owned()
+}
+
+fn label_is_none(ct: &str, body: &[u8]) -> bool {
+    charset_param(ct).is_none() && sniff_meta_charset(body).is_none()
+}
+
+fn charset_param(ct: &str) -> Option<String> {
+    ct.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("charset") {
+            Some(v.trim().trim_matches('"').to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn sniff_meta_charset(body: &[u8]) -> Option<String> {
+    let head = &body[..body.len().min(4096)];
+    let s = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let i = s.find("charset=")?;
+    let rest = &s[i + 8..];
+    let rest = rest.trim_start_matches(['"', '\'']);
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(rest.len());
+    let v = &rest[..end];
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_owned())
+    }
+}
+
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(30))
+            .redirects(0)
+            .user_agent(USER_AGENT)
+            .build()
+    })
+}
+
+/// Built-in pages.
+pub fn about_page(name: &str) -> Option<&'static str> {
+    match name {
+        "blank" => Some("<!DOCTYPE html><html><head><title>about:blank</title></head><body></body></html>"),
+        "home" | "newtab" | "" => Some(include_str!("../pages/home.html")),
+        "test" => Some(include_str!("../pages/test.html")),
+        "license" => Some(concat!(
+            "<!DOCTYPE html><title>License</title><body style='font-family:sans-serif;max-width:720px;margin:40px auto'>",
+            "<h1>Raccoon is free software</h1><p>Raccoon is licensed under the GNU Affero General Public License, version 3 or later. ",
+            "You may use, study, share and improve it. If you run a modified version for others over a network, you must offer them the source.</p>",
+            "<p><a href='https://www.gnu.org/licenses/agpl-3.0.html'>Read the full license</a></p></body>"
+        )),
+        _ => None,
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+pub fn error_page(url: &str, err: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><title>Problem loading page</title><style>\
+         body{{font-family:sans-serif;background:#f6f5f9;color:#222;margin:0}}\
+         main{{max-width:640px;margin:80px auto;padding:0 24px}}\
+         h1{{font-size:28px}} code{{background:#ebe8f2;padding:2px 6px;border-radius:4px;word-break:break-all}}\
+         p{{line-height:1.5;color:#444}}</style></head><body><main>\
+         <h1>Can't load this page</h1><p>Raccoon couldn't load <code>{}</code>.</p><p>{}</p>\
+         <p><a href=\"about:home\">Go to the start page</a></p></main></body></html>",
+        html_escape(url),
+        html_escape(err)
+    )
+}
+
+fn data_url(url: &Url) -> Result<Response, String> {
+    let s = url.as_str();
+    let rest = &s[5..];
+    let comma = rest.find(',').ok_or("malformed data: URL")?;
+    let meta = &rest[..comma];
+    let payload = &rest[comma + 1..];
+    let base64 = meta.ends_with(";base64");
+    let mime = meta.trim_end_matches(";base64");
+    let mime = if mime.is_empty() { "text/plain;charset=US-ASCII" } else { mime };
+    let decoded = percent_decode(payload);
+    let body = if base64 {
+        use base64::Engine;
+        let cleaned: Vec<u8> = decoded.into_iter().filter(|b| !b.is_ascii_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+            .map_err(|e| e.to_string())?
+    } else {
+        decoded
+    };
+    Ok(Response { url: url.clone(), status: 200, content_type: mime.to_owned(), body })
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+fn file_url(url: &Url) -> Result<Response, String> {
+    let path = url.to_file_path().map_err(|_| "invalid file path".to_string())?;
+    if path.is_dir() {
+        let mut entries: Vec<(bool, String)> = std::fs::read_dir(&path)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| (e.path().is_dir(), e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        let title = html_escape(&path.to_string_lossy());
+        let mut html = format!(
+            "<!DOCTYPE html><html><head><meta charset=utf-8><title>Index of {title}</title><style>\
+             body{{font-family:sans-serif;margin:24px}} li{{margin:3px 0}} a{{text-decoration:none}}</style></head>\
+             <body><h1>Index of {title}</h1><ul><li><a href=\"..\">..</a></li>"
+        );
+        for (dir, name) in entries {
+            let href = html_escape(&name) + if dir { "/" } else { "" };
+            html.push_str(&format!("<li><a href=\"{href}\">{href}</a></li>"));
+        }
+        html.push_str("</ul></body></html>");
+        let mut u = url.clone();
+        if !u.path().ends_with('/') {
+            u.set_path(&format!("{}/", u.path()));
+        }
+        return Ok(Response { url: u, status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes() });
+    }
+    let body = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let ct = match ext.as_str() {
+        "html" | "htm" | "xhtml" => "text/html",
+        "css" => "text/css",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "txt" | "md" | "rs" | "toml" | "c" | "h" | "cpp" | "py" | "json" | "log" | "sh" => "text/plain",
+        _ => "application/octet-stream",
+    };
+    Ok(Response { url: url.clone(), status: 200, content_type: ct.into(), body })
+}
+
+/// What a request is for; sets the Accept and Sec-Fetch-* headers like a
+/// regular browser (some sites refuse requests without them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dest {
+    Document,
+    Style,
+    Image,
+    Script,
+    /// fetch()/XMLHttpRequest from a page.
+    Empty,
+}
+
+impl Dest {
+    fn accept(self) -> &'static str {
+        match self {
+            Dest::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Dest::Style => "text/css,*/*;q=0.1",
+            Dest::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            Dest::Script | Dest::Empty => "*/*",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Dest::Document => "document",
+            Dest::Style => "style",
+            Dest::Image => "image",
+            Dest::Script => "script",
+            Dest::Empty => "empty",
+        }
+    }
+}
+
+/// Fetch a top-level document. Blocking: call from a worker thread.
+pub fn fetch(url: &Url) -> Result<Response, String> {
+    fetch_as(url, Dest::Document, None)
+}
+
+/// Fetch a resource of the given kind on behalf of `referrer`'s page.
+pub fn fetch_as(url: &Url, dest: Dest, referrer: Option<&Url>) -> Result<Response, String> {
+    request(&Request { url: url.clone(), method: "GET".into(), headers: Vec::new(), body: None, dest, referrer: referrer.cloned() })
+}
+
+/// A request issued on behalf of a page (navigations, subresources, fetch()).
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub url: Url,
+    pub method: String,
+    /// Extra headers set by page script (forbidden names are ignored).
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub dest: Dest,
+    pub referrer: Option<Url>,
+}
+
+const MAX_REDIRECTS: usize = 10;
+
+fn cookie_jar() -> &'static Mutex<CookieStore> {
+    static JAR: OnceLock<Mutex<CookieStore>> = OnceLock::new();
+    JAR.get_or_init(|| Mutex::new(CookieStore::default()))
+}
+
+fn cookie_header(url: &Url, include_http_only: bool) -> String {
+    let jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
+    jar.matches(url)
+        .into_iter()
+        .filter(|c| include_http_only || !c.http_only().unwrap_or(false))
+        .map(|c| format!("{}={}", c.name(), c.value()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `document.cookie` getter: cookies visible to scripts on `url`.
+pub fn script_cookies(url: &Url) -> String {
+    if !matches!(url.scheme(), "http" | "https") {
+        return String::new();
+    }
+    cookie_header(url, false)
+}
+
+/// `document.cookie` setter. HttpOnly cookies cannot be set from script.
+pub fn set_script_cookie(url: &Url, cookie: &str) {
+    if !matches!(url.scheme(), "http" | "https") || cookie.len() > 4096 {
+        return;
+    }
+    let Ok(raw) = RawCookie::parse(cookie.to_owned()) else { return };
+    if raw.http_only().unwrap_or(false) {
+        return;
+    }
+    let mut jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
+    // Script may not overwrite an HttpOnly cookie either.
+    if jar.matches(url).iter().any(|c| c.name() == raw.name() && c.http_only().unwrap_or(false)) {
+        return;
+    }
+    let _ = jar.insert_raw(&raw, url);
+}
+
+fn is_forbidden_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("sec-")
+        || n.starts_with("proxy-")
+        || matches!(
+            n.as_str(),
+            "accept-charset" | "accept-encoding" | "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect"
+                | "host" | "keep-alive" | "origin" | "referer" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "user-agent" | "via"
+        )
+}
+
+/// Perform a request, following redirects and keeping cookies.
+pub fn request(r: &Request) -> Result<Response, String> {
+    let url = &r.url;
+    match url.scheme() {
+        "about" => {
+            let html = about_page(url.path()).ok_or_else(|| format!("unknown page about:{}", url.path()))?;
+            Ok(Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.as_bytes().to_vec() })
+        }
+        "data" => data_url(url),
+        "file" => {
+            // Pages from the network may not read local files.
+            if r.referrer.as_ref().map_or(false, |p| p.scheme() != "file") {
+                return Err("access to local files is not allowed from this page".into());
+            }
+            file_url(url)
+        }
+        "http" | "https" => http_request(r),
+        s => Err(format!("unsupported URL scheme \"{s}\"")),
+    }
+}
+
+fn http_request(r: &Request) -> Result<Response, String> {
+    let dest = r.dest;
+    let mut url = r.url.clone();
+    let mut method = r.method.to_ascii_uppercase();
+    let mut body = r.body.clone();
+    let mut referrer = r.referrer.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let site = match &referrer {
+            None => "none",
+            Some(p) if p.origin() == url.origin() => "same-origin",
+            Some(p) if p.host_str().map(registrable) == url.host_str().map(registrable) => "same-site",
+            Some(_) => "cross-site",
+        };
+        let mut req = agent()
+            .request(&method, url.as_str())
+            .set("Accept", dest.accept())
+            .set("Accept-Language", "en-US,en;q=0.7")
+            .set("Sec-Fetch-Dest", dest.name())
+            .set("Sec-Fetch-Mode", match dest {
+                Dest::Document => "navigate",
+                Dest::Image | Dest::Style | Dest::Script => "no-cors",
+                Dest::Empty => "cors",
+            })
+            .set("Sec-Fetch-Site", site);
+        if dest == Dest::Document {
+            req = req.set("Sec-Fetch-User", "?1").set("Upgrade-Insecure-Requests", "1");
+        }
+        for (k, v) in &r.headers {
+            if !is_forbidden_header(k) {
+                req = req.set(k, v);
+            }
+        }
+        if dest == Dest::Empty && method != "GET" && method != "HEAD" {
+            if let Some(p) = &referrer {
+                req = req.set("Origin", &p.origin().ascii_serialization());
+            }
+        }
+        let cookies = cookie_header(&url, true);
+        if !cookies.is_empty() {
+            req = req.set("Cookie", &cookies);
+        }
+        if let Some(p) = referrer.as_ref().filter(|p| matches!(p.scheme(), "http" | "https")) {
+            // strict-origin-when-cross-origin
+            let value = if p.origin() == url.origin() {
+                let mut p = p.clone();
+                p.set_fragment(None);
+                p.to_string()
+            } else {
+                format!("{}/", p.origin().ascii_serialization())
+            };
+            if !(p.scheme() == "https" && url.scheme() == "http") {
+                req = req.set("Referer", &value);
+            }
+        }
+        let result = match &body {
+            Some(b) => req.send_bytes(b),
+            None => req.call(),
+        };
+        let resp = match result {
+            Ok(x) => x,
+            Err(ureq::Error::Status(_, x)) => x,
+            Err(e) => return Err(e.to_string()),
+        };
+        // Keep cookies from every hop, including redirects.
+        {
+            let mut jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
+            for h in resp.all("set-cookie") {
+                if let Ok(c) = RawCookie::parse(h.to_owned()) {
+                    let _ = jar.insert_raw(&c, &url);
+                }
+            }
+        }
+        let status = resp.status();
+        if (300..400).contains(&status) && status != 304 {
+            if let Some(next) = resp.header("location").and_then(|l| url.join(l).ok()) {
+                if matches!(status, 301 | 302 | 303) && method != "GET" && method != "HEAD" {
+                    method = "GET".into();
+                    body = None;
+                }
+                referrer = Some(url.clone());
+                url = next;
+                continue;
+            }
+        }
+        let ct = resp.header("content-type").unwrap_or("").to_owned();
+        let mut data = Vec::new();
+        resp.into_reader().take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        return Ok(Response { url, status, content_type: ct, body: data });
+    }
+    Err("too many redirects".into())
+}
+
+/// Rough registrable domain (last two labels) for Sec-Fetch-Site.
+fn registrable(host: &str) -> &str {
+    let mut dots = host.rmatch_indices('.');
+    dots.next();
+    match dots.next() {
+        Some((i, _)) => &host[i + 1..],
+        None => host,
+    }
+}
+
+/// Turn address-bar input into a URL: full URLs, bare domains, local paths
+/// or a search query.
+pub fn fixup_input(input: &str) -> Url {
+    let t = input.trim();
+    if t.is_empty() {
+        return Url::parse("about:home").unwrap();
+    }
+    if let Ok(u) = Url::parse(t) {
+        if matches!(u.scheme(), "http" | "https" | "file" | "about" | "data") {
+            return u;
+        }
+    }
+    if t.starts_with('/') || t.starts_with("~/") {
+        let p = if let Some(rest) = t.strip_prefix("~/") {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest)
+        } else {
+            std::path::PathBuf::from(t)
+        };
+        if let Ok(u) = Url::from_file_path(&p) {
+            return u;
+        }
+    }
+    let looks_like_host = !t.contains(' ')
+        && (t.contains('.') || t.starts_with("localhost"))
+        && !t.ends_with('.')
+        && t.chars().next().map_or(false, |c| c.is_ascii_alphanumeric());
+    if looks_like_host {
+        if let Ok(u) = Url::parse(&format!("https://{t}")) {
+            return u;
+        }
+    }
+    let mut u = Url::parse("https://html.duckduckgo.com/html/").unwrap();
+    u.query_pairs_mut().append_pair("q", t);
+    u
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixups() {
+        assert_eq!(fixup_input("example.com").as_str(), "https://example.com/");
+        assert_eq!(fixup_input("about:test").as_str(), "about:test");
+        assert!(fixup_input("raccoon facts").as_str().starts_with("https://html.duckduckgo.com/html/?q=raccoon+facts"));
+    }
+
+    #[test]
+    fn data_urls() {
+        let r = fetch(&Url::parse("data:text/html,%3Cb%3Ehi%3C/b%3E").unwrap()).unwrap();
+        assert_eq!(r.text(), "<b>hi</b>");
+        let r = fetch(&Url::parse("data:text/plain;base64,aGVsbG8=").unwrap()).unwrap();
+        assert_eq!(r.body, b"hello");
+    }
+
+    #[test]
+    fn charsets() {
+        assert_eq!(decode_text(b"caf\xe9", "text/html; charset=iso-8859-1"), "café");
+        assert_eq!(decode_text(b"<meta charset=\"windows-1251\">\xcf\xf0", ""), "<meta charset=\"windows-1251\">Пр");
+    }
+}

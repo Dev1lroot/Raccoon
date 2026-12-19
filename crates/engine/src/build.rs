@@ -1,0 +1,994 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Box tree construction: styled DOM -> `LayoutBox` tree.
+
+use std::sync::Arc;
+
+use crate::dom::{Document, NodeData, NodeId};
+use crate::font::{FaceStyle, FontContext};
+use crate::layout::*;
+use crate::style::*;
+use crate::values::Color;
+
+enum Item {
+    Block(LayoutBox),
+    Text(String, Arc<ComputedStyle>, NodeId),
+    Start(Arc<ComputedStyle>, Option<NodeId>),
+    End,
+    Atomic(LayoutBox),
+    Float(LayoutBox),
+    Abs(LayoutBox),
+    Br,
+}
+
+impl Item {
+    fn is_meaningful(&self) -> bool {
+        match self {
+            Item::Text(t, s, _) => {
+                if s.white_space.collapses_spaces() {
+                    t.chars().any(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                } else {
+                    !t.is_empty()
+                }
+            }
+            Item::Start(..) | Item::End => false,
+            _ => true,
+        }
+    }
+}
+
+pub struct Builder<'a> {
+    pub doc: &'a Document,
+    pub styles: &'a Styles,
+    pub fonts: &'a mut FontContext,
+    pub resolve_url: &'a dyn Fn(&str) -> Option<String>,
+    /// Inline `<svg>` elements rendered as images.
+    pub svg_urls: &'a std::collections::HashMap<NodeId, String>,
+}
+
+fn anon_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
+    let mut s = ComputedStyle::inherit_from(parent);
+    s.display = display;
+    s.text_decoration = parent.text_decoration;
+    Arc::new(s)
+}
+
+fn is_replaced_element(name: &str) -> bool {
+    matches!(name, "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "svg" | "audio" | "math")
+}
+
+fn is_form_control(name: &str) -> bool {
+    matches!(name, "input" | "select" | "textarea")
+}
+
+fn to_roman(mut n: u32, upper: bool) -> String {
+    const T: [(u32, &str); 13] = [
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"),
+        (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ];
+    let mut s = String::new();
+    if n == 0 || n > 3999 {
+        return n.to_string();
+    }
+    for (v, r) in T {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    if upper {
+        s.to_uppercase()
+    } else {
+        s
+    }
+}
+
+fn to_alpha(n: u32, upper: bool, greek: bool) -> String {
+    if n == 0 {
+        return "0".into();
+    }
+    let (base, first) = if greek { (24u32, 'α' as u32) } else { (26u32, if upper { 'A' as u32 } else { 'a' as u32 }) };
+    let mut n = n;
+    let mut v = Vec::new();
+    while n > 0 {
+        n -= 1;
+        let mut c = first + n % base;
+        if greek && c >= 'ς' as u32 {
+            c += 1; // skip final sigma
+        }
+        v.push(char::from_u32(c).unwrap_or('?'));
+        n /= base;
+    }
+    v.iter().rev().collect()
+}
+
+pub fn marker_text(ls: ListStyle, n: u32) -> Option<String> {
+    Some(match ls {
+        ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square => return None,
+        ListStyle::Decimal => format!("{n}."),
+        ListStyle::DecimalLeadingZero => format!("{n:02}."),
+        ListStyle::LowerAlpha => format!("{}.", to_alpha(n, false, false)),
+        ListStyle::UpperAlpha => format!("{}.", to_alpha(n, true, false)),
+        ListStyle::LowerGreek => format!("{}.", to_alpha(n, false, true)),
+        ListStyle::LowerRoman => format!("{}.", to_roman(n, false)),
+        ListStyle::UpperRoman => format!("{}.", to_roman(n, true)),
+        ListStyle::DisclosureOpen => "▾".into(),
+        ListStyle::DisclosureClosed => "▸".into(),
+    })
+}
+
+impl<'a> Builder<'a> {
+    pub fn build_root(&mut self) -> Option<LayoutBox> {
+        let html = self.doc.html_element()?;
+        let style = self.styles.get(html)?.clone();
+        Some(self.build_box(html, style))
+    }
+
+    fn kind_for(&self, node: NodeId, style: &ComputedStyle) -> BoxKind {
+        let name = self.doc.tag_name(node).unwrap_or("");
+        if name == "img" || (name == "input" && self.doc.element(node).and_then(|e| e.attr("type")).map_or(false, |t| t.eq_ignore_ascii_case("image"))) {
+            let src = self.doc.element(node).and_then(|e| e.attr("src")).and_then(|s| (self.resolve_url)(s.trim()));
+            return BoxKind::Image { url: src };
+        }
+        if is_replaced_element(name) {
+            if name == "svg" {
+                return BoxKind::Image { url: self.svg_urls.get(&node).cloned() };
+            }
+            if name == "object" || name == "embed" {
+                return BoxKind::Replaced;
+            }
+            return BoxKind::Replaced;
+        }
+        match style.display {
+            Display::Flex | Display::InlineFlex => BoxKind::Flex,
+            Display::Grid | Display::InlineGrid => BoxKind::Grid,
+            Display::Table | Display::InlineTable => BoxKind::Table,
+            Display::TableRow => BoxKind::TableRow,
+            Display::TableCell => {
+                let e = self.doc.element(node);
+                let get = |n: &str| e.and_then(|e| e.attr(n)).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).max(1);
+                BoxKind::TableCell { colspan: get("colspan"), rowspan: get("rowspan") }
+            }
+            Display::TableCaption => BoxKind::Caption,
+            _ => BoxKind::Block,
+        }
+    }
+
+    fn build_box(&mut self, node: NodeId, style: Arc<ComputedStyle>) -> LayoutBox {
+        let kind = self.kind_for(node, &style);
+        let mut b = LayoutBox::new(kind.clone(), Some(node), style.clone());
+        b.inline_level = style.display.is_inline_level();
+        let name = self.doc.tag_name(node).unwrap_or("").to_owned();
+        match kind {
+            BoxKind::Image { .. } | BoxKind::Replaced => {
+                if style.display == Display::Inline {
+                    b.inline_level = true;
+                }
+                return b;
+            }
+            BoxKind::Table => {
+                self.build_table(&mut b, node);
+                return b;
+            }
+            BoxKind::TableRow => {
+                self.build_row(&mut b, node);
+                return b;
+            }
+            _ => {}
+        }
+        if is_form_control(&name) {
+            self.build_form_control(&mut b, node, &name);
+            return b;
+        }
+        if matches!(kind, BoxKind::Flex | BoxKind::Grid) {
+            self.build_flex_items(&mut b, node);
+            return b;
+        }
+        let mut items = Vec::new();
+        if style.display == Display::ListItem {
+            self.add_marker(&mut b, node, &mut items);
+        }
+        self.pseudo(node, true, &mut items);
+        self.collect_children(node, &mut items);
+        self.pseudo(node, false, &mut items);
+        self.finish(&mut b, items);
+        b
+    }
+
+    /// Children of flex/grid containers: every element child is a blockified
+    /// item, and contiguous inline content is wrapped in anonymous items.
+    fn build_flex_items(&mut self, b: &mut LayoutBox, node: NodeId) {
+        let parent = b.style.clone();
+        let mut run: Vec<Item> = Vec::new();
+        let mut out: Vec<LayoutBox> = Vec::new();
+        let flush = |this: &mut Self, run: &mut Vec<Item>, out: &mut Vec<LayoutBox>| {
+            if run.iter().any(|i| i.is_meaningful()) {
+                let mut anon = LayoutBox::new(BoxKind::Anonymous, None, anon_style(&parent, Display::Block));
+                let items = std::mem::take(run);
+                this.finish(&mut anon, items);
+                out.push(anon);
+            }
+            run.clear();
+        };
+        let mut items = Vec::new();
+        self.pseudo(node, true, &mut items);
+        let before = std::mem::take(&mut items);
+        let push_items = |this: &mut Self, items: Vec<Item>, run: &mut Vec<Item>, out: &mut Vec<LayoutBox>| {
+            for it in items {
+                match it {
+                    Item::Block(mut x) | Item::Atomic(mut x) | Item::Float(mut x) => {
+                        flush(this, run, out);
+                        x.inline_level = false;
+                        out.push(x);
+                    }
+                    Item::Abs(x) => out.push(x),
+                    other => run.push(other),
+                }
+            }
+        };
+        push_items(self, before, &mut run, &mut out);
+        let children = self.doc.node(node).children.clone();
+        for c in children {
+            match &self.doc.node(c).data {
+                NodeData::Text(t) => run.push(Item::Text(t.clone(), parent.clone(), node)),
+                NodeData::Element(_) => {
+                    let Some(style) = self.styles.get(c).cloned() else { continue };
+                    if style.display == Display::None {
+                        continue;
+                    }
+                    if style.display == Display::Contents {
+                        let mut tmp = Vec::new();
+                        self.collect_children(c, &mut tmp);
+                        push_items(self, tmp, &mut run, &mut out);
+                        continue;
+                    }
+                    flush(self, &mut run, &mut out);
+                    let mut bs = (*style).clone();
+                    bs.display = bs.display.blockify();
+                    let mut x = self.build_box(c, Arc::new(bs));
+                    x.inline_level = false;
+                    out.push(x);
+                }
+                _ => {}
+            }
+        }
+        let mut after = Vec::new();
+        self.pseudo(node, false, &mut after);
+        push_items(self, after, &mut run, &mut out);
+        flush(self, &mut run, &mut out);
+        b.children = out;
+    }
+
+    fn add_marker(&mut self, b: &mut LayoutBox, node: NodeId, items: &mut Vec<Item>) {
+        let style = b.style.clone();
+        let marker_style = self.styles.marker.get(&node).cloned().unwrap_or_else(|| style.clone());
+        // Ordinal: count preceding list-item siblings.
+        let mut n: i64 = 1;
+        if let Some(parent) = self.doc.parent_element(node) {
+            let start = self
+                .doc
+                .element(parent)
+                .filter(|e| e.name == "ol")
+                .and_then(|e| e.attr("start"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(1);
+            n = start;
+            for &sib in &self.doc.node(parent).children {
+                if sib == node {
+                    break;
+                }
+                if let Some(s) = self.styles.get(sib) {
+                    if s.display == Display::ListItem {
+                        n += 1;
+                        if let Some(v) = self.doc.element(sib).and_then(|e| e.attr("value")).and_then(|v| v.trim().parse::<i64>().ok()) {
+                            n = v + 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(v) = self.doc.element(node).and_then(|e| e.attr("value")).and_then(|v| v.trim().parse::<i64>().ok()) {
+            n = v;
+        }
+        let n = n.max(0) as u32;
+        let kind = if let Some(img) = style.list_style_image.as_ref().and_then(|u| (self.resolve_url)(u)) {
+            Some(MarkerKind::Image(img))
+        } else if let Some(ContentItem::Text(t)) = marker_style.content.as_ref().and_then(|c| c.first()) {
+            Some(MarkerKind::Text(t.clone()))
+        } else {
+            match style.list_style {
+                ListStyle::None => None,
+                ListStyle::Disc => Some(MarkerKind::Disc),
+                ListStyle::Circle => Some(MarkerKind::Circle),
+                ListStyle::Square => Some(MarkerKind::Square),
+                ls => marker_text(ls, n).map(MarkerKind::Text),
+            }
+        };
+        let Some(kind) = kind else { return };
+        if style.list_style_inside {
+            let text = match &kind {
+                MarkerKind::Text(t) => format!("{t} "),
+                MarkerKind::Disc | MarkerKind::Image(_) => "• ".into(),
+                MarkerKind::Circle => "◦ ".into(),
+                MarkerKind::Square => "▪ ".into(),
+            };
+            let mut ms = (*style).clone();
+            ms.white_space = WhiteSpace::Pre;
+            items.push(Item::Text(text, Arc::new(ms), node));
+        } else {
+            b.marker = Some(Marker { kind, style: marker_style });
+        }
+    }
+
+    fn pseudo(&mut self, node: NodeId, before: bool, items: &mut Vec<Item>) {
+        let map = if before { &self.styles.before } else { &self.styles.after };
+        let Some(ps) = map.get(&node).cloned() else { return };
+        let Some(content) = ps.content.clone() else { return };
+        let el = self.doc.element(node);
+        let mut text = String::new();
+        let mut image = None;
+        for c in &content {
+            match c {
+                ContentItem::Text(t) => text.push_str(t),
+                ContentItem::Attr(a) => text.push_str(el.and_then(|e| e.attr(a)).unwrap_or("")),
+                ContentItem::OpenQuote => text.push('“'),
+                ContentItem::CloseQuote => text.push('”'),
+                ContentItem::Counter => {}
+                ContentItem::Url(u) => image = (self.resolve_url)(u),
+            }
+        }
+        let mut inner = Vec::new();
+        if let Some(url) = image {
+            let mut is = (*ps).clone();
+            is.display = Display::InlineBlock;
+            is.width = None;
+            is.height = None;
+            let mut ib = LayoutBox::new(BoxKind::Image { url: Some(url) }, Some(node), Arc::new(is));
+            ib.inline_level = true;
+            inner.push(Item::Atomic(ib));
+        }
+        if !text.is_empty() {
+            inner.push(Item::Text(text, ps.clone(), node));
+        }
+        self.push_element_items(None, ps, inner, items);
+    }
+
+    /// Wrap pre-built items for an element/pseudo of the given style.
+    fn push_element_items(&mut self, node: Option<NodeId>, style: Arc<ComputedStyle>, inner: Vec<Item>, out: &mut Vec<Item>) {
+        let d = style.display;
+        if d == Display::None {
+            return;
+        }
+        if d == Display::Inline || d == Display::Contents {
+            out.push(Item::Start(style, node));
+            out.extend(inner);
+            out.push(Item::End);
+            return;
+        }
+        let kind = match d {
+            Display::Flex | Display::InlineFlex => BoxKind::Flex,
+            Display::Grid | Display::InlineGrid => BoxKind::Grid,
+            _ => BoxKind::Block,
+        };
+        let mut b = LayoutBox::new(kind, node, style.clone());
+        b.inline_level = d.is_inline_level();
+        self.finish(&mut b, inner);
+        if style.float != Float::None {
+            out.push(Item::Float(b));
+        } else if style.is_out_of_flow() {
+            out.push(Item::Abs(b));
+        } else if b.inline_level {
+            out.push(Item::Atomic(b));
+        } else {
+            out.push(Item::Block(b));
+        }
+    }
+
+    fn collect_children(&mut self, node: NodeId, out: &mut Vec<Item>) {
+        let parent_style = self.styles.get(node).cloned();
+        let children = self.doc.node(node).children.clone();
+        for c in children {
+            match &self.doc.node(c).data {
+                NodeData::Text(t) => {
+                    if let Some(ps) = &parent_style {
+                        out.push(Item::Text(t.clone(), ps.clone(), node));
+                    }
+                }
+                NodeData::Element(e) => {
+                    let Some(style) = self.styles.get(c).cloned() else { continue };
+                    let name = e.name.clone();
+                    if style.display == Display::None {
+                        continue;
+                    }
+                    if style.display == Display::Contents {
+                        self.pseudo(c, true, out);
+                        self.collect_children(c, out);
+                        self.pseudo(c, false, out);
+                        continue;
+                    }
+                    if name == "br" {
+                        out.push(Item::Br);
+                        continue;
+                    }
+                    if name == "wbr" {
+                        continue;
+                    }
+                    if style.float != Float::None {
+                        let b = self.build_box(c, style);
+                        out.push(Item::Float(b));
+                    } else if style.is_out_of_flow() {
+                        let b = self.build_box(c, style);
+                        out.push(Item::Abs(b));
+                    } else if style.display == Display::Inline && !is_replaced_element(&name) && !is_form_control(&name) {
+                        // An inline element containing blocks is split around them
+                        // by `finish`, which also wraps runs in anonymous blocks.
+                        out.push(Item::Start(style.clone(), Some(c)));
+                        self.pseudo(c, true, out);
+                        self.collect_children(c, out);
+                        self.pseudo(c, false, out);
+                        out.push(Item::End);
+                    } else {
+                        let b = self.build_box(c, style.clone());
+                        if b.inline_level || style.display == Display::Inline {
+                            let mut b = b;
+                            b.inline_level = true;
+                            out.push(Item::Atomic(b));
+                        } else {
+                            out.push(Item::Block(b));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Turn a mixed list of items into either an inline formatting context or
+    /// block children (wrapping inline runs in anonymous blocks).
+    fn finish(&mut self, b: &mut LayoutBox, items: Vec<Item>) {
+        let has_block = items.iter().any(|i| matches!(i, Item::Block(_)));
+        if !has_block {
+            if items.iter().any(|i| i.is_meaningful()) {
+                let ifc = self.build_ifc(&b.style, items, &mut b.children);
+                b.ifc = Some(Box::new(ifc));
+            } else {
+                // Keep out-of-flow boxes even without inline content.
+                for i in items {
+                    if let Item::Abs(x) | Item::Float(x) = i {
+                        b.children.push(x);
+                    }
+                }
+            }
+            return;
+        }
+        let mut run: Vec<Item> = Vec::new();
+        let mut open: Vec<(Arc<ComputedStyle>, Option<NodeId>)> = Vec::new();
+        let mut blocks: Vec<LayoutBox> = Vec::new();
+        let flush = |this: &mut Self, run: &mut Vec<Item>, open: &[(Arc<ComputedStyle>, Option<NodeId>)], blocks: &mut Vec<LayoutBox>, parent: &Arc<ComputedStyle>| {
+            if run.iter().any(|i| i.is_meaningful()) {
+                for _ in open {
+                    run.push(Item::End);
+                }
+                let mut anon = LayoutBox::new(BoxKind::Anonymous, None, anon_style(parent, Display::Block));
+                let items = std::mem::take(run);
+                let ifc = this.build_ifc(&anon.style, items, &mut anon.children);
+                anon.ifc = Some(Box::new(ifc));
+                blocks.push(anon);
+            } else {
+                for i in run.drain(..) {
+                    if let Item::Abs(x) | Item::Float(x) = i {
+                        blocks.push(x);
+                    }
+                }
+            }
+            run.clear();
+            for (s, n) in open {
+                run.push(Item::Start(s.clone(), *n));
+            }
+        };
+        let parent_style = b.style.clone();
+        for item in items {
+            match item {
+                Item::Block(x) => {
+                    flush(self, &mut run, &open, &mut blocks, &parent_style);
+                    blocks.push(x);
+                }
+                Item::Start(s, n) => {
+                    open.push((s.clone(), n));
+                    run.push(Item::Start(s, n));
+                }
+                Item::End => {
+                    open.pop();
+                    run.push(Item::End);
+                }
+                other => run.push(other),
+            }
+        }
+        open.clear();
+        flush(self, &mut run, &open, &mut blocks, &parent_style);
+        // Wrap stray table cells/rows in anonymous tables.
+        let mut out: Vec<LayoutBox> = Vec::new();
+        let mut table: Option<LayoutBox> = None;
+        for x in blocks {
+            let is_cell = matches!(x.kind, BoxKind::TableCell { .. });
+            let is_row = x.kind == BoxKind::TableRow;
+            if is_cell || is_row {
+                let t = table.get_or_insert_with(|| LayoutBox::new(BoxKind::Table, None, anon_style(&parent_style, Display::Table)));
+                if is_row {
+                    t.children.push(x);
+                } else {
+                    let need_row = t.children.last().map_or(true, |r| r.node.is_some());
+                    if need_row {
+                        t.children.push(LayoutBox::new(BoxKind::TableRow, None, anon_style(&parent_style, Display::TableRow)));
+                    }
+                    t.children.last_mut().unwrap().children.push(x);
+                }
+            } else {
+                if let Some(t) = table.take() {
+                    out.push(t);
+                }
+                out.push(x);
+            }
+        }
+        if let Some(t) = table.take() {
+            out.push(t);
+        }
+        b.children = out;
+    }
+
+    fn build_table(&mut self, b: &mut LayoutBox, node: NodeId) {
+        let mut header = Vec::new();
+        let mut body = Vec::new();
+        let mut footer = Vec::new();
+        let mut captions = Vec::new();
+        let mut stray: Vec<NodeId> = Vec::new();
+        let table_style = b.style.clone();
+        let children = self.doc.node(node).children.clone();
+        let flush_stray = |this: &mut Self, stray: &mut Vec<NodeId>, body: &mut Vec<LayoutBox>| {
+            if stray.is_empty() {
+                return;
+            }
+            let mut items = Vec::new();
+            for &s in stray.iter() {
+                this.collect_one(s, node, &mut items);
+            }
+            stray.clear();
+            if items.iter().any(|i| i.is_meaningful() || matches!(i, Item::Block(_))) {
+                let mut cell = LayoutBox::new(BoxKind::TableCell { colspan: 1, rowspan: 1 }, None, anon_style(&table_style, Display::TableCell));
+                this.finish(&mut cell, items);
+                let mut row = LayoutBox::new(BoxKind::TableRow, None, anon_style(&table_style, Display::TableRow));
+                row.children.push(cell);
+                body.push(row);
+            }
+        };
+        for c in children {
+            let Some(style) = self.styles.get(c).cloned() else {
+                if matches!(self.doc.node(c).data, NodeData::Text(_)) {
+                    stray.push(c);
+                }
+                continue;
+            };
+            match style.display {
+                Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
+                    flush_stray(self, &mut stray, &mut body);
+                    let target = match style.display {
+                        Display::TableHeaderGroup => &mut header,
+                        Display::TableFooterGroup => &mut footer,
+                        _ => &mut body,
+                    };
+                    let mut rows = Vec::new();
+                    for gc in self.doc.node(c).children.clone() {
+                        let Some(gs) = self.styles.get(gc).cloned() else { continue };
+                        if gs.display == Display::TableRow {
+                            let mut r = self.build_box(gc, gs);
+                            r.kind = BoxKind::TableRow;
+                            rows.push(r);
+                        } else if gs.display == Display::TableCell {
+                            let cell = self.build_box(gc, gs);
+                            if rows.last().map_or(true, |r: &LayoutBox| r.node.is_some()) {
+                                rows.push(LayoutBox::new(BoxKind::TableRow, None, anon_style(&style, Display::TableRow)));
+                            }
+                            rows.last_mut().unwrap().children.push(cell);
+                        }
+                    }
+                    target.extend(rows);
+                }
+                Display::TableRow => {
+                    flush_stray(self, &mut stray, &mut body);
+                    let r = self.build_box(c, style);
+                    body.push(r);
+                }
+                Display::TableCaption => {
+                    flush_stray(self, &mut stray, &mut body);
+                    let cap = self.build_box(c, style);
+                    captions.push(cap);
+                }
+                Display::TableCell => {
+                    flush_stray(self, &mut stray, &mut body);
+                    let cell = self.build_box(c, style.clone());
+                    if body.last().map_or(true, |r: &LayoutBox| r.node.is_some()) {
+                        body.push(LayoutBox::new(BoxKind::TableRow, None, anon_style(&table_style, Display::TableRow)));
+                    }
+                    body.last_mut().unwrap().children.push(cell);
+                }
+                Display::TableColumn | Display::TableColumnGroup => {}
+                _ => stray.push(c),
+            }
+        }
+        flush_stray(self, &mut stray, &mut body);
+        b.children = captions;
+        b.children.extend(header);
+        b.children.extend(body);
+        b.children.extend(footer);
+    }
+
+    fn build_row(&mut self, b: &mut LayoutBox, node: NodeId) {
+        let row_style = b.style.clone();
+        let mut stray = Vec::new();
+        for c in self.doc.node(node).children.clone() {
+            let style = self.styles.get(c).cloned();
+            if let Some(st) = style.as_ref().filter(|s| s.display == Display::TableCell) {
+                if !stray.is_empty() {
+                    let mut items = Vec::new();
+                    for &s in &stray {
+                        self.collect_one(s, node, &mut items);
+                    }
+                    stray.clear();
+                    if items.iter().any(|i| i.is_meaningful() || matches!(i, Item::Block(_))) {
+                        let mut cell = LayoutBox::new(BoxKind::TableCell { colspan: 1, rowspan: 1 }, None, anon_style(&row_style, Display::TableCell));
+                        self.finish(&mut cell, items);
+                        b.children.push(cell);
+                    }
+                }
+                let cell = self.build_box(c, st.clone());
+                b.children.push(cell);
+            } else if style.is_some() || matches!(self.doc.node(c).data, NodeData::Text(_)) {
+                stray.push(c);
+            }
+        }
+        if !stray.is_empty() {
+            let mut items = Vec::new();
+            for &s in &stray {
+                self.collect_one(s, node, &mut items);
+            }
+            if items.iter().any(|i| i.is_meaningful() || matches!(i, Item::Block(_))) {
+                let mut cell = LayoutBox::new(BoxKind::TableCell { colspan: 1, rowspan: 1 }, None, anon_style(&row_style, Display::TableCell));
+                self.finish(&mut cell, items);
+                b.children.push(cell);
+            }
+        }
+    }
+
+    /// Collect a single child node as items (used for table fix-ups).
+    fn collect_one(&mut self, child: NodeId, parent: NodeId, out: &mut Vec<Item>) {
+        match &self.doc.node(child).data {
+            NodeData::Text(t) => {
+                if let Some(ps) = self.styles.get(parent).cloned() {
+                    out.push(Item::Text(t.clone(), ps, parent));
+                }
+            }
+            NodeData::Element(_) => {
+                let Some(style) = self.styles.get(child).cloned() else { return };
+                let mut tmp = Vec::new();
+                // Reuse collect_children's element logic via a one-off.
+                let b = self.build_box(child, style.clone());
+                if style.display == Display::Inline || b.inline_level {
+                    let mut b = b;
+                    b.inline_level = true;
+                    tmp.push(Item::Atomic(b));
+                } else {
+                    tmp.push(Item::Block(b));
+                }
+                out.extend(tmp);
+            }
+            _ => {}
+        }
+    }
+
+    fn build_form_control(&mut self, b: &mut LayoutBox, node: NodeId, name: &str) {
+        let el = self.doc.element(node).unwrap();
+        let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+        let style = b.style.clone();
+        b.inline_level = b.style.display.is_inline_level() || b.style.display == Display::Inline;
+        let mut ts = (*style).clone();
+        ts.display = Display::Inline;
+        ts.white_space = if name == "textarea" { WhiteSpace::PreWrap } else { WhiteSpace::Pre };
+        ts.text_decoration = Default::default();
+        let mut text = String::new();
+        let mut placeholder = false;
+        match name {
+            "input" => match ty.as_str() {
+                "checkbox" | "radio" => {
+                    if el.attr("checked").is_some() {
+                        text = if ty == "checkbox" { "✓".into() } else { "●".into() };
+                        let mut s2 = (*style).clone();
+                        s2.font_size = 11.0;
+                        s2.line_height = LineHeight::Px(13.0);
+                        s2.text_align = TextAlign::Center;
+                        let s2 = Arc::new(s2);
+                        b.style = s2.clone();
+                        ts = (*s2).clone();
+                        ts.display = Display::Inline;
+                    }
+                    if ty == "radio" {
+                        let mut s3 = (*b.style).clone();
+                        s3.border_radius = [crate::values::Len::pct(50.0); 4];
+                        b.style = Arc::new(s3);
+                    }
+                }
+                "submit" | "button" | "reset" => {
+                    text = el.attr("value").map(str::to_owned).unwrap_or_else(|| match ty.as_str() {
+                        "submit" => "Submit".into(),
+                        "reset" => "Reset".into(),
+                        _ => String::new(),
+                    });
+                    let mut s2 = (*style).clone();
+                    s2.text_align = TextAlign::Center;
+                    b.style = Arc::new(s2);
+                }
+                "color" | "range" | "file" | "image" => {}
+                _ => {
+                    if let Some(v) = el.attr("value").filter(|v| !v.is_empty()) {
+                        text = if ty == "password" { "•".repeat(v.chars().count()) } else { v.to_owned() };
+                    } else if let Some(p) = el.attr("placeholder") {
+                        text = p.to_owned();
+                        placeholder = true;
+                    }
+                    let mut s2 = (*b.style).clone();
+                    s2.overflow = Overflow::Hidden;
+                    b.style = Arc::new(s2);
+                }
+            },
+            "select" => {
+                let opts = self.doc.elements_by_tag("option");
+                let mine: Vec<NodeId> = opts.into_iter().filter(|o| {
+                    let mut p = self.doc.parent_element(*o);
+                    while let Some(x) = p {
+                        if x == node {
+                            return true;
+                        }
+                        p = self.doc.parent_element(x);
+                    }
+                    false
+                }).collect();
+                let sel = mine.iter().find(|o| self.doc.element(**o).map_or(false, |e| e.attr("selected").is_some())).or(mine.first());
+                if let Some(o) = sel {
+                    text = self.doc.text_content(*o).split_whitespace().collect::<Vec<_>>().join(" ");
+                }
+                text.push_str("  ▾");
+            }
+            "textarea" => {
+                text = self.doc.text_content(node);
+                if text.is_empty() {
+                    if let Some(p) = el.attr("placeholder") {
+                        text = p.to_owned();
+                        placeholder = true;
+                    }
+                }
+                let mut s2 = (*b.style).clone();
+                s2.overflow = Overflow::Hidden;
+                b.style = Arc::new(s2);
+            }
+            _ => {}
+        }
+        if placeholder {
+            ts.color = Color::rgb(0x75, 0x75, 0x75);
+        }
+        // Height for single-line controls: one line of text.
+        if text.is_empty() {
+            text = "\u{200b}".into();
+        }
+        let items = vec![Item::Text(text, Arc::new(ts), node)];
+        let ifc = self.build_ifc(&b.style.clone(), items, &mut b.children);
+        b.ifc = Some(Box::new(ifc));
+    }
+
+    // -----------------------------------------------------------------
+    // Inline formatting context construction
+    // -----------------------------------------------------------------
+
+    fn text_style(&mut self, ifc: &mut Ifc, style: &Arc<ComputedStyle>) -> u32 {
+        for (i, ts) in ifc.text_styles.iter().enumerate().rev().take(8) {
+            if Arc::ptr_eq(&ts.style, style) {
+                return i as u32;
+            }
+        }
+        let face = self.fonts.resolve(&style.font_family, FaceStyle { bold: style.bold(), italic: style.font_italic });
+        let metrics = self.fonts.line_metrics(face, style.font_size);
+        ifc.text_styles.push(TextStyle { style: style.clone(), face, metrics });
+        (ifc.text_styles.len() - 1) as u32
+    }
+
+    fn build_ifc(&mut self, root: &Arc<ComputedStyle>, items: Vec<Item>, children: &mut Vec<LayoutBox>) -> Ifc {
+        let mut ifc = Ifc::default();
+        self.text_style(&mut ifc, root);
+        let mut span_stack: Vec<u32> = Vec::new();
+        let mut last_space = true;
+        for item in items {
+            match item {
+                Item::Text(t, style, node) => {
+                    let ts = self.text_style(&mut ifc, &style);
+                    self.push_text(&mut ifc, &t, ts, node, &mut last_space);
+                }
+                Item::Start(style, node) => {
+                    let ts = self.text_style(&mut ifc, &style);
+                    let id = ifc.spans.len() as u32;
+                    ifc.spans.push(Span { style, node, ts });
+                    ifc.atoms.push(Atom::SpanStart(id));
+                    span_stack.push(id);
+                }
+                Item::End => {
+                    if let Some(id) = span_stack.pop() {
+                        ifc.atoms.push(Atom::SpanEnd(id));
+                    }
+                }
+                Item::Atomic(b) => {
+                    children.push(b);
+                    ifc.atoms.push(Atom::Box((children.len() - 1) as u32));
+                    last_space = false;
+                }
+                Item::Float(b) => {
+                    children.push(b);
+                    ifc.atoms.push(Atom::Float((children.len() - 1) as u32));
+                }
+                Item::Abs(b) => {
+                    children.push(b);
+                    ifc.atoms.push(Atom::Abs((children.len() - 1) as u32));
+                }
+                Item::Br => {
+                    // Drop a collapsible space right before a forced break.
+                    if let Some(pos) = ifc.atoms.iter().rposition(|a| !matches!(a, Atom::SpanStart(_) | Atom::SpanEnd(_))) {
+                        if matches!(ifc.atoms[pos], Atom::Space { .. }) {
+                            ifc.atoms.remove(pos);
+                        }
+                    }
+                    ifc.atoms.push(Atom::Break);
+                    last_space = true;
+                }
+                Item::Block(b) => {
+                    // Should not happen; treat as atomic.
+                    children.push(b);
+                    ifc.atoms.push(Atom::Box((children.len() - 1) as u32));
+                }
+            }
+        }
+        while let Some(id) = span_stack.pop() {
+            ifc.atoms.push(Atom::SpanEnd(id));
+        }
+        ifc
+    }
+
+    fn push_text(&mut self, ifc: &mut Ifc, text: &str, ts: u32, node: NodeId, last_space: &mut bool) {
+        let tsd = ifc.text_styles[ts as usize].clone();
+        let style = &tsd.style;
+        let face = tsd.face;
+        let size = style.font_size;
+        let text = match style.text_transform {
+            TextTransform::None => std::borrow::Cow::Borrowed(text),
+            TextTransform::Uppercase => std::borrow::Cow::Owned(text.to_uppercase()),
+            TextTransform::Lowercase => std::borrow::Cow::Owned(text.to_lowercase()),
+            TextTransform::Capitalize => {
+                let mut out = String::with_capacity(text.len());
+                let mut prev_ws = *last_space;
+                for c in text.chars() {
+                    if prev_ws && c.is_alphabetic() {
+                        out.extend(c.to_uppercase());
+                    } else {
+                        out.push(c);
+                    }
+                    prev_ws = c.is_whitespace();
+                }
+                std::borrow::Cow::Owned(out)
+            }
+        };
+        let ws = style.white_space;
+        let space_w = self.fonts.measure(face, size, " ") + style.word_spacing + style.letter_spacing;
+        let mut word = String::new();
+        let mut break_before = false;
+
+        let flush = |this: &mut Self, ifc: &mut Ifc, word: &mut String, break_before: &mut bool| {
+            if word.is_empty() {
+                return;
+            }
+            // UBA W5/N1: terminators (+, %, …) next to Arabic-Indic numbers
+            // take the RTL embedding direction, so they move to the far side.
+            if style.rtl && word.chars().any(|c| matches!(c as u32, 0x660..=0x669 | 0x6F0..=0x6F9)) && crate::font::bidi_class(word) == crate::font::BidiClass::Neutral {
+                let is_term = |c: char| matches!(c, '+' | '-' | '%' | '#' | '$' | '\u{066A}');
+                let lead: String = word.chars().take_while(|c| is_term(*c)).collect();
+                let trail: String = word.chars().rev().take_while(|c| is_term(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+                if lead.len() < word.len() && (!lead.is_empty() || !trail.is_empty()) {
+                    let core = word[lead.len()..word.len() - trail.len()].to_string();
+                    *word = format!("{trail}{core}{lead}");
+                }
+            }
+            let mut glyphs = Vec::new();
+            let mut width = this.fonts.shape(face, size, word, &mut glyphs);
+            if style.letter_spacing != 0.0 {
+                for (i, g) in glyphs.iter_mut().enumerate() {
+                    g.x += style.letter_spacing * i as f32;
+                }
+                width += style.letter_spacing * glyphs.len() as f32;
+            }
+            let bidi = crate::font::bidi_class(word);
+            ifc.atoms.push(Atom::Word { glyphs, width, ts, node, break_before: *break_before, bidi });
+            word.clear();
+            *break_before = false;
+        };
+
+        if ws.collapses_spaces() {
+            for c in text.chars() {
+                let is_ws = matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+                if is_ws {
+                    flush(self, ifc, &mut word, &mut break_before);
+                    if c == '\n' && ws == WhiteSpace::PreLine {
+                        ifc.atoms.push(Atom::Break);
+                        *last_space = true;
+                        continue;
+                    }
+                    if !*last_space {
+                        ifc.atoms.push(Atom::Space { width: space_w });
+                        *last_space = true;
+                    }
+                    continue;
+                }
+                *last_space = false;
+                if is_cjk(c) {
+                    flush(self, ifc, &mut word, &mut break_before);
+                    break_before = true;
+                    word.push(c);
+                    flush(self, ifc, &mut word, &mut break_before);
+                    break_before = true;
+                    continue;
+                }
+                if break_before && !word.is_empty() {
+                    flush(self, ifc, &mut word, &mut break_before);
+                }
+                word.push(c);
+                if c == '-' || c == '/' || c == '\u{2014}' || c == '\u{200b}' {
+                    // Break opportunity after hyphens and slashes (long URLs).
+                    flush(self, ifc, &mut word, &mut break_before);
+                    break_before = true;
+                }
+            }
+            flush(self, ifc, &mut word, &mut break_before);
+        } else {
+            // pre / pre-wrap: preserve spaces and newlines.
+            let mut col = 0usize;
+            let wraps = ws.wraps();
+            for c in text.chars() {
+                match c {
+                    '\n' => {
+                        flush(self, ifc, &mut word, &mut break_before);
+                        ifc.atoms.push(Atom::Break);
+                        col = 0;
+                    }
+                    '\r' => {}
+                    '\t' => {
+                        let n = 8 - (col % 8);
+                        for _ in 0..n {
+                            word.push(' ');
+                        }
+                        col += n;
+                    }
+                    ' ' if wraps => {
+                        word.push(' ');
+                        flush(self, ifc, &mut word, &mut break_before);
+                        break_before = true;
+                        col += 1;
+                    }
+                    c => {
+                        word.push(c);
+                        col += 1;
+                    }
+                }
+            }
+            flush(self, ifc, &mut word, &mut break_before);
+            *last_space = false;
+        }
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xAC00..=0xD7AF
+        | 0xFF00..=0xFFEF | 0x3000..=0x303F | 0x20000..=0x2FFFF)
+}

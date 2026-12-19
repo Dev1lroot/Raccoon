@@ -1,0 +1,11 @@
+[package]
+name = "raccoon-engine"
+description = "Raccoon layout engine: HTML parser, CSS cascade, layout and painting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fontdue = "0.9"
+rustybuzz = "0.20"
+url = "2"

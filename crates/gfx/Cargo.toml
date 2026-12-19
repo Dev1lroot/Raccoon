@@ -1,0 +1,22 @@
+[package]
+name = "raccoon-gfx"
+description = "Raccoon renderer: Vulkan, OpenGL/GLES and software backends for engine display lists"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["vulkan", "gl"]
+vulkan = ["dep:ash", "dep:ash-window"]
+gl = ["dep:glow", "dep:glutin"]
+
+[dependencies]
+raccoon-engine = { path = "../engine" }
+bytemuck = { version = "1", features = ["derive"] }
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+ash = { version = "0.38", optional = true, default-features = false, features = ["loaded", "debug", "std"] }
+ash-window = { version = "0.13", optional = true }
+glow = { version = "0.16", optional = true }
+glutin = { version = "0.32", optional = true, default-features = false, features = ["egl", "glx", "wgl", "x11", "wayland"] }
+resvg = "0.45"

@@ -1,0 +1,591 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Display list generation (CSS 2.1 Appendix E painting order, simplified).
+
+use std::sync::Arc;
+
+use crate::font::{FaceId, ShapedGlyph};
+use crate::layout::*;
+use crate::style::*;
+use crate::values::Color;
+
+#[derive(Debug, Clone)]
+pub enum DisplayItem {
+    /// A filled (optionally rounded) rectangle. `blur` softens the edge (shadows).
+    Rect { rect: Rect, color: Color, radii: [f32; 4], blur: f32 },
+    /// An outer box-shadow: a blurred rounded rect with `hole` (the element's
+    /// border box) cut out.
+    Shadow { rect: Rect, color: Color, radii: [f32; 4], blur: f32, hole: Rect },
+    /// A uniform rounded border ring.
+    Ring { rect: Rect, color: Color, radii: [f32; 4], width: f32 },
+    Glyphs { x: f32, y: f32, size: f32, color: Color, glyphs: Arc<[ShapedGlyph]>, synthetic_bold: bool, synthetic_italic: bool },
+    Image { rect: Rect, url: Arc<str>, radii: [f32; 4] },
+    Gradient { rect: Rect, angle_deg: f32, stops: Arc<[(Color, f32)]>, radii: [f32; 4] },
+    PushClip(Rect),
+    PopClip,
+    /// Items until `EndFixed` do not scroll.
+    BeginFixed,
+    EndFixed,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DisplayList {
+    pub items: Vec<DisplayItem>,
+    pub background: Color,
+}
+
+struct Painter<'a> {
+    out: Vec<DisplayItem>,
+    images: &'a dyn ImageSizes,
+    fonts: &'a crate::font::FontContext,
+    viewport: (f32, f32),
+}
+
+struct Deferred<'a> {
+    z: i32,
+    order: usize,
+    b: &'a LayoutBox,
+    opacity: f32,
+    clips: Vec<Rect>,
+}
+
+fn radii_of(b: &LayoutBox, rect: &Rect) -> [f32; 4] {
+    let s = &b.style;
+    let base = rect.w.min(rect.h);
+    let mut r = [0.0; 4];
+    for i in 0..4 {
+        r[i] = s.border_radius[i].resolve(base).max(0.0).min(base / 2.0);
+    }
+    r
+}
+
+impl<'a> Painter<'a> {
+    fn paint_background(&mut self, b: &LayoutBox, opacity: f32) {
+        let s = &b.style;
+        if s.visibility_hidden || s.masked {
+            return;
+        }
+        let bb = b.border_box();
+        if bb.w <= 0.0 && bb.h <= 0.0 {
+            return;
+        }
+        let radii = radii_of(b, &bb);
+        if let Some((col, dx, dy, blur)) = s.box_shadow {
+            if !col.is_transparent() {
+                self.out.push(DisplayItem::Shadow {
+                    rect: Rect::new(bb.x + dx, bb.y + dy, bb.w, bb.h),
+                    color: col.with_alpha_mul(opacity),
+                    radii,
+                    blur: blur.max(0.0),
+                    hole: bb,
+                });
+            }
+        }
+        if !s.background_color.is_transparent() {
+            self.out.push(DisplayItem::Rect { rect: bb, color: s.background_color.with_alpha_mul(opacity), radii, blur: 0.0 });
+        }
+        for layer in s.background_layers() {
+            match layer.image {
+                BackgroundImage::Url(u) => self.paint_bg_image(b, u, &layer, &bb, radii),
+                BackgroundImage::LinearGradient { angle_deg, stops } => {
+                    let n = stops.len();
+                    let resolved: Vec<(Color, f32)> = stops
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (c, p))| (c.with_alpha_mul(opacity), p.unwrap_or(if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 })))
+                        .collect();
+                    if resolved.iter().all(|(c, _)| c.a == 0) {
+                        continue;
+                    }
+                    let stops: Arc<[(Color, f32)]> = resolved.into();
+                    let angle = *angle_deg;
+                    let pb = b.padding_box();
+                    match layer.size {
+                        BackgroundSize::Explicit(w, h) => {
+                            // A sized gradient behaves like an image with that natural size.
+                            let (tw, th) = (w.map_or(pb.w, |l| l.resolve(pb.w)), h.map_or(pb.h, |l| l.resolve(pb.h)));
+                            self.tile(b, &layer, &bb, tw, th, &mut |r| DisplayItem::Gradient { rect: r, angle_deg: angle, stops: stops.clone(), radii: [0.0; 4] });
+                        }
+                        _ => self.out.push(DisplayItem::Gradient { rect: bb, angle_deg: angle, stops, radii }),
+                    }
+                }
+                BackgroundImage::None => {}
+            }
+        }
+        self.paint_border(b, &bb, radii, opacity);
+    }
+
+    fn paint_bg_image(&mut self, b: &LayoutBox, url: &str, layer: &BgLayer, bb: &Rect, radii: [f32; 4]) {
+        let Some((iw, ih)) = self.images.image_size(url) else { return };
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let pb = b.padding_box();
+        let (tw, th) = match layer.size {
+            BackgroundSize::Auto => (iw, ih),
+            BackgroundSize::Cover => {
+                let k = (pb.w / iw).max(pb.h / ih);
+                (iw * k, ih * k)
+            }
+            BackgroundSize::Contain => {
+                let k = (pb.w / iw).min(pb.h / ih);
+                (iw * k, ih * k)
+            }
+            BackgroundSize::Explicit(w, h) => {
+                let w = w.map(|l| l.resolve(pb.w));
+                let h = h.map(|l| l.resolve(pb.h));
+                match (w, h) {
+                    (Some(w), Some(h)) => (w, h),
+                    (Some(w), None) => (w, w * ih / iw),
+                    (None, Some(h)) => (h * iw / ih, h),
+                    (None, None) => (iw, ih),
+                }
+            }
+        };
+        let url: Arc<str> = Arc::from(url);
+        let single = layer.repeat == BackgroundRepeat::NoRepeat;
+        self.tile(b, layer, bb, tw, th, &mut |r| DisplayItem::Image { rect: r, url: url.clone(), radii: if single { radii } else { [0.0; 4] } });
+    }
+
+    /// Emit background tiles of size `tw`x`th` per background-position/repeat.
+    fn tile(&mut self, b: &LayoutBox, layer: &BgLayer, bb: &Rect, tw: f32, th: f32, make: &mut dyn FnMut(Rect) -> DisplayItem) {
+        if tw < 0.5 || th < 0.5 {
+            return;
+        }
+        let pb = b.padding_box();
+        let ox = pb.x + layer.position.0.resolve(pb.w - tw);
+        let oy = pb.y + layer.position.1.resolve(pb.h - th);
+        let (rx, ry) = match layer.repeat {
+            BackgroundRepeat::Repeat => (true, true),
+            BackgroundRepeat::RepeatX => (true, false),
+            BackgroundRepeat::RepeatY => (false, true),
+            BackgroundRepeat::NoRepeat => (false, false),
+        };
+        self.out.push(DisplayItem::PushClip(*bb));
+        let x_start = if rx { ox - ((ox - pb.x) / tw).ceil() * tw } else { ox };
+        let y_start = if ry { oy - ((oy - pb.y) / th).ceil() * th } else { oy };
+        let x_end = if rx { pb.right() } else { ox + 0.1 };
+        let y_end = if ry { pb.bottom() } else { oy + 0.1 };
+        let mut count = 0;
+        let mut y = y_start;
+        while y < y_end && count < 4000 {
+            let mut x = x_start;
+            while x < x_end && count < 4000 {
+                self.out.push(make(Rect::new(x, y, tw, th)));
+                count += 1;
+                x += tw;
+                if !rx {
+                    break;
+                }
+            }
+            y += th;
+            if !ry {
+                break;
+            }
+        }
+        self.out.push(DisplayItem::PopClip);
+    }
+
+    fn paint_border(&mut self, b: &LayoutBox, bb: &Rect, radii: [f32; 4], opacity: f32) {
+        let s = &b.style;
+        let w = [b.border.t, b.border.r, b.border.b, b.border.l];
+        if w.iter().all(|x| *x <= 0.0) {
+            return;
+        }
+        let colors: Vec<Color> = (0..4)
+            .map(|i| {
+                let c = s.border_color[i].unwrap_or(s.color);
+                let c = match (s.border_style[i], i) {
+                    (BorderStyle::Inset, 0 | 3) | (BorderStyle::Outset, 1 | 2) | (BorderStyle::Groove, 0 | 3) | (BorderStyle::Ridge, 1 | 2) => shade(c, 0.6),
+                    (BorderStyle::Inset, _) | (BorderStyle::Outset, _) | (BorderStyle::Groove, _) | (BorderStyle::Ridge, _) => shade(c, 1.1),
+                    _ => c,
+                };
+                c.with_alpha_mul(opacity)
+            })
+            .collect();
+        let uniform = w.iter().all(|x| (*x - w[0]).abs() < 0.01)
+            && colors.iter().all(|c| *c == colors[0])
+            && s.border_style.iter().all(|st| matches!(st, BorderStyle::Solid | BorderStyle::Double) || *st == s.border_style[0]);
+        if uniform && radii.iter().any(|r| *r > 0.0) {
+            if !colors[0].is_transparent() {
+                self.out.push(DisplayItem::Ring { rect: *bb, color: colors[0], radii, width: w[0] });
+            }
+            return;
+        }
+        let sides = [
+            Rect::new(bb.x, bb.y, bb.w, w[0]),
+            Rect::new(bb.right() - w[1], bb.y, w[1], bb.h),
+            Rect::new(bb.x, bb.bottom() - w[2], bb.w, w[2]),
+            Rect::new(bb.x, bb.y, w[3], bb.h),
+        ];
+        for i in 0..4 {
+            if w[i] <= 0.0 || colors[i].is_transparent() {
+                continue;
+            }
+            let r = sides[i];
+            match s.border_style[i] {
+                BorderStyle::Dashed | BorderStyle::Dotted => {
+                    let horizontal = i % 2 == 0;
+                    let dot = s.border_style[i] == BorderStyle::Dotted;
+                    let seg = if dot { w[i] } else { (w[i] * 3.0).max(3.0) };
+                    let len = if horizontal { r.w } else { r.h };
+                    let mut p = 0.0;
+                    let mut n = 0;
+                    while p < len && n < 2000 {
+                        let l = seg.min(len - p);
+                        let rr = if horizontal { Rect::new(r.x + p, r.y, l, r.h) } else { Rect::new(r.x, r.y + p, r.w, l) };
+                        let rad = if dot { w[i] / 2.0 } else { 0.0 };
+                        self.out.push(DisplayItem::Rect { rect: rr, color: colors[i], radii: [rad; 4], blur: 0.0 });
+                        p += seg * 2.0;
+                        n += 1;
+                    }
+                }
+                BorderStyle::Double if w[i] >= 3.0 => {
+                    let t = w[i] / 3.0;
+                    let (a, bb2) = if i % 2 == 0 {
+                        (Rect::new(r.x, r.y, r.w, t), Rect::new(r.x, r.bottom() - t, r.w, t))
+                    } else {
+                        (Rect::new(r.x, r.y, t, r.h), Rect::new(r.right() - t, r.y, t, r.h))
+                    };
+                    self.out.push(DisplayItem::Rect { rect: a, color: colors[i], radii: [0.0; 4], blur: 0.0 });
+                    self.out.push(DisplayItem::Rect { rect: bb2, color: colors[i], radii: [0.0; 4], blur: 0.0 });
+                }
+                _ => self.out.push(DisplayItem::Rect { rect: r, color: colors[i], radii: [0.0; 4], blur: 0.0 }),
+            }
+        }
+    }
+
+    fn paint_marker(&mut self, b: &LayoutBox, opacity: f32) {
+        let Some(m) = &b.marker else { return };
+        if b.style.visibility_hidden {
+            return;
+        }
+        let Some(baseline) = b.first_baseline else { return };
+        let s = &m.style;
+        let fs = s.font_size;
+        let color = s.color.with_alpha_mul(opacity);
+        let x_end = b.content.x - fs * 0.5;
+        match &m.kind {
+            MarkerKind::Disc | MarkerKind::Circle | MarkerKind::Square => {
+                let size = (fs * 0.35).max(3.0);
+                let x = b.content.x - fs * 0.5 - size - fs * 0.25;
+                let y = baseline - fs * 0.33 - size / 2.0;
+                let rect = Rect::new(x, y, size, size);
+                match m.kind {
+                    MarkerKind::Disc => self.out.push(DisplayItem::Rect { rect, color, radii: [size / 2.0; 4], blur: 0.0 }),
+                    MarkerKind::Circle => self.out.push(DisplayItem::Ring { rect, color, radii: [size / 2.0; 4], width: (fs / 16.0).max(1.0) }),
+                    _ => self.out.push(DisplayItem::Rect { rect, color, radii: [0.0; 4], blur: 0.0 }),
+                }
+            }
+            MarkerKind::Image(url) => {
+                if let Some((w, h)) = self.images.image_size(url) {
+                    let rect = Rect::new(x_end - w, baseline - h, w, h);
+                    self.out.push(DisplayItem::Image { rect, url: Arc::from(url.as_str()), radii: [0.0; 4] });
+                }
+            }
+            MarkerKind::Text(t) => {
+                // Shaping requires a mutable FontContext; markers were shaped at build
+                // time only for inside markers, so approximate with per-char advances.
+                let face = marker_face(b);
+                let mut glyphs = Vec::new();
+                let mut x = 0.0;
+                let f = &self.fonts.face(face).font;
+                for c in t.chars() {
+                    let gid = f.lookup_glyph_index(c);
+                    glyphs.push(ShapedGlyph { face, gid, x, y: 0.0 });
+                    x += f.metrics_indexed(gid, fs).advance_width;
+                }
+                let start = x_end - x;
+                self.out.push(DisplayItem::Glyphs {
+                    x: start,
+                    y: baseline,
+                    size: fs,
+                    color,
+                    glyphs: glyphs.into(),
+                    synthetic_bold: false,
+                    synthetic_italic: false,
+                });
+            }
+        }
+    }
+
+    fn paint_lines(&mut self, b: &LayoutBox, opacity: f32) {
+        let Some(ifc) = &b.ifc else { return };
+        // Inline element backgrounds/borders first.
+        for line in &b.lines {
+            for f in &line.frags {
+                if let Frag::Span { rect, span, first, last } = f {
+                    let sp = &ifc.spans[*span as usize];
+                    let s = &sp.style;
+                    if s.visibility_hidden {
+                        continue;
+                    }
+                    if !s.background_color.is_transparent() {
+                        self.out.push(DisplayItem::Rect { rect: *rect, color: s.background_color.with_alpha_mul(opacity * s.opacity), radii: [s.border_radius[0].px; 4], blur: 0.0 });
+                    }
+                    let bt = s.border_px(0);
+                    let bbm = s.border_px(2);
+                    let bl = if *first { s.border_px(3) } else { 0.0 };
+                    let br = if *last { s.border_px(1) } else { 0.0 };
+                    let col = |i: usize| s.border_color[i].unwrap_or(s.color).with_alpha_mul(opacity);
+                    if bt > 0.0 {
+                        self.out.push(DisplayItem::Rect { rect: Rect::new(rect.x, rect.y, rect.w, bt), color: col(0), radii: [0.0; 4], blur: 0.0 });
+                    }
+                    if bbm > 0.0 {
+                        self.out.push(DisplayItem::Rect { rect: Rect::new(rect.x, rect.bottom() - bbm, rect.w, bbm), color: col(2), radii: [0.0; 4], blur: 0.0 });
+                    }
+                    if bl > 0.0 {
+                        self.out.push(DisplayItem::Rect { rect: Rect::new(rect.x, rect.y, bl, rect.h), color: col(3), radii: [0.0; 4], blur: 0.0 });
+                    }
+                    if br > 0.0 {
+                        self.out.push(DisplayItem::Rect { rect: Rect::new(rect.right() - br, rect.y, br, rect.h), color: col(1), radii: [0.0; 4], blur: 0.0 });
+                    }
+                }
+            }
+        }
+        for line in &b.lines {
+            for f in &line.frags {
+                if let Frag::Text { x, baseline, w, glyphs, ts, .. } = f {
+                    let tsd = &ifc.text_styles[*ts as usize];
+                    let s = &tsd.style;
+                    if s.visibility_hidden || glyphs.is_empty() {
+                        continue;
+                    }
+                    let color = s.color.with_alpha_mul(opacity);
+                    if color.is_transparent() {
+                        continue;
+                    }
+                    let face = self.fonts.face(tsd.face);
+                    self.out.push(DisplayItem::Glyphs {
+                        x: *x,
+                        y: *baseline,
+                        size: s.font_size,
+                        color,
+                        glyphs: glyphs.as_slice().into(),
+                        synthetic_bold: face.synthetic_bold,
+                        synthetic_italic: face.synthetic_italic,
+                    });
+                    let d = s.text_decoration;
+                    if d.underline || d.overline || d.line_through {
+                        let thick = (s.font_size / 14.0).max(1.0);
+                        let dc = s.text_decoration_color.unwrap_or(s.color).with_alpha_mul(opacity);
+                        let m = tsd.metrics;
+                        let mut lines = Vec::new();
+                        if d.underline {
+                            lines.push(baseline + (m.descent * 0.4).max(1.0));
+                        }
+                        if d.overline {
+                            lines.push(baseline - m.ascent);
+                        }
+                        if d.line_through {
+                            lines.push(baseline - s.font_size * 0.3);
+                        }
+                        for ly in lines {
+                            self.out.push(DisplayItem::Rect { rect: Rect::new(*x, ly.round(), *w, thick), color: dc, radii: [0.0; 4], blur: 0.0 });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn paint_replaced(&mut self, b: &LayoutBox, opacity: f32) {
+        if let BoxKind::Image { url: Some(u) } = &b.kind {
+            if b.style.visibility_hidden || opacity <= 0.0 {
+                return;
+            }
+            let cr = b.content;
+            if self.images.image_size(u).is_some() {
+                let radii = radii_of(b, &b.border_box());
+                if b.style.object_fit_cover {
+                    if let Some((iw, ih)) = self.images.image_size(u) {
+                        let k = (cr.w / iw).max(cr.h / ih);
+                        let (w, h) = (iw * k, ih * k);
+                        self.out.push(DisplayItem::PushClip(cr));
+                        self.out.push(DisplayItem::Image { rect: Rect::new(cr.x + (cr.w - w) / 2.0, cr.y + (cr.h - h) / 2.0, w, h), url: Arc::from(u.as_str()), radii: [0.0; 4] });
+                        self.out.push(DisplayItem::PopClip);
+                        return;
+                    }
+                }
+                self.out.push(DisplayItem::Image { rect: cr, url: Arc::from(u.as_str()), radii });
+            }
+        }
+    }
+
+    /// Paint a box and its in-flow descendants; positioned descendants are deferred.
+    fn paint_flow<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>, skip_bg: bool) {
+        let opacity = opacity * b.style.opacity;
+        if opacity <= 0.003 {
+            return;
+        }
+        if !skip_bg {
+            self.paint_background(b, opacity);
+        }
+        self.paint_marker(b, opacity);
+        self.paint_replaced(b, opacity);
+        let clip = b.style.overflow != Overflow::Visible && !matches!(b.kind, BoxKind::Image { .. });
+        if clip {
+            let pb = b.padding_box();
+            self.out.push(DisplayItem::PushClip(pb));
+            clips.push(pb);
+        }
+        // Floats, then in-flow blocks, then inline content (approximation of Appendix E).
+        let inline_children: Vec<usize> = match &b.ifc {
+            Some(ifc) => ifc.atoms.iter().filter_map(|a| if let Atom::Box(i) = a { Some(*i as usize) } else { None }).collect(),
+            None => Vec::new(),
+        };
+        for (i, c) in b.children.iter().enumerate() {
+            if c.style.is_positioned() {
+                deferred.push(Deferred { z: c.style.z_index.unwrap_or(0), order: deferred.len(), b: c, opacity, clips: clips.clone() });
+                continue;
+            }
+            if inline_children.contains(&i) {
+                continue;
+            }
+            self.paint_flow(c, opacity, deferred, clips, false);
+        }
+        self.paint_lines(b, opacity);
+        for &i in &inline_children {
+            let c = &b.children[i];
+            if c.style.is_positioned() {
+                continue;
+            }
+            self.paint_flow(c, opacity, deferred, clips, false);
+        }
+        if clip {
+            self.out.push(DisplayItem::PopClip);
+            clips.pop();
+        }
+    }
+
+    /// Paint a stacking context: the root or a positioned box.
+    fn paint_context(&mut self, b: &LayoutBox, opacity: f32, clips: &[Rect], skip_bg: bool) {
+        if b.fixed {
+            self.out.push(DisplayItem::BeginFixed);
+        }
+        for c in clips {
+            self.out.push(DisplayItem::PushClip(*c));
+        }
+        let mut deferred: Vec<Deferred> = Vec::new();
+        let mut cl = Vec::new();
+        let b_op = opacity * b.style.opacity;
+        // Negative z-index children paint above the background but below content.
+        let own_opacity = b.style.opacity;
+        if !skip_bg && b_op > 0.003 {
+            self.paint_background(b, b_op);
+        }
+        let mut flow = Vec::new();
+        std::mem::swap(&mut flow, &mut self.out);
+        self.paint_flow(b, opacity, &mut deferred, &mut cl, true);
+        std::mem::swap(&mut flow, &mut self.out);
+        deferred.sort_by(|a, b| a.z.cmp(&b.z).then(a.order.cmp(&b.order)));
+        for d in deferred.iter().filter(|d| d.z < 0) {
+            self.paint_context(d.b, d.opacity, &d.clips, false);
+        }
+        self.out.append(&mut flow);
+        for d in deferred.iter().filter(|d| d.z >= 0) {
+            self.paint_context(d.b, d.opacity, &d.clips, false);
+        }
+        let _ = own_opacity;
+        for _ in clips {
+            self.out.push(DisplayItem::PopClip);
+        }
+        if b.fixed {
+            self.out.push(DisplayItem::EndFixed);
+        }
+    }
+}
+
+fn marker_face(b: &LayoutBox) -> FaceId {
+    b.ifc.as_ref().map(|i| i.text_styles[0].face).unwrap_or_else(|| {
+        // Fall back to the first descendant with text.
+        fn find(b: &LayoutBox) -> Option<FaceId> {
+            if let Some(i) = &b.ifc {
+                return Some(i.text_styles[0].face);
+            }
+            b.children.iter().find_map(find)
+        }
+        find(b).unwrap_or(0)
+    })
+}
+
+fn shade(c: Color, k: f32) -> Color {
+    let f = |v: u8| ((v as f32 * k).clamp(0.0, 255.0)) as u8;
+    if c.r == 0 && c.g == 0 && c.b == 0 && k > 1.0 {
+        return Color::rgba(64, 64, 64, c.a);
+    }
+    Color::rgba(f(c.r), f(c.g), f(c.b), c.a)
+}
+
+/// The canvas background: `html`'s, or `body`'s if `html` has none.
+fn canvas_background(root: &LayoutBox) -> (Color, bool, bool) {
+    if !root.style.background_color.is_transparent() || root.style.has_background_image() {
+        return (root.style.background_color, true, false);
+    }
+    for c in &root.children {
+        if c.node.is_some() && c.kind == BoxKind::Block {
+            if !c.style.background_color.is_transparent() {
+                return (c.style.background_color, false, true);
+            }
+            break;
+        }
+    }
+    (Color::WHITE, false, false)
+}
+
+pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, images: &dyn ImageSizes, viewport: (f32, f32)) -> DisplayList {
+    let mut p = Painter { out: Vec::new(), images, fonts, viewport };
+    let (bg, from_root, _from_body) = canvas_background(root);
+    let _ = p.viewport;
+    // The root's background is drawn as the canvas, so skip it on the element.
+    p.paint_context(root, 1.0, &[], from_root && !root.style.has_background_image());
+    let bg = if bg.is_transparent() { Color::WHITE } else { Color { a: 255, ..bg } };
+    DisplayList { items: p.out, background: bg }
+}
+
+// ---------------------------------------------------------------------------
+// Hit testing
+// ---------------------------------------------------------------------------
+
+/// Find the deepest node under a document-space point.
+pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32) -> Option<crate::dom::NodeId> {
+    fn walk(b: &LayoutBox, x: f32, y: f32, scroll_y: f32, fixed_ctx: bool) -> Option<crate::dom::NodeId> {
+        let fixed = fixed_ctx || b.fixed;
+        let (px, py) = if fixed { (x, y - scroll_y) } else { (x, y) };
+        if b.style.overflow != Overflow::Visible && !b.padding_box().contains(px, py) && !b.fixed {
+            return None;
+        }
+        // Positioned children paint on top: test them first, then the rest in reverse.
+        let mut order: Vec<&LayoutBox> = b.children.iter().collect();
+        order.sort_by_key(|c| if c.style.is_positioned() { 1 } else { 0 });
+        for c in order.iter().rev() {
+            if let Some(n) = walk(c, x, y, scroll_y, fixed) {
+                return Some(n);
+            }
+        }
+        if let Some(ifc) = &b.ifc {
+            for l in &b.lines {
+                for f in &l.frags {
+                    if let Frag::Text { x: fx, baseline, w, ts, node, .. } = f {
+                        let m = ifc.text_styles[*ts as usize].metrics;
+                        let r = Rect::new(*fx, baseline - m.ascent, *w, m.ascent + m.descent);
+                        if r.contains(px, py) {
+                            return Some(*node);
+                        }
+                    }
+                    if let Frag::Span { rect, span, .. } = f {
+                        if rect.contains(px, py) {
+                            if let Some(n) = ifc.spans[*span as usize].node {
+                                return Some(n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if b.border_box().contains(px, py) && b.node.is_some() {
+            return b.node;
+        }
+        None
+    }
+    walk(root, x, y + scroll_y, scroll_y, false)
+}

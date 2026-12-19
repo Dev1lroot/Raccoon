@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/net", "crates/gfx", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+repository = "https://example.invalid/raccoon"
+authors = ["Raccoon contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2

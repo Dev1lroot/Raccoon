@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `Page`: a loaded document with its stylesheets, ready to lay out and paint.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use url::Url;
+
+use crate::build::Builder;
+use crate::css::{self, Cv, MediaEnv, MediaQueryList, Stylesheet, Token};
+use crate::dom::{Document, NodeData, NodeId};
+use crate::font::FontContext;
+use crate::layout::{self, ImageSizes, LayoutBox, LayoutCtx, Rect};
+use crate::paint::{self, DisplayList};
+use crate::style::{self, BackgroundImage, Cascade, ElementState, Origin, StyleContext, StyleEngine, Styles};
+
+enum SheetSlot {
+    Inline(Stylesheet),
+    External { url: Url, media: MediaQueryList },
+}
+
+/// Image sizes known to the page, keyed by absolute URL.
+#[derive(Default)]
+pub struct ImageTable {
+    sizes: HashMap<String, (f32, f32)>,
+}
+
+impl ImageSizes for ImageTable {
+    fn image_size(&self, url: &str) -> Option<(f32, f32)> {
+        self.sizes.get(url).copied()
+    }
+}
+
+pub struct Page {
+    pub url: Url,
+    pub base: Url,
+    pub doc: Document,
+    slots: Vec<SheetSlot>,
+    /// Loaded external sheets by URL (`None` = failed).
+    sheet_cache: HashMap<String, Option<Stylesheet>>,
+    requested_sheets: HashSet<String>,
+    requested_images: HashSet<String>,
+    pub images: ImageTable,
+    pub state: ElementState,
+    cascade: Option<(Cascade, (u32, u32), u64)>,
+    sheet_generation: u64,
+    styles: Option<Styles>,
+    root: Option<LayoutBox>,
+    display_list: Option<DisplayList>,
+    viewport: (f32, f32),
+    pub content_height: f32,
+    dirty: bool,
+    /// Inline `<svg>` elements as `data:` image URLs.
+    svg_urls: HashMap<NodeId, String>,
+    /// Scripting enabled (affects `<noscript>`).
+    pub scripting: bool,
+    /// Border boxes by node, built lazily after layout for scripts.
+    geometry: Option<HashMap<NodeId, Rect>>,
+    /// Rules added with `CSSStyleSheet.insertRule` on `<style>` elements.
+    pub sheet_extra: HashMap<NodeId, String>,
+    /// `document.adoptedStyleSheets`, concatenated.
+    pub adopted_css: String,
+}
+
+fn resolve(base: &Url, href: &str) -> Option<Url> {
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    base.join(href).ok()
+}
+
+/// Rewrite relative `url()` references in a stylesheet to absolute URLs.
+fn absolutize(sheet: &mut Stylesheet, base: &Url) {
+    fn walk(v: &mut [Cv], base: &Url) {
+        for c in v.iter_mut() {
+            match c {
+                Cv::T(Token::Url(u)) => {
+                    if let Some(abs) = resolve(base, u) {
+                        *u = abs.to_string();
+                    }
+                }
+                Cv::Func(name, args) if name == "url" => {
+                    for a in args.iter_mut() {
+                        if let Cv::T(Token::Str(s)) = a {
+                            if let Some(abs) = resolve(base, s) {
+                                *s = abs.to_string();
+                            }
+                        }
+                    }
+                }
+                Cv::Func(_, args) | Cv::Block(_, args) => walk(args, base),
+                _ => {}
+            }
+        }
+    }
+    for r in &mut sheet.rules {
+        for d in &mut r.declarations {
+            walk(&mut d.value, base);
+        }
+    }
+    for (u, _) in &mut sheet.imports {
+        if let Some(abs) = resolve(base, u) {
+            *u = abs.to_string();
+        }
+    }
+}
+
+/// Collect `<style>` and `<link rel=stylesheet>` in document order.
+/// True if `n` is inside a `<noscript>` element.
+fn in_noscript(doc: &Document, n: NodeId) -> bool {
+    let mut p = doc.node(n).parent;
+    while let Some(x) = p {
+        if doc.tag_name(x) == Some("noscript") {
+            return true;
+        }
+        p = doc.node(x).parent;
+    }
+    false
+}
+
+fn scan_sheets(doc: &Document, base: &Url, scripting: bool, extra: &HashMap<NodeId, String>, adopted: &str) -> Vec<SheetSlot> {
+        let mut slots = Vec::new();
+        for n in doc.descendants(NodeId::ROOT) {
+            let Some(e) = doc.element(n) else { continue };
+            // With scripting on, <noscript> content is inert text.
+            if scripting && matches!(e.name.as_str(), "style" | "link") && in_noscript(doc, n) {
+                continue;
+            }
+            match e.name.as_str() {
+                "style" => {
+                    let media = e.attr("media").map(|m| css::parse_media_query_list(&css::parse_component_values(m)));
+                    let mut text = doc.text_content(n);
+                    if let Some(x) = extra.get(&n) {
+                        text.push('\n');
+                        text.push_str(x);
+                    }
+                    let mut sheet = css::parse_stylesheet(&text);
+                    absolutize(&mut sheet, base);
+                    if let Some(m) = media {
+                        for r in &mut sheet.rules {
+                            r.media.insert(0, m.clone());
+                        }
+                    }
+                    for (u, m) in sheet.imports.clone() {
+                        if let Ok(url) = Url::parse(&u) {
+                            slots.push(SheetSlot::External { url, media: m.first().cloned().unwrap_or_default() });
+                        }
+                    }
+                    slots.push(SheetSlot::Inline(sheet));
+                }
+                "link" => {
+                    let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
+                    let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
+                    if rels.contains(&"stylesheet") && !rels.contains(&"alternate") {
+                        if let Some(url) = e.attr("href").and_then(|h| resolve(base, h)) {
+                            let media = e
+                                .attr("media")
+                                .map(|m| css::parse_media_query_list(&css::parse_component_values(m)))
+                                .unwrap_or_default();
+                            slots.push(SheetSlot::External { url, media });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !adopted.is_empty() {
+            let mut sheet = css::parse_stylesheet(adopted);
+            absolutize(&mut sheet, base);
+            slots.push(SheetSlot::Inline(sheet));
+        }
+        slots
+}
+
+/// A `<script>` element as found in the document.
+#[derive(Debug, Clone)]
+pub struct ScriptElement {
+    pub node: NodeId,
+    pub src: Option<Url>,
+    pub text: String,
+    pub module: bool,
+    pub is_async: bool,
+    pub defer: bool,
+}
+
+impl Page {
+    pub fn new(url: Url, html: &str) -> Page {
+        let doc = crate::html::parse(html);
+        let mut base = url.clone();
+        if let Some(b) = doc.find_element("base") {
+            if let Some(h) = doc.element(b).and_then(|e| e.attr("href")) {
+                if let Some(u) = resolve(&url, h) {
+                    base = u;
+                }
+            }
+        }
+        let slots = scan_sheets(&doc, &base, false, &HashMap::new(), "");
+        Page {
+            url,
+            base,
+            doc,
+            slots,
+            sheet_cache: HashMap::new(),
+            requested_sheets: HashSet::new(),
+            requested_images: HashSet::new(),
+            images: ImageTable::default(),
+            state: ElementState::default(),
+            cascade: None,
+            sheet_generation: 0,
+            styles: None,
+            root: None,
+            display_list: None,
+            viewport: (0.0, 0.0),
+            content_height: 0.0,
+            dirty: true,
+            svg_urls: HashMap::new(),
+            scripting: false,
+            geometry: None,
+            sheet_extra: HashMap::new(),
+            adopted_css: String::new(),
+        }
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.doc.title()
+    }
+
+    /// External stylesheets that still need fetching (each URL returned once).
+    pub fn take_stylesheet_requests(&mut self) -> Vec<Url> {
+        let mut out = Vec::new();
+        let mut want: Vec<Url> = Vec::new();
+        for s in &self.slots {
+            if let SheetSlot::External { url, .. } = s {
+                want.push(url.clone());
+            }
+        }
+        // @imports of loaded sheets.
+        for sheet in self.sheet_cache.values().flatten() {
+            for (u, _) in &sheet.imports {
+                if let Ok(url) = Url::parse(u) {
+                    want.push(url);
+                }
+            }
+        }
+        for u in want {
+            if self.requested_sheets.insert(u.to_string()) {
+                out.push(u);
+            }
+        }
+        out
+    }
+
+    /// Provide the body of an external stylesheet (or `None` if it failed).
+    pub fn add_stylesheet(&mut self, url: &Url, text: Option<&str>) {
+        let sheet = text.map(|t| {
+            let mut s = css::parse_stylesheet(t);
+            absolutize(&mut s, url);
+            s
+        });
+        self.sheet_cache.insert(url.to_string(), sheet);
+        self.sheet_generation += 1;
+        self.cascade = None;
+        self.dirty = true;
+    }
+
+    pub fn stylesheets_pending(&self) -> bool {
+        self.requested_sheets.iter().any(|u| !self.sheet_cache.contains_key(u))
+    }
+
+    /// Image URLs referenced by the page that have not been requested yet.
+    pub fn take_image_requests(&mut self) -> Vec<Url> {
+        let mut urls: Vec<String> = Vec::new();
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let Some(e) = self.doc.element(n) else { continue };
+            if e.name == "img" || (e.name == "input" && e.attr("type").map_or(false, |t| t.eq_ignore_ascii_case("image"))) {
+                if self.styles.as_ref().map_or(false, |s| s.get(n).is_none()) {
+                    continue; // display: none
+                }
+                if let Some(src) = img_src(e) {
+                    if let Some(u) = resolve(&self.base, &src) {
+                        urls.push(u.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(styles) = &self.styles {
+            for s in styles.nodes.iter().flatten().chain(styles.before.values()).chain(styles.after.values()) {
+                for bg in &s.background_image {
+                    if let BackgroundImage::Url(u) = bg {
+                        urls.push(u.clone());
+                    }
+                }
+                if let Some(u) = &s.list_style_image {
+                    urls.push(u.clone());
+                }
+                if let Some(c) = &s.content {
+                    for item in c {
+                        if let style::ContentItem::Url(u) = item {
+                            urls.push(u.clone());
+                        }
+                    }
+                }
+            }
+        }
+        urls.extend(self.svg_urls.values().cloned());
+        let mut out = Vec::new();
+        for u in urls {
+            if let Some(abs) = resolve(&self.base, &u) {
+                if self.requested_images.insert(abs.to_string()) {
+                    out.push(abs);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_image_size(&mut self, url: &Url, w: f32, h: f32) {
+        self.images.sizes.insert(url.to_string(), (w, h));
+        self.dirty = true;
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    fn author_sheets(&self) -> Vec<&Stylesheet> {
+        fn push<'a>(cache: &'a HashMap<String, Option<Stylesheet>>, url: &str, out: &mut Vec<&'a Stylesheet>, depth: u32) {
+            if depth > 8 {
+                return;
+            }
+            if let Some(Some(s)) = cache.get(url) {
+                for (imp, _) in &s.imports {
+                    push(cache, imp, out, depth + 1);
+                }
+                out.push(s);
+            }
+        }
+        let mut out = Vec::new();
+        for s in &self.slots {
+            match s {
+                SheetSlot::Inline(sheet) => out.push(sheet),
+                SheetSlot::External { url, .. } => push(&self.sheet_cache, url.as_str(), &mut out, 0),
+            }
+        }
+        out
+    }
+
+    /// Run style, box construction and layout for a viewport.
+    pub fn layout(&mut self, fonts: &mut FontContext, width: f32, height: f32) {
+        let vp = (width.max(1.0), height.max(1.0));
+        if !self.dirty && self.viewport == vp && self.root.is_some() {
+            return;
+        }
+        self.viewport = vp;
+        let env = MediaEnv { width: vp.0, height: vp.1, touch: cfg!(target_os = "android"), dark: false };
+        let key = (vp.0 as u32, vp.1 as u32);
+        let regen = match &self.cascade {
+            Some((_, k, g)) => *k != key || *g != self.sheet_generation,
+            None => true,
+        };
+        if regen {
+            // External sheets with media attributes: filter at the sheet level.
+            let mut sheets: Vec<(Origin, &Stylesheet)> = vec![(Origin::UserAgent, style::ua_stylesheet())];
+            let ext_media: HashMap<String, MediaQueryList> = self
+                .slots
+                .iter()
+                .filter_map(|s| match s {
+                    SheetSlot::External { url, media } => Some((url.to_string(), media.clone())),
+                    _ => None,
+                })
+                .collect();
+            let author = self.author_sheets();
+            for s in author {
+                // Find whether this sheet came from a link with a media query.
+                let excluded = ext_media.iter().any(|(u, m)| {
+                    matches!(self.sheet_cache.get(u), Some(Some(cs)) if std::ptr::eq(cs, s)) && !m.matches(&env)
+                });
+                if !excluded {
+                    sheets.push((Origin::Author, s));
+                }
+            }
+            let cascade = Cascade::new(&sheets, &env);
+            self.cascade = Some((cascade, key, self.sheet_generation));
+        }
+        let cascade = &self.cascade.as_ref().unwrap().0;
+        let mut engine = StyleEngine {
+            doc: &self.doc,
+            cascade,
+            state: &self.state,
+            ctx: StyleContext { root_font_size: 16.0, viewport: vp },
+            scripting: self.scripting,
+        };
+        let mut styles = engine.compute_all();
+        // Make style-attribute URLs absolute.
+        let base = self.base.clone();
+        let fix = |s: &mut Arc<style::ComputedStyle>| {
+            let needs = s.background_image.iter().any(|b| matches!(b, BackgroundImage::Url(u) if Url::parse(u).is_err()))
+                || s.list_style_image.as_ref().map_or(false, |u| Url::parse(u).is_err());
+            if needs {
+                let m = Arc::make_mut(s);
+                for bg in &mut m.background_image {
+                    if let BackgroundImage::Url(u) = bg {
+                        if Url::parse(u).is_err() {
+                            if let Some(a) = resolve(&base, u) {
+                                *u = a.to_string();
+                            }
+                        }
+                    }
+                }
+                if let Some(u) = &mut m.list_style_image {
+                    if let Some(a) = resolve(&base, u) {
+                        *u = a.to_string();
+                    }
+                }
+            }
+        };
+        for s in styles.nodes.iter_mut().flatten() {
+            fix(s);
+        }
+        for s in styles.before.values_mut().chain(styles.after.values_mut()) {
+            fix(s);
+        }
+
+        self.svg_urls = inline_svgs(&self.doc, &styles);
+        let base2 = self.base.clone();
+        let resolve_url = move |s: &str| resolve(&base2, s).map(|u| u.to_string());
+        let mut root = {
+            let mut b = Builder { doc: &self.doc, styles: &styles, fonts, resolve_url: &resolve_url, svg_urls: &self.svg_urls };
+            b.build_root()
+        };
+        // <img> URLs come from attributes (incl. srcset/data-src fallbacks).
+        if let Some(r) = root.as_mut() {
+            fix_img_urls(r, &self.doc, &self.base);
+            let mut ctx = LayoutCtx { fonts, images: &self.images, viewport: vp };
+            layout::layout_root(r, &mut ctx);
+            self.content_height = layout::document_height(r).max(vp.1);
+        }
+        self.styles = Some(styles);
+        self.root = root;
+        self.display_list = None;
+        self.geometry = None;
+        self.dirty = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Scripting support
+    // ------------------------------------------------------------------
+
+    /// Turn scripting on or off for this document. With scripting on,
+    /// `<noscript>` content (including its styles) does not apply.
+    pub fn set_scripting(&mut self, on: bool) {
+        if self.scripting != on {
+            self.scripting = on;
+            self.rescan_stylesheets();
+        }
+    }
+
+    /// Call after scripts change the DOM.
+    pub fn dom_changed(&mut self) {
+        self.dirty = true;
+        self.display_list = None;
+        self.geometry = None;
+    }
+
+    /// Re-read `<style>`/`<link>` elements after scripts added or changed them.
+    pub fn rescan_stylesheets(&mut self) {
+        self.slots = scan_sheets(&self.doc, &self.base, self.scripting, &self.sheet_extra, &self.adopted_css);
+        self.sheet_generation += 1;
+        self.cascade = None;
+        self.dom_changed();
+    }
+
+    pub fn viewport(&self) -> (f32, f32) {
+        self.viewport
+    }
+
+    pub fn computed_style(&self, node: NodeId) -> Option<&Arc<style::ComputedStyle>> {
+        self.styles.as_ref()?.get(node)
+    }
+
+    /// Border box of the element's first box, in document coordinates.
+    pub fn element_rect(&mut self, node: NodeId) -> Option<Rect> {
+        if self.geometry.is_none() {
+            let mut map = HashMap::new();
+            fn walk(b: &LayoutBox, map: &mut HashMap<NodeId, Rect>, doc: &Document) {
+                if let Some(n) = b.node {
+                    if b.kind != layout::BoxKind::Anonymous {
+                        let r = b.border_box();
+                        map.entry(n).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
+                    }
+                }
+                for l in &b.lines {
+                    for f in &l.frags {
+                        match f {
+                            layout::Frag::Text { x, baseline, w, node, .. } => {
+                                // Inline ancestors of the text get the union of their fragments.
+                                let r = Rect::new(*x, baseline - 14.0, *w, 18.0);
+                                let mut n = doc.node(*node).parent;
+                                while let Some(p) = n {
+                                    if map.contains_key(&p) && b.node == Some(p) {
+                                        break;
+                                    }
+                                    map.entry(p).and_modify(|e: &mut Rect| *e = e.union(&r)).or_insert(r);
+                                    if b.node == Some(p) {
+                                        break;
+                                    }
+                                    n = doc.node(p).parent;
+                                }
+                            }
+                            layout::Frag::Span { rect, span, .. } => {
+                                if let Some(ifc) = &b.ifc {
+                                    if let Some(Some(sn)) = ifc.spans.get(*span as usize).map(|sp| sp.node) {
+                                        map.entry(sn).and_modify(|e: &mut Rect| *e = e.union(rect)).or_insert(*rect);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for c in &b.children {
+                    walk(c, map, doc);
+                }
+            }
+            if let Some(r) = &self.root {
+                walk(r, &mut map, &self.doc);
+            }
+            self.geometry = Some(map);
+        }
+        self.geometry.as_ref()?.get(&node).copied()
+    }
+
+    /// Natural size of an `<img>` element's loaded image.
+    pub fn natural_image_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        let e = self.doc.element(node)?;
+        let src = img_src(e)?;
+        let url = resolve(&self.base, &src)?;
+        self.images.image_size(url.as_str())
+    }
+
+    /// `<script>` elements in document order.
+    pub fn scripts(&self) -> Vec<ScriptElement> {
+        let mut out = Vec::new();
+        for n in self.doc.descendants(NodeId::ROOT) {
+            if let Some(s) = self.script_element(n) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// Describe one `<script>` element, or `None` if it is not runnable JS.
+    pub fn script_element(&self, n: NodeId) -> Option<ScriptElement> {
+        let e = self.doc.element(n)?;
+        if e.name != "script" || in_noscript(&self.doc, n) {
+            return None;
+        }
+        let ty = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+        let module = ty == "module";
+        let classic = matches!(
+            ty.as_str(),
+            "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" | "text/jscript"
+        );
+        if !(module || classic) || e.attr("nomodule").is_some() && false {
+            return None;
+        }
+        if classic && e.attr("nomodule").is_some() {
+            // We support modules, so `nomodule` fallbacks are skipped.
+            return None;
+        }
+        Some(ScriptElement {
+            node: n,
+            src: e.attr("src").and_then(|s| resolve(&self.base, s)),
+            text: self.doc.text_content(n),
+            module,
+            is_async: e.attr("async").is_some(),
+            defer: e.attr("defer").is_some() || module,
+        })
+    }
+
+    /// `<meta http-equiv=refresh>`: (delay seconds, target).
+    pub fn meta_refresh(&self) -> Option<(f32, Url)> {
+        for n in self.doc.elements_by_tag("meta") {
+            let e = self.doc.element(n)?;
+            if !e.attr("http-equiv").map_or(false, |v| v.eq_ignore_ascii_case("refresh")) {
+                continue;
+            }
+            // Inside <noscript> it only applies when scripting is off.
+            let mut p = self.doc.parent_element(n);
+            let mut in_noscript = false;
+            while let Some(x) = p {
+                if self.doc.tag_name(x) == Some("noscript") {
+                    in_noscript = true;
+                }
+                p = self.doc.parent_element(x);
+            }
+            if in_noscript && self.scripting {
+                continue;
+            }
+            let content = e.attr("content")?;
+            let (delay, rest) = content.split_once([';', ',']).unwrap_or((content, ""));
+            let delay: f32 = delay.trim().parse().ok()?;
+            let rest = rest.trim();
+            let target = rest
+                .strip_prefix("url=")
+                .or_else(|| rest.strip_prefix("URL="))
+                .or_else(|| rest.strip_prefix("Url="))
+                .unwrap_or(rest)
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"');
+            let url = if target.is_empty() { self.url.clone() } else { resolve(&self.base, target)? };
+            return Some((delay, url));
+        }
+        None
+    }
+
+    pub fn display_list(&mut self, fonts: &FontContext) -> Option<&DisplayList> {
+        if self.display_list.is_none() {
+            let root = self.root.as_ref()?;
+            self.display_list = Some(paint::build_display_list(root, fonts, &self.images, self.viewport));
+        }
+        self.display_list.as_ref()
+    }
+
+    pub fn root_box(&self) -> Option<&LayoutBox> {
+        self.root.as_ref()
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeId> {
+        paint::hit_test(self.root.as_ref()?, x, y, scroll_y)
+    }
+
+    /// The link (`a[href]`/`area[href]`) at a viewport point, if any.
+    pub fn link_at(&self, x: f32, y: f32, scroll_y: f32) -> Option<Url> {
+        let mut n = self.hit_test(x, y, scroll_y);
+        while let Some(id) = n {
+            if let Some(e) = self.doc.element(id) {
+                if matches!(e.name.as_str(), "a" | "area") {
+                    if let Some(h) = e.attr("href") {
+                        return resolve(&self.base, h);
+                    }
+                }
+            }
+            n = self.doc.node(id).parent;
+        }
+        None
+    }
+
+    /// Update hover state; returns true if a restyle is needed.
+    pub fn set_hover(&mut self, node: Option<NodeId>) -> bool {
+        let mut chain = Vec::new();
+        let mut n = node;
+        while let Some(id) = n {
+            if self.doc.element(id).is_some() {
+                chain.push(id);
+            }
+            n = self.doc.node(id).parent;
+        }
+        if chain == self.state.hover {
+            return false;
+        }
+        self.state.hover = chain;
+        let needs = self.cascade.as_ref().map_or(false, |c| c.0.has_hover_rules);
+        if needs {
+            self.dirty = true;
+        }
+        needs
+    }
+
+    pub fn needs_layout(&self) -> bool {
+        self.dirty
+    }
+
+    /// Document y position of the element with the given id/name (for `#fragment`).
+    pub fn anchor_y(&self, frag: &str) -> Option<f32> {
+        let frag = percent_decode(frag);
+        let target = self.doc.descendants(NodeId::ROOT).into_iter().find(|&n| {
+            self.doc.element(n).map_or(false, |e| {
+                e.id.as_deref() == Some(frag.as_str()) || (e.name == "a" && e.attr("name") == Some(frag.as_str()))
+            })
+        })?;
+        fn find(b: &LayoutBox, target: NodeId, doc: &Document) -> Option<f32> {
+            if b.node == Some(target) {
+                return Some(b.border_box().y);
+            }
+            for l in &b.lines {
+                for f in &l.frags {
+                    if let layout::Frag::Text { node, baseline, .. } = f {
+                        let mut n = Some(*node);
+                        while let Some(x) = n {
+                            if x == target {
+                                return Some(baseline - 16.0);
+                            }
+                            n = doc.node(x).parent;
+                        }
+                    }
+                }
+            }
+            b.children.iter().find_map(|c| find(c, target, doc))
+        }
+        find(self.root.as_ref()?, target, &self.doc)
+    }
+
+    /// All visible text, for find-in-page and tests.
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        if let Some(body) = self.doc.find_element("body") {
+            for n in self.doc.descendants(body) {
+                if let NodeData::Text(t) = &self.doc.node(n).data {
+                    let p = self.doc.node(n).parent;
+                    if p.and_then(|p| self.styles.as_ref().and_then(|s| s.get(p))).is_some() {
+                        s.push_str(t);
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+fn img_src(e: &crate::dom::ElementData) -> Option<String> {
+    let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty());
+    let lazy = e.attr("data-src").or(e.attr("data-lazy-src")).or(e.attr("data-original"));
+    let srcset = e.attr("srcset").or(e.attr("data-srcset")).and_then(|s| {
+        // Choose the candidate closest to 1x / the largest under 1200w.
+        let mut best: Option<(f32, String)> = None;
+        for cand in s.split(',') {
+            let mut parts = cand.split_whitespace();
+            let Some(u) = parts.next() else { continue };
+            let d = parts.next().unwrap_or("1x");
+            let score = if let Some(x) = d.strip_suffix('x') {
+                (x.parse::<f32>().unwrap_or(1.0) - 1.0).abs() * 1000.0
+            } else if let Some(w) = d.strip_suffix('w') {
+                (w.parse::<f32>().unwrap_or(800.0) - 800.0).abs()
+            } else {
+                500.0
+            };
+            if best.as_ref().map_or(true, |b| score < b.0) {
+                best = Some((score, u.to_owned()));
+            }
+        }
+        best.map(|b| b.1)
+    });
+    let is_placeholder = |s: &str| s.starts_with("data:image/gif") || s.starts_with("data:image/svg") || s.contains("blank.gif") || s.contains("placeholder");
+    match src {
+        Some(s) if !is_placeholder(s) => Some(s.to_owned()),
+        _ => lazy.map(str::to_owned).or(srcset).or(src.map(str::to_owned)),
+    }
+}
+
+fn fix_img_urls(b: &mut LayoutBox, doc: &Document, base: &Url) {
+    if let layout::BoxKind::Image { url } = &mut b.kind {
+        if let Some(n) = b.node {
+            if let Some(e) = doc.element(n) {
+                if e.name == "img" {
+                    *url = img_src(e).and_then(|s| resolve(base, &s)).map(|u| u.to_string());
+                }
+            }
+        }
+    }
+    for c in &mut b.children {
+        fix_img_urls(c, doc, base);
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() && s.is_char_boundary(i + 3) {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Serialize every outermost rendered `<svg>` into a `data:` URL so it goes
+/// through the image pipeline. `currentColor` is resolved from CSS `color`.
+fn inline_svgs(doc: &Document, styles: &Styles) -> HashMap<NodeId, String> {
+    let mut out = HashMap::new();
+    let mut stack = vec![NodeId::ROOT];
+    while let Some(n) = stack.pop() {
+        if doc.tag_name(n) == Some("svg") {
+            if let Some(st) = styles.get(n) {
+                let c = st.color;
+                let color = format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0);
+                let mut markup = doc.serialize(n, true);
+                // Resolve currentColor and make sure the namespace is declared.
+                markup = replace_ci(&markup, "currentcolor", &color);
+                if !markup.starts_with("<svg xmlns") && !markup[..markup.find('>').unwrap_or(0)].contains("xmlns=") {
+                    markup = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"{}", &markup[4..]);
+                }
+                if !markup.contains("xmlns:xlink") && markup.contains("xlink:") {
+                    markup = format!("<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"{}", &markup[4..]);
+                }
+                out.insert(n, format!("data:image/svg+xml;charset=utf-8,{}", url_escape(&markup)));
+            }
+            continue; // nested svgs are part of this one
+        }
+        stack.extend(doc.node(n).children.iter().copied());
+    }
+    out
+}
+
+fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
+    let lower = hay.to_ascii_lowercase();
+    let mut out = String::with_capacity(hay.len());
+    let mut last = 0;
+    for (i, _) in lower.match_indices(needle) {
+        out.push_str(&hay[last..i]);
+        out.push_str(with);
+        last = i + needle.len();
+    }
+    out.push_str(&hay[last..]);
+    out
+}
+
+fn url_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + s.len() / 4);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~!*'()/:;=,<>@+$".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}

@@ -1,0 +1,13 @@
+[package]
+name = "raccoon-net"
+description = "Raccoon resource loader: http(s), file, data and about URLs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+url = "2"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip", "brotli"] }
+cookie_store = { version = "0.21", default-features = false }
+encoding_rs = "0.8"
+base64 = "0.22"

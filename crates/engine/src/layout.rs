@@ -1,0 +1,2161 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Box tree types and layout algorithms: block, inline (line breaking),
+//! floats, flexbox, a simple grid, tables and positioning.
+//!
+//! Layout works in absolute document coordinates. Boxes whose final position
+//! is only known after measuring (flex items, table cells, inline-blocks) are
+//! laid out at a provisional position and then moved with `translate`.
+
+use std::sync::Arc;
+
+use crate::dom::NodeId;
+use crate::font::{FaceId, FontContext, LineMetrics, ShapedGlyph};
+use crate::style::*;
+use crate::values::Len;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    pub fn union(&self, o: &Rect) -> Rect {
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        Rect::new(x, y, (self.x + self.w).max(o.x + o.w) - x, (self.y + self.h).max(o.y + o.h) - y)
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+    pub fn intersect(&self, o: &Rect) -> Rect {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let r = self.right().min(o.right());
+        let b = self.bottom().min(o.bottom());
+        Rect { x, y, w: (r - x).max(0.0), h: (b - y).max(0.0) }
+    }
+    pub fn expand(&self, e: &Edges) -> Rect {
+        Rect { x: self.x - e.l, y: self.y - e.t, w: self.w + e.l + e.r, h: self.h + e.t + e.b }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Edges {
+    pub t: f32,
+    pub r: f32,
+    pub b: f32,
+    pub l: f32,
+}
+
+impl Edges {
+    pub fn h(&self) -> f32 {
+        self.l + self.r
+    }
+    pub fn v(&self) -> f32 {
+        self.t + self.b
+    }
+}
+
+/// Supplies intrinsic image sizes to layout.
+pub trait ImageSizes {
+    fn image_size(&self, url: &str) -> Option<(f32, f32)>;
+}
+
+pub struct NoImages;
+impl ImageSizes for NoImages {
+    fn image_size(&self, _: &str) -> Option<(f32, f32)> {
+        None
+    }
+}
+
+pub struct LayoutCtx<'a> {
+    pub fonts: &'a mut FontContext,
+    pub images: &'a dyn ImageSizes,
+    pub viewport: (f32, f32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoxKind {
+    Block,
+    Anonymous,
+    Flex,
+    Grid,
+    Table,
+    TableRow,
+    TableCell { colspan: u32, rowspan: u32 },
+    Caption,
+    Image { url: Option<String> },
+    /// A replaced element we cannot render (iframe, video, canvas, svg...).
+    Replaced,
+}
+
+#[derive(Debug, Clone)]
+pub enum MarkerKind {
+    Text(String),
+    Disc,
+    Circle,
+    Square,
+    Image(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Marker {
+    pub kind: MarkerKind,
+    pub style: Arc<ComputedStyle>,
+}
+
+/// Style data for a run of text inside an inline formatting context.
+#[derive(Debug, Clone)]
+pub struct TextStyle {
+    pub style: Arc<ComputedStyle>,
+    pub face: FaceId,
+    pub metrics: LineMetrics,
+}
+
+#[derive(Debug, Clone)]
+pub struct Span {
+    pub style: Arc<ComputedStyle>,
+    pub node: Option<NodeId>,
+    pub ts: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum Atom {
+    Word { glyphs: Vec<ShapedGlyph>, width: f32, ts: u32, node: NodeId, break_before: bool, bidi: crate::font::BidiClass },
+    Space { width: f32 },
+    SpanStart(u32),
+    SpanEnd(u32),
+    /// An atomic inline (inline-block, image...): index into `children`.
+    Box(u32),
+    Float(u32),
+    Abs(u32),
+    Break,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Ifc {
+    pub atoms: Vec<Atom>,
+    pub spans: Vec<Span>,
+    pub text_styles: Vec<TextStyle>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Frag {
+    Text { x: f32, baseline: f32, w: f32, glyphs: Vec<ShapedGlyph>, ts: u32, node: NodeId },
+    /// Background/border of an inline element on one line.
+    Span { rect: Rect, span: u32, first: bool, last: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct LineBox {
+    pub rect: Rect,
+    pub baseline: f32,
+    pub frags: Vec<Frag>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LayoutBox {
+    pub kind: BoxKind,
+    pub node: Option<NodeId>,
+    pub style: Arc<ComputedStyle>,
+    pub children: Vec<LayoutBox>,
+    pub ifc: Option<Box<Ifc>>,
+    pub lines: Vec<LineBox>,
+    pub marker: Option<Marker>,
+    /// True for atomic inline-level boxes.
+    pub inline_level: bool,
+    // Geometry.
+    pub content: Rect,
+    pub padding: Edges,
+    pub border: Edges,
+    pub margin: Edges,
+    pub first_baseline: Option<f32>,
+    pub last_baseline: Option<f32>,
+    intrinsic_cache: Option<(f32, f32)>,
+    /// Scroll overflow extent, for `content_height`.
+    pub fixed: bool,
+    /// Set by the parent's block layout: this box sits in normal block flow,
+    /// so its margins may collapse with its children's (CSS 2.1 §8.3.1).
+    in_block_flow: bool,
+    collapse_top: bool,
+    collapse_bottom: bool,
+    absorbed_top: Option<f32>,
+    absorbed_bottom: Option<f32>,
+}
+
+/// Collapse two adjoining margins.
+fn collapse_margins(a: f32, b: f32) -> f32 {
+    if a >= 0.0 && b >= 0.0 {
+        a.max(b)
+    } else if a < 0.0 && b < 0.0 {
+        a.min(b)
+    } else {
+        a + b
+    }
+}
+
+impl LayoutBox {
+    pub fn new(kind: BoxKind, node: Option<NodeId>, style: Arc<ComputedStyle>) -> LayoutBox {
+        LayoutBox {
+            kind,
+            node,
+            style,
+            children: Vec::new(),
+            ifc: None,
+            lines: Vec::new(),
+            marker: None,
+            inline_level: false,
+            content: Rect::default(),
+            padding: Edges::default(),
+            border: Edges::default(),
+            margin: Edges::default(),
+            first_baseline: None,
+            last_baseline: None,
+            intrinsic_cache: None,
+            fixed: false,
+            in_block_flow: false,
+            collapse_top: false,
+            collapse_bottom: false,
+            absorbed_top: None,
+            absorbed_bottom: None,
+        }
+    }
+
+    pub fn padding_box(&self) -> Rect {
+        self.content.expand(&self.padding)
+    }
+    pub fn border_box(&self) -> Rect {
+        self.padding_box().expand(&self.border)
+    }
+    pub fn margin_box(&self) -> Rect {
+        self.border_box().expand(&self.margin)
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.content.x += dx;
+        self.content.y += dy;
+        self.first_baseline = self.first_baseline.map(|b| b + dy);
+        self.last_baseline = self.last_baseline.map(|b| b + dy);
+        for l in &mut self.lines {
+            l.rect.x += dx;
+            l.rect.y += dy;
+            l.baseline += dy;
+            for f in &mut l.frags {
+                match f {
+                    Frag::Text { x, baseline, .. } => {
+                        *x += dx;
+                        *baseline += dy;
+                    }
+                    Frag::Span { rect, .. } => {
+                        rect.x += dx;
+                        rect.y += dy;
+                    }
+                }
+            }
+        }
+        for c in &mut self.children {
+            c.translate(dx, dy);
+        }
+    }
+
+    fn is_bfc_root(&self) -> bool {
+        let s = &self.style;
+        self.inline_level
+            || s.float != Float::None
+            || s.is_out_of_flow()
+            || s.overflow != Overflow::Visible
+            || matches!(self.kind, BoxKind::Flex | BoxKind::Grid | BoxKind::Table | BoxKind::TableCell { .. } | BoxKind::Caption)
+            || matches!(s.display, Display::InlineBlock | Display::Flex | Display::InlineFlex)
+    }
+
+    fn is_replaced(&self) -> bool {
+        matches!(self.kind, BoxKind::Image { .. } | BoxKind::Replaced)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floats
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Debug)]
+pub struct FloatCtx {
+    left: Vec<Rect>,
+    right: Vec<Rect>,
+}
+
+impl FloatCtx {
+    /// Available horizontal band `[l, r)` at `y..y+h` within `[x0, x1)`.
+    fn band(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+        let h = h.max(0.01);
+        let mut l = x0;
+        let mut r = x1;
+        for f in &self.left {
+            if f.y < y + h && f.bottom() > y && f.right() > l {
+                l = f.right();
+            }
+        }
+        for f in &self.right {
+            if f.y < y + h && f.bottom() > y && f.x < r {
+                r = f.x;
+            }
+        }
+        (l, r.max(l))
+    }
+
+    fn next_bottom_after(&self, y: f32) -> Option<f32> {
+        self.left
+            .iter()
+            .chain(self.right.iter())
+            .map(|f| f.bottom())
+            .filter(|b| *b > y)
+            .fold(None, |a: Option<f32>, b| Some(a.map_or(b, |a| a.min(b))))
+    }
+
+    fn clear_y(&self, y: f32) -> f32 {
+        self.left.iter().chain(self.right.iter()).map(|f| f.bottom()).fold(y, f32::max)
+    }
+
+    fn max_bottom(&self) -> Option<f32> {
+        self.left.iter().chain(self.right.iter()).map(|f| f.bottom()).reduce(f32::max)
+    }
+
+    /// Find a position for a float of outer size `w`x`h`, at or below `y`.
+    fn place(&mut self, left: bool, w: f32, h: f32, y: f32, x0: f32, x1: f32) -> (f32, f32) {
+        let mut y = y;
+        for _ in 0..200 {
+            let (l, r) = self.band(y, h, x0, x1);
+            if r - l >= w - 0.01 || (l <= x0 + 0.01 && r >= x1 - 0.01) {
+                let x = if left { l } else { r - w };
+                let rect = Rect::new(x, y, w, h);
+                if left {
+                    self.left.push(rect);
+                } else {
+                    self.right.push(rect);
+                }
+                return (x, y);
+            }
+            match self.next_bottom_after(y) {
+                Some(b) => y = b,
+                None => break,
+            }
+        }
+        let x = if left { x0 } else { x1 - w };
+        let rect = Rect::new(x, y, w, h);
+        if left {
+            self.left.push(rect);
+        } else {
+            self.right.push(rect);
+        }
+        (x, y)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout entry points
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WidthMode {
+    /// Fill the containing block (normal-flow blocks).
+    Fill,
+    /// Shrink-to-fit (floats, inline-blocks, absolutely positioned boxes).
+    Shrink,
+    /// Use this exact border-box width.
+    Exact(f32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AbsCb {
+    pub rect: Rect,
+    pub definite_h: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Constraint {
+    pub x: f32,
+    pub y: f32,
+    pub cb_w: f32,
+    pub cb_h: Option<f32>,
+    pub width: WidthMode,
+    /// Exact border-box height (stretched flex items, table cells).
+    pub height: Option<f32>,
+}
+
+fn sum_px(l: Len, base: f32) -> f32 {
+    l.resolve(base)
+}
+
+impl LayoutBox {
+    fn compute_edges(&mut self, cb_w: f32) {
+        let s = &self.style;
+        self.padding = Edges {
+            t: sum_px(s.padding[0], cb_w),
+            r: sum_px(s.padding[1], cb_w),
+            b: sum_px(s.padding[2], cb_w),
+            l: sum_px(s.padding[3], cb_w),
+        };
+        self.border = Edges { t: s.border_px(0), r: s.border_px(1), b: s.border_px(2), l: s.border_px(3) };
+        let m = |i: usize| s.margin[i].map_or(0.0, |l| l.resolve(cb_w));
+        self.margin = Edges { t: m(0), r: m(1), b: m(2), l: m(3) };
+        if matches!(self.kind, BoxKind::TableCell { .. } | BoxKind::TableRow) {
+            self.margin = Edges::default();
+        }
+    }
+
+    /// Convert a specified width/height to a content-box size.
+    fn content_size(&self, l: Len, base: f32, horizontal: bool) -> f32 {
+        let v = l.resolve(base);
+        if self.style.box_sizing_border {
+            let e = if horizontal { self.padding.h() + self.border.h() } else { self.padding.v() + self.border.v() };
+            (v - e).max(0.0)
+        } else {
+            v.max(0.0)
+        }
+    }
+
+    fn clamp_width(&self, w: f32, cb_w: f32) -> f32 {
+        let s = &self.style;
+        let mut w = w;
+        if let Some(mx) = s.max_width {
+            w = w.min(self.content_size(mx, cb_w, true));
+        }
+        w.max(self.content_size(s.min_width, cb_w, true))
+    }
+
+    fn clamp_height(&self, h: f32, cb_h: Option<f32>) -> f32 {
+        let s = &self.style;
+        let mut h = h;
+        if let Some(mx) = s.max_height {
+            if let Some(v) = mx.resolve_opt(cb_h) {
+                let v = if s.box_sizing_border { v - self.padding.v() - self.border.v() } else { v };
+                h = h.min(v.max(0.0));
+            }
+        }
+        if let Some(v) = s.min_height.resolve_opt(cb_h) {
+            let v = if s.box_sizing_border { v - self.padding.v() - self.border.v() } else { v };
+            h = h.max(v);
+        }
+        h
+    }
+
+    fn specified_height(&self, cb_h: Option<f32>) -> Option<f32> {
+        let h = self.style.height?;
+        let v = h.resolve_opt(cb_h)?;
+        Some(if self.style.box_sizing_border { (v - self.padding.v() - self.border.v()).max(0.0) } else { v.max(0.0) })
+    }
+
+    /// Intrinsic replaced size (content box), honouring specified sizes and aspect ratio.
+    fn replaced_size(&self, ctx: &LayoutCtx, cb_w: f32, cb_h: Option<f32>) -> (f32, f32) {
+        let natural = match &self.kind {
+            BoxKind::Image { url: Some(u) } => ctx.images.image_size(u),
+            _ => None,
+        };
+        let ratio = self.style.aspect_ratio.or(natural.map(|(w, h)| if h > 0.0 { w / h } else { 1.0 }));
+        let sw = self.style.width.filter(|l| !l.has_pct() || cb_w > 0.0).map(|l| self.content_size(l, cb_w, true));
+        let sh = self.specified_height(cb_h);
+        let (dw, dh) = match self.kind {
+            BoxKind::Replaced => (300.0, 150.0),
+            _ => (0.0, 0.0),
+        };
+        let (w, h) = match (sw, sh) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, ratio.map_or(natural.map_or(dh, |n| n.1), |r| if r > 0.0 { w / r } else { 0.0 })),
+            (None, Some(h)) => (ratio.map_or(natural.map_or(dw, |n| n.0), |r| h * r), h),
+            (None, None) => natural.unwrap_or((dw, dh)),
+        };
+        // max-width: 100% etc.
+        let cw = self.clamp_width(w, cb_w);
+        if cw != w && sh.is_none() {
+            let h2 = ratio.map_or(h, |r| if r > 0.0 { cw / r } else { h });
+            return (cw, self.clamp_height(h2, cb_h));
+        }
+        let ch = self.clamp_height(h, cb_h);
+        if ch != h && sw.is_none() {
+            let w2 = ratio.map_or(cw, |r| ch * r);
+            return (w2, ch);
+        }
+        (cw, ch)
+    }
+
+    /// Lay out this box. `c.x`/`c.y` are the top-left of its margin box.
+    pub fn layout(&mut self, ctx: &mut LayoutCtx, c: Constraint, floats: Option<&mut FloatCtx>, abs: AbsCb) {
+        self.compute_edges(c.cb_w);
+        self.lines.clear();
+        self.first_baseline = None;
+        self.last_baseline = None;
+        let s = self.style.clone();
+        let edges_h = self.padding.h() + self.border.h();
+
+        // --- Width -----------------------------------------------------
+        let content_w = if self.is_replaced() {
+            self.replaced_size(ctx, c.cb_w, c.cb_h).0
+        } else {
+            match c.width {
+                WidthMode::Exact(bw) => (bw - edges_h).max(0.0),
+                _ => match s.width {
+                    Some(w) if !(w.has_pct() && c.cb_w <= 0.0 && c.width == WidthMode::Shrink) => {
+                        self.clamp_width(self.content_size(w, c.cb_w, true), c.cb_w)
+                    }
+                    _ => {
+                        let avail = (c.cb_w - self.margin.h() - edges_h).max(0.0);
+                        let w = if c.width == WidthMode::Shrink || self.kind == BoxKind::Table {
+                            let (mn, mx) = self.intrinsic(ctx);
+                            let outer_extra = self.margin.h() + edges_h;
+                            let mn = (mn - outer_extra).max(0.0);
+                            let mx = (mx - outer_extra).max(0.0);
+                            if self.kind == BoxKind::Table && c.width != WidthMode::Shrink {
+                                mx.min(avail).max(mn)
+                            } else {
+                                mx.min(avail.max(mn))
+                            }
+                        } else {
+                            avail
+                        };
+                        self.clamp_width(w, c.cb_w)
+                    }
+                },
+            }
+        };
+
+        // Auto margins (centering) for normal-flow blocks with a definite width.
+        if c.width == WidthMode::Fill && !self.inline_level {
+            let free = c.cb_w - content_w - edges_h - self.margin.h();
+            let (ml_auto, mr_auto) = (s.margin[3].is_none(), s.margin[1].is_none());
+            if free > 0.0 {
+                match (ml_auto, mr_auto) {
+                    (true, true) => {
+                        self.margin.l = free / 2.0;
+                        self.margin.r = free / 2.0;
+                    }
+                    (true, false) => self.margin.l += free,
+                    _ => {}
+                }
+            } else if s.text_align == TextAlign::Center && false {
+                // no-op
+            }
+        }
+
+        self.content.x = c.x + self.margin.l + self.border.l + self.padding.l;
+        self.content.y = c.y + self.margin.t + self.border.t + self.padding.t;
+        self.content.w = content_w;
+
+        let collapse_ok = std::mem::take(&mut self.in_block_flow)
+            && !self.is_bfc_root()
+            && matches!(self.kind, BoxKind::Block | BoxKind::Anonymous)
+            && self.ifc.is_none();
+        self.collapse_top = collapse_ok && self.border.t == 0.0 && self.padding.t == 0.0;
+        self.collapse_bottom = collapse_ok
+            && self.border.b == 0.0
+            && self.padding.b == 0.0
+            && s.height.is_none()
+            && c.height.is_none()
+            && s.min_height.px <= 0.0
+            && s.min_height.pct <= 0.0;
+        self.absorbed_top = None;
+        self.absorbed_bottom = None;
+
+        // --- Children ----------------------------------------------------
+        let specified_h = if let Some(bh) = c.height {
+            Some((bh - self.padding.v() - self.border.v()).max(0.0))
+        } else if self.is_replaced() {
+            Some(self.replaced_size(ctx, c.cb_w, c.cb_h).1)
+        } else {
+            self.specified_height(c.cb_h).or_else(|| {
+                // aspect-ratio with a definite width
+                s.aspect_ratio.map(|r| if r > 0.0 { content_w / r } else { 0.0 })
+            })
+        };
+        let definite_h = specified_h.map(|h| self.clamp_height(h, c.cb_h));
+
+        let child_abs = if s.is_positioned() {
+            AbsCb { rect: self.padding_box_with_h(definite_h.unwrap_or(0.0)), definite_h: definite_h.is_some() }
+        } else {
+            abs
+        };
+
+        let mut own_floats = FloatCtx::default();
+        let bfc = self.is_bfc_root();
+        let floats: &mut FloatCtx = match floats {
+            Some(f) if !bfc => f,
+            _ => &mut own_floats,
+        };
+
+        let content_h = match self.kind {
+            BoxKind::Image { .. } | BoxKind::Replaced => 0.0,
+            BoxKind::Flex => self.layout_flex(ctx, definite_h, child_abs, c.cb_h),
+            BoxKind::Grid if s.grid_columns > 0 => self.layout_grid(ctx, child_abs),
+            BoxKind::Table => self.layout_table(ctx, child_abs),
+            BoxKind::TableRow => 0.0,
+            _ => {
+                if self.ifc.is_some() {
+                    self.layout_inline(ctx, floats, child_abs, definite_h)
+                } else {
+                    self.layout_block_children(ctx, floats, child_abs, definite_h)
+                }
+            }
+        };
+
+        let mut h = definite_h.unwrap_or(content_h);
+        if bfc && definite_h.is_none() {
+            if let Some(fb) = own_floats.max_bottom() {
+                h = h.max(fb - self.content.y);
+            }
+        }
+        h = self.clamp_height(h, c.cb_h);
+        if let Some(bh) = c.height {
+            h = (bh - self.padding.v() - self.border.v()).max(0.0);
+        }
+        self.content.h = h.max(0.0);
+
+        // Margins collapsed through from the first/last child.
+        if let Some(a) = self.absorbed_top.take() {
+            let m = collapse_margins(self.margin.t, a);
+            let d = m - self.margin.t;
+            self.margin.t = m;
+            self.translate(0.0, d);
+        }
+        if let Some(a) = self.absorbed_bottom.take() {
+            self.margin.b = collapse_margins(self.margin.b, a);
+        }
+
+        if self.first_baseline.is_none() {
+            for ch in &self.children {
+                if !ch.style.is_out_of_flow() && ch.style.float == Float::None {
+                    if let Some(b) = ch.first_baseline {
+                        self.first_baseline = Some(b);
+                        break;
+                    }
+                }
+            }
+        }
+        if self.last_baseline.is_none() {
+            self.last_baseline = self.children.iter().rev().find_map(|c| c.last_baseline).or(self.first_baseline);
+        }
+    }
+
+    fn padding_box_with_h(&self, h: f32) -> Rect {
+        Rect::new(
+            self.content.x - self.padding.l,
+            self.content.y - self.padding.t,
+            self.content.w + self.padding.h(),
+            h + self.padding.v(),
+        )
+    }
+
+    /// Lay out an absolutely positioned child against `abs`.
+    fn layout_abs(&mut self, ctx: &mut LayoutCtx, static_x: f32, static_y: f32, abs: AbsCb) {
+        let s = self.style.clone();
+        let cb = if s.position == Position::Fixed {
+            AbsCb { rect: Rect::new(0.0, 0.0, ctx.viewport.0, ctx.viewport.1), definite_h: true }
+        } else {
+            abs
+        };
+        self.fixed = s.position == Position::Fixed;
+        let cbw = cb.rect.w;
+        let cbh = if cb.definite_h { Some(cb.rect.h) } else { None };
+        let left = s.inset[3].map(|l| l.resolve(cbw));
+        let right = s.inset[1].map(|l| l.resolve(cbw));
+        let top = s.inset[0].and_then(|l| l.resolve_opt(cbh));
+        let bottom = s.inset[2].and_then(|l| l.resolve_opt(cbh));
+        let width = match (left, right, s.width) {
+            (Some(l), Some(r), None) => WidthMode::Exact({
+                self.compute_edges(cbw);
+                (cbw - l - r - self.margin.h()).max(0.0)
+            }),
+            _ => WidthMode::Shrink,
+        };
+        let height = match (top, bottom, s.height) {
+            (Some(t), Some(b), None) if cb.definite_h => {
+                self.compute_edges(cbw);
+                Some((cb.rect.h - t - b - self.margin.v()).max(0.0))
+            }
+            _ => None,
+        };
+        self.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cbw, cb_h: cbh, width, height }, None, cb);
+        let mb = self.margin_box();
+        let x = match (left, right) {
+            (Some(l), _) => cb.rect.x + l,
+            (None, Some(r)) => cb.rect.right() - r - mb.w,
+            _ => static_x,
+        };
+        let y = match (top, bottom) {
+            (Some(t), _) => cb.rect.y + t,
+            (None, Some(b)) if cb.definite_h => cb.rect.bottom() - b - mb.h,
+            _ => static_y,
+        };
+        self.translate(x - mb.x, y - mb.y);
+    }
+
+    fn apply_relative(&mut self, cb_w: f32) {
+        if self.style.position != Position::Relative && self.style.position != Position::Sticky {
+            return;
+        }
+        if self.style.position == Position::Sticky {
+            return;
+        }
+        let s = &self.style;
+        let dx = match (s.inset[3], s.inset[1]) {
+            (Some(l), _) => l.resolve(cb_w),
+            (None, Some(r)) => -r.resolve(cb_w),
+            _ => 0.0,
+        };
+        let dy = match (s.inset[0], s.inset[2]) {
+            (Some(t), _) => t.px,
+            (None, Some(b)) => -b.px,
+            _ => 0.0,
+        };
+        self.translate(dx, dy);
+    }
+
+    // -----------------------------------------------------------------
+    // Block formatting
+    // -----------------------------------------------------------------
+
+    fn layout_block_children(&mut self, ctx: &mut LayoutCtx, floats: &mut FloatCtx, abs: AbsCb, definite_h: Option<f32>) -> f32 {
+        let x0 = self.content.x;
+        let w = self.content.w;
+        let top = self.content.y;
+        let mut y = top;
+        let mut prev_margin: f32 = 0.0;
+        let mut first = true;
+        let mut children = std::mem::take(&mut self.children);
+        let row_gap = self.style.row_gap.resolve(w);
+        let grid_gap = self.kind == BoxKind::Grid;
+        for child in children.iter_mut() {
+            let cs = child.style.clone();
+            if cs.is_out_of_flow() {
+                child.layout_abs(ctx, x0, y + prev_margin.max(0.0), abs);
+                continue;
+            }
+            if cs.float != Float::None {
+                child.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: w, cb_h: definite_h, width: WidthMode::Shrink, height: None }, None, abs);
+                let mb = child.margin_box();
+                let fy = if cs.clear { floats.clear_y(y + prev_margin) } else { y + prev_margin.max(0.0) };
+                let (fx, fy) = floats.place(cs.float == Float::Left, mb.w, mb.h, fy, x0, x0 + w);
+                child.translate(fx - mb.x, fy - mb.y);
+                continue;
+            }
+            if cs.clear {
+                let cy = floats.clear_y(y + prev_margin);
+                if cy > y + prev_margin {
+                    y = cy;
+                    prev_margin = 0.0;
+                }
+            }
+            if grid_gap && !first {
+                y += row_gap;
+            }
+            child.compute_edges(w);
+            let mt = child.margin.t;
+            // The first child's top margin collapses through this box when
+            // nothing separates them.
+            let through_top = first && self.collapse_top && y == top && prev_margin == 0.0;
+            let collapsed = if through_top { mt } else { collapse_margins(prev_margin, mt) };
+            let child_y = if through_top { top - mt } else { y + collapsed - mt };
+            // BFC roots next to floats are narrowed to avoid them.
+            let (bx, bw) = if child.is_bfc_root() && (!floats.left.is_empty() || !floats.right.is_empty()) {
+                let (l, r) = floats.band(child_y + mt, 1.0, x0, x0 + w);
+                (l, r - l)
+            } else {
+                (x0, w)
+            };
+            child.in_block_flow = true;
+            child.layout(ctx, Constraint { x: bx, y: child_y, cb_w: bw, cb_h: definite_h, width: WidthMode::Fill, height: None }, Some(floats), abs);
+            // The child may have absorbed its own first child's margin.
+            let new_mt = child.margin.t;
+            let bb = child.border_box();
+            let empty = bb.h == 0.0 && child.lines.is_empty() && child.children.is_empty();
+            let collapsed = if through_top { new_mt } else { collapse_margins(prev_margin, new_mt) };
+            let want_top = if through_top && !empty { top } else { y + collapsed };
+            if (want_top - bb.y).abs() > 0.001 {
+                child.translate(0.0, want_top - bb.y);
+            }
+            if through_top && !empty {
+                self.absorbed_top = Some(new_mt);
+            }
+            let bb = child.border_box();
+            // Empty blocks let margins collapse through them.
+            if empty {
+                // `y` stays put; the collapsed margin remains pending.
+                prev_margin = collapsed.max(child.margin.b);
+            } else {
+                y = bb.bottom();
+                prev_margin = child.margin.b;
+            }
+            child.apply_relative(w);
+            first = false;
+        }
+        if self.collapse_bottom && !first {
+            // The last margin collapses through this box's bottom edge.
+            self.absorbed_bottom = Some(prev_margin);
+        } else {
+            y += prev_margin;
+        }
+        self.children = children;
+        (y - top).max(0.0)
+    }
+
+    // -----------------------------------------------------------------
+    // Inline formatting
+    // -----------------------------------------------------------------
+
+    fn layout_inline(&mut self, ctx: &mut LayoutCtx, floats: &mut FloatCtx, abs: AbsCb, definite_h: Option<f32>) -> f32 {
+        let ifc = self.ifc.take().unwrap();
+        let x0 = self.content.x;
+        let width = self.content.w;
+        let top = self.content.y;
+        let s = self.style.clone();
+        let wraps = s.white_space.wraps();
+
+        // Root inline strut.
+        let root_ts = &ifc.text_styles[0];
+        let (strut_a, strut_d) = half_leading(root_ts);
+
+        // Pre-layout atomic boxes to know their sizes.
+        let mut box_size: Vec<(f32, f32, f32)> = vec![(0.0, 0.0, 0.0); self.children.len()]; // (w, h, baseline-from-top)
+        for a in &ifc.atoms {
+            if let Atom::Box(ci) = a {
+                let child = &mut self.children[*ci as usize];
+                child.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: width, cb_h: definite_h, width: WidthMode::Shrink, height: None }, None, abs);
+                let mb = child.margin_box();
+                let base = if child.is_replaced() || child.style.overflow != Overflow::Visible {
+                    mb.h
+                } else {
+                    child.last_baseline.map(|b| b - mb.y).unwrap_or(mb.h)
+                };
+                box_size[*ci as usize] = (mb.w, mb.h, base);
+            }
+        }
+
+        let atom_w = |a: &Atom, ifc: &Ifc, box_size: &[(f32, f32, f32)]| -> f32 {
+            match a {
+                Atom::Word { width, .. } => *width,
+                Atom::Space { width } => *width,
+                Atom::SpanStart(i) => {
+                    let st = &ifc.spans[*i as usize].style;
+                    st.margin[3].map_or(0.0, |l| l.px) + st.border_px(3) + st.padding[3].px
+                }
+                Atom::SpanEnd(i) => {
+                    let st = &ifc.spans[*i as usize].style;
+                    st.margin[1].map_or(0.0, |l| l.px) + st.border_px(1) + st.padding[1].px
+                }
+                Atom::Box(ci) => box_size[*ci as usize].0,
+                _ => 0.0,
+            }
+        };
+
+        let n = ifc.atoms.len();
+        let mut float_done = vec![false; self.children.len()];
+        let mut y = top;
+        let mut i = 0;
+        let mut lines: Vec<LineBox> = Vec::new();
+        let mut first_line = true;
+        // Spans open at the start of the current line (for decoration continuation).
+        let mut open_spans: Vec<u32> = Vec::new();
+        let indent = s.text_indent.resolve(width);
+        let est_h = strut_a + strut_d;
+
+        while i < n {
+            // Skip leading collapsible spaces.
+            while i < n && matches!(ifc.atoms[i], Atom::Space { .. }) && s.white_space.collapses_spaces() {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let (mut l, mut r) = floats.band(y, est_h, x0, x0 + width);
+            let line_indent = if first_line { indent } else { 0.0 };
+            let mut avail = r - l - line_indent;
+
+            // Find the end of this line.
+            let mut j = i;
+            let mut w = 0.0;
+            let mut last_opp: Option<usize> = None;
+            let mut forced = false;
+            let mut has_content = false;
+            while j < n {
+                let a = &ifc.atoms[j];
+                match a {
+                    Atom::Break => {
+                        forced = true;
+                        break;
+                    }
+                    Atom::Float(ci) if float_done[*ci as usize] => {
+                        j += 1;
+                        continue;
+                    }
+                    Atom::Float(ci) => {
+                        float_done[*ci as usize] = true;
+                        let child = &mut self.children[*ci as usize];
+                        child.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: width, cb_h: definite_h, width: WidthMode::Shrink, height: None }, None, abs);
+                        let mb = child.margin_box();
+                        let left = child.style.float == Float::Left;
+                        let fy = if child.style.clear { floats.clear_y(y) } else { y };
+                        // Place on this line if it fits, otherwise below.
+                        let fy = if mb.w <= avail - w || !has_content { fy } else { fy + est_h };
+                        let (fx, fy) = floats.place(left, mb.w, mb.h, fy, x0, x0 + width);
+                        child.translate(fx - mb.x, fy - mb.y);
+                        let band = floats.band(y, est_h, x0, x0 + width);
+                        l = band.0;
+                        r = band.1;
+                        avail = r - l - line_indent;
+                        j += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let is_opp = wraps
+                    && j > i
+                    && (matches!(ifc.atoms[j - 1], Atom::Space { .. })
+                        || matches!(a, Atom::Word { break_before: true, .. })
+                        || (matches!(a, Atom::Box(_)) && matches!(ifc.atoms[j - 1], Atom::Box(_)) && false));
+                if is_opp && has_content {
+                    last_opp = Some(j);
+                }
+                let aw = atom_w(a, &ifc, &box_size);
+                let is_space = matches!(a, Atom::Space { .. });
+                if !is_space && w + aw > avail + 0.01 && has_content && wraps {
+                    if let Some(p) = last_opp {
+                        j = p;
+                        break;
+                    }
+                    // No break opportunity: if the line is empty of floats-shrunk space, try moving below floats.
+                }
+                w += aw;
+                if matches!(a, Atom::Word { .. } | Atom::Box(_)) {
+                    has_content = true;
+                }
+                j += 1;
+            }
+            if !has_content && !forced && j >= n {
+                // Only spans/floats remain.
+            }
+            // If nothing fits next to floats, move down and retry.
+            // Trailing spaces hang, so they never count against the band.
+            if has_content && w > avail + 0.01 && (l > x0 + 0.01 || r < x0 + width - 0.01) {
+                let mut seg_end = j;
+                while seg_end > i && matches!(ifc.atoms[seg_end - 1], Atom::Space { .. }) {
+                    seg_end -= 1;
+                }
+                let segment_w: f32 = ifc.atoms[i..seg_end].iter().map(|a| atom_w(a, &ifc, &box_size)).sum();
+                if segment_w > avail + 0.01 {
+                    if let Some(nb) = floats.next_bottom_after(y) {
+                        y = nb;
+                        continue;
+                    }
+                }
+            }
+            let end = j;
+            let next = if forced { j + 1 } else { j };
+
+            // Trailing spaces hang.
+            let mut content_end = end;
+            while content_end > i && matches!(ifc.atoms[content_end - 1], Atom::Space { .. }) && s.white_space.collapses_spaces() {
+                content_end -= 1;
+            }
+            let mut content_w = 0.0;
+            let mut n_spaces = 0;
+            for a in &ifc.atoms[i..content_end] {
+                content_w += atom_w(a, &ifc, &box_size);
+                if matches!(a, Atom::Space { .. }) {
+                    n_spaces += 1;
+                }
+            }
+            let free = (avail - content_w).max(0.0);
+            let last_line = next >= n || forced;
+            let align = match (s.text_align, s.rtl) {
+                (TextAlign::Start, false) | (TextAlign::End, true) => TextAlign::Left,
+                (TextAlign::Start, true) | (TextAlign::End, false) => TextAlign::Right,
+                (a, _) => a,
+            };
+            let (offset, extra_space) = match align {
+                TextAlign::Start | TextAlign::End | TextAlign::Left => (0.0, 0.0),
+                TextAlign::Right => (free, 0.0),
+                TextAlign::Center => (free / 2.0, 0.0),
+                TextAlign::Justify => {
+                    if !last_line && n_spaces > 0 {
+                        (0.0, free / n_spaces as f32)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
+            };
+
+            // Place atoms horizontally and collect vertical metrics.
+            let mut x = l + line_indent + offset;
+            let mut max_a = strut_a;
+            let mut max_d = strut_d;
+            let mut placed: Vec<Placed> = Vec::new();
+            let mut span_starts: Vec<(u32, f32, bool)> = open_spans.iter().map(|s| (*s, x, false)).collect();
+            let mut span_rects: Vec<(u32, f32, f32, bool, bool)> = Vec::new();
+            let mut top_aligned: Vec<usize> = Vec::new();
+            for k in i..content_end {
+                let a = &ifc.atoms[k];
+                let aw = atom_w(a, &ifc, &box_size);
+                match a {
+                    Atom::Word { ts, .. } => {
+                        let tsd = &ifc.text_styles[*ts as usize];
+                        let (aa, dd) = half_leading(tsd);
+                        let shift = match tsd.style.vertical_align {
+                            VerticalAlign::Sub => tsd.style.font_size * 0.3,
+                            VerticalAlign::Super => -tsd.style.font_size * 0.45,
+                            _ => 0.0,
+                        };
+                        max_a = max_a.max(aa - shift);
+                        max_d = max_d.max(dd + shift);
+                        placed.push(Placed { kind: 0, idx: k, x, w: aw, a: aa, d: dd, shift });
+                        x += aw;
+                    }
+                    Atom::Space { .. } => {
+                        x += aw + extra_space;
+                    }
+                    Atom::SpanStart(si) => {
+                        let st = &ifc.spans[*si as usize].style;
+                        let ml = st.margin[3].map_or(0.0, |l| l.px);
+                        span_starts.push((*si, x + ml, true));
+                        x += aw;
+                        // Include the span's own strut.
+                        let tsd = &ifc.text_styles[ifc.spans[*si as usize].ts as usize];
+                        let (aa, dd) = half_leading(tsd);
+                        if st.line_height != LineHeight::Normal || true {
+                            max_a = max_a.max(aa.min(tsd.metrics.ascent + 1000.0));
+                            max_d = max_d.max(dd);
+                        }
+                    }
+                    Atom::SpanEnd(si) => {
+                        let st = &ifc.spans[*si as usize].style;
+                        let mr = st.margin[1].map_or(0.0, |l| l.px);
+                        if let Some(pos) = span_starts.iter().rposition(|(s, _, _)| s == si) {
+                            let (sid, sx, first) = span_starts.remove(pos);
+                            span_rects.push((sid, sx, x + aw - mr, first, true));
+                        }
+                        x += aw;
+                    }
+                    Atom::Box(ci) => {
+                        let (bw, bh, base) = box_size[*ci as usize];
+                        let child = &self.children[*ci as usize];
+                        let (aa, dd) = match child.style.vertical_align {
+                            VerticalAlign::Middle => {
+                                let xh = s.font_size * 0.25;
+                                (bh / 2.0 + xh, bh / 2.0 - xh)
+                            }
+                            VerticalAlign::Top | VerticalAlign::Bottom | VerticalAlign::TextTop | VerticalAlign::TextBottom => {
+                                top_aligned.push(placed.len());
+                                (0.0, 0.0)
+                            }
+                            _ => (base, bh - base),
+                        };
+                        max_a = max_a.max(aa);
+                        max_d = max_d.max(dd);
+                        placed.push(Placed { kind: 1, idx: *ci as usize, x, w: bw, a: aa, d: dd, shift: 0.0 });
+                        x += aw;
+                    }
+                    Atom::Abs(ci) => {
+                        placed.push(Placed { kind: 2, idx: *ci as usize, x, w: 0.0, a: 0.0, d: 0.0, shift: 0.0 });
+                    }
+                    _ => {}
+                }
+            }
+            // Bidi: mirror runs of right-to-left items within the line.
+            reorder_bidi(&mut placed, &ifc, s.rtl, l + line_indent + offset, x);
+            // Spans still open at the end of the line continue on the next.
+            for (sid, sx, first) in &span_starts {
+                span_rects.push((*sid, *sx, x, *first, false));
+            }
+            open_spans = span_starts.iter().map(|(s, _, _)| *s).collect();
+            // Also handle spans closed by atoms after content_end (trailing).
+            for k in content_end..end {
+                if let Atom::SpanEnd(si) = ifc.atoms[k] {
+                    if let Some(pos) = open_spans.iter().rposition(|s| *s == si) {
+                        open_spans.remove(pos);
+                        if let Some(r) = span_rects.iter_mut().rev().find(|r| r.0 == si) {
+                            r.4 = true;
+                        }
+                    }
+                }
+                if let Atom::SpanStart(si) = ifc.atoms[k] {
+                    open_spans.push(si);
+                }
+            }
+            let mut line_h = max_a + max_d;
+            for &pi in &top_aligned {
+                let p = &placed[pi];
+                let (_, bh, _) = box_size[p.idx];
+                line_h = line_h.max(bh);
+            }
+            // An empty line (only spans/floats) collapses unless forced.
+            // Lines holding only out-of-flow items are treated as zero-height
+            // (CSS 2.1 §9.4.2).
+            let only_ws = placed.iter().all(|p| p.kind == 2);
+            let spans_matter = span_rects.iter().any(|r| {
+                let st = &ifc.spans[r.0 as usize].style;
+                (0..4).any(|i| st.border_px(i) > 0.0 || st.padding[i].px > 0.0) || [1, 3].iter().any(|&i| st.margin[i].map_or(false, |m| m.px != 0.0))
+            });
+            if only_ws && !forced && !spans_matter {
+                line_h = 0.0;
+            }
+            let baseline = y + max_a;
+            let mut frags = Vec::new();
+            for (sid, sx, ex, first, last) in &span_rects {
+                let sp = &ifc.spans[*sid as usize];
+                let tsd = &ifc.text_styles[sp.ts as usize];
+                let st = &sp.style;
+                let top_y = baseline - tsd.metrics.ascent - st.padding[0].px - st.border_px(0);
+                let bot_y = baseline + tsd.metrics.descent + st.padding[2].px + st.border_px(2);
+                frags.push(Frag::Span { rect: Rect::new(*sx, top_y, (ex - sx).max(0.0), bot_y - top_y), span: *sid, first: *first, last: *last });
+            }
+            for p in &placed {
+                match p.kind {
+                    0 => {
+                        if let Atom::Word { glyphs, ts, node, width, .. } = &ifc.atoms[p.idx] {
+                            frags.push(Frag::Text { x: p.x, baseline: baseline + p.shift, w: *width, glyphs: glyphs.clone(), ts: *ts, node: *node });
+                        }
+                    }
+                    1 => {
+                        let child = &mut self.children[p.idx];
+                        let mb = child.margin_box();
+                        let ty = match child.style.vertical_align {
+                            VerticalAlign::Top | VerticalAlign::TextTop => y,
+                            VerticalAlign::Bottom | VerticalAlign::TextBottom => y + line_h - mb.h,
+                            _ => baseline - p.a,
+                        };
+                        child.translate(p.x - mb.x, ty - mb.y);
+                    }
+                    _ => {
+                        let child = &mut self.children[p.idx];
+                        child.layout_abs(ctx, p.x, y, abs);
+                    }
+                }
+            }
+            // Absolutely positioned atoms past the content end.
+            for k in content_end..end {
+                if let Atom::Abs(ci) = ifc.atoms[k] {
+                    self.children[ci as usize].layout_abs(ctx, x, y, abs);
+                }
+            }
+            if line_h > 0.0 || forced {
+                if self.first_baseline.is_none() && !only_ws {
+                    self.first_baseline = Some(baseline);
+                }
+                if !only_ws {
+                    self.last_baseline = Some(baseline);
+                }
+                lines.push(LineBox { rect: Rect::new(l, y, r - l, line_h), baseline, frags });
+                y += line_h;
+            }
+            first_line = false;
+            let prev_i = i;
+            i = next;
+            if i <= prev_i {
+                i = prev_i + 1; // always make progress
+            }
+        }
+        // Relative positioning for atomic children.
+        for a in &ifc.atoms {
+            if let Atom::Box(ci) = a {
+                self.children[*ci as usize].apply_relative(width);
+            }
+        }
+        self.lines = lines;
+        self.ifc = Some(ifc);
+        if self.first_baseline.is_none() && self.lines.is_empty() {
+            // Abs/float-only content.
+        }
+        y - top
+    }
+
+    // -----------------------------------------------------------------
+    // Flexbox
+    // -----------------------------------------------------------------
+
+    fn layout_flex(&mut self, ctx: &mut LayoutCtx, definite_h: Option<f32>, abs: AbsCb, cb_h: Option<f32>) -> f32 {
+        let s = self.style.clone();
+        let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+        let cw = self.content.w;
+        let x0 = self.content.x;
+        let y0 = self.content.y;
+        let col_gap = s.column_gap.resolve(cw);
+        let row_gap = s.row_gap.resolve(cw);
+        let mut children = std::mem::take(&mut self.children);
+
+        let mut order: Vec<usize> = (0..children.len()).filter(|&i| !children[i].style.is_out_of_flow()).collect();
+        order.sort_by_key(|&i| children[i].style.order);
+        for i in 0..children.len() {
+            if children[i].style.is_out_of_flow() {
+                children[i].layout_abs(ctx, x0, y0, abs);
+            }
+        }
+
+        let content_h;
+        if row {
+            // Hypothetical main sizes (outer, border-box + margins).
+            struct Item {
+                idx: usize,
+                base: f32,  // content-box main size
+                extra: f32, // padding+border+margin (main)
+                min: f32,
+                max: f32,
+                grow: f32,
+                shrink: f32,
+                auto_margins: u32,
+            }
+            let mut items: Vec<Item> = Vec::new();
+            for &i in &order {
+                let ch = &mut children[i];
+                ch.compute_edges(cw);
+                let cs = ch.style.clone();
+                let extra = ch.padding.h() + ch.border.h() + ch.margin.h();
+                let base = match cs.flex_basis.filter(|b| !(b.has_pct() && cw <= 0.0)) {
+                    Some(b) => ch.content_size(b, cw, true),
+                    None => match cs.width {
+                        Some(w) => ch.content_size(w, cw, true),
+                        None => {
+                            if ch.is_replaced() {
+                                ch.replaced_size(ctx, cw, definite_h).0
+                            } else {
+                                (ch.intrinsic(ctx).1 - extra).max(0.0)
+                            }
+                        }
+                    },
+                };
+                let min_auto = if cs.overflow != Overflow::Visible {
+                    0.0
+                } else if ch.is_replaced() {
+                    0.0
+                } else if let Some(w) = cs.width {
+                    ch.content_size(w, cw, true).min((ch.intrinsic(ctx).0 - extra).max(0.0))
+                } else {
+                    (ch.intrinsic(ctx).0 - extra).max(0.0)
+                };
+                let min = if cs.min_width != Len::ZERO { ch.content_size(cs.min_width, cw, true) } else { min_auto };
+                let max = cs.max_width.map_or(f32::INFINITY, |m| ch.content_size(m, cw, true));
+                let auto_margins = cs.margin[1].is_none() as u32 + cs.margin[3].is_none() as u32;
+                items.push(Item { idx: i, base, extra, min, max: max.max(min), grow: cs.flex_grow, shrink: cs.flex_shrink, auto_margins });
+            }
+            // Break into lines.
+            let mut lines: Vec<Vec<usize>> = Vec::new();
+            let mut cur: Vec<usize> = Vec::new();
+            let mut used = 0.0;
+            for (k, it) in items.iter().enumerate() {
+                let outer = it.base.clamp(it.min, it.max) + it.extra;
+                if s.flex_wrap && !cur.is_empty() && used + col_gap + outer > cw + 0.01 {
+                    lines.push(std::mem::take(&mut cur));
+                    used = 0.0;
+                }
+                if !cur.is_empty() {
+                    used += col_gap;
+                }
+                used += outer;
+                cur.push(k);
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+            let mut y = y0;
+            let n_lines = lines.len();
+            let mut line_results: Vec<(f32, f32)> = Vec::new(); // (y, cross)
+            for line in &lines {
+                // Resolve flexible lengths.
+                let mut sizes: Vec<f32> = line.iter().map(|&k| items[k].base.clamp(items[k].min, items[k].max)).collect();
+                let gaps = col_gap * (line.len().saturating_sub(1)) as f32;
+                let mut frozen = vec![false; line.len()];
+                for _ in 0..4 {
+                    let total: f32 = line.iter().enumerate().map(|(n, &k)| sizes[n] + items[k].extra).sum::<f32>() + gaps;
+                    let free = cw - total;
+                    if free.abs() < 0.01 {
+                        break;
+                    }
+                    let mut changed = false;
+                    if free > 0.0 {
+                        let sum_g: f32 = line.iter().enumerate().filter(|(n, _)| !frozen[*n]).map(|(_, &k)| items[k].grow).sum();
+                        if sum_g <= 0.0 {
+                            break;
+                        }
+                        let share = if sum_g < 1.0 { free * sum_g } else { free };
+                        for (n, &k) in line.iter().enumerate() {
+                            if frozen[n] || items[k].grow <= 0.0 {
+                                continue;
+                            }
+                            let ns = sizes[n] + share * items[k].grow / sum_g;
+                            let cl = ns.clamp(items[k].min, items[k].max);
+                            if cl != ns {
+                                frozen[n] = true;
+                            }
+                            sizes[n] = cl;
+                            changed = true;
+                        }
+                    } else {
+                        let sum_s: f32 = line.iter().enumerate().filter(|(n, _)| !frozen[*n]).map(|(n, &k)| items[k].shrink * sizes[n].max(1.0)).sum();
+                        if sum_s <= 0.0 {
+                            break;
+                        }
+                        for (n, &k) in line.iter().enumerate() {
+                            if frozen[n] || items[k].shrink <= 0.0 {
+                                continue;
+                            }
+                            let ns = sizes[n] + free * items[k].shrink * sizes[n].max(1.0) / sum_s;
+                            let cl = ns.clamp(items[k].min, items[k].max);
+                            if cl != ns {
+                                frozen[n] = true;
+                            }
+                            sizes[n] = cl;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                // Lay out items at their final widths.
+                let mut cross: f32 = 0.0;
+                for (n, &k) in line.iter().enumerate() {
+                    let it = &items[k];
+                    let ch = &mut children[it.idx];
+                    let bw = sizes[n] + ch.padding.h() + ch.border.h();
+                    ch.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cw, cb_h: definite_h, width: WidthMode::Exact(bw), height: None }, None, abs);
+                    cross = cross.max(ch.margin_box().h);
+                }
+                if n_lines == 1 {
+                    match definite_h {
+                        Some(h) => cross = h,
+                        // min/max-height bound the line before items are aligned.
+                        None => cross = self.clamp_height(cross, cb_h),
+                    }
+                }
+                // Main-axis placement.
+                let used: f32 = line.iter().enumerate().map(|(n, &k)| sizes[n] + items[k].extra).sum::<f32>() + gaps;
+                let free = cw - used;
+                let n_auto: u32 = line.iter().map(|&k| items[k].auto_margins).sum();
+                let (mut start, between) = if n_auto > 0 && free > 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    let free = free.max(if matches!(s.justify_content, Align::Start | Align::SpaceBetween) { free } else { free });
+                    let cnt = line.len() as f32;
+                    match s.justify_content {
+                        Align::End => (free, 0.0),
+                        Align::Center => (free / 2.0, 0.0),
+                        Align::SpaceBetween if cnt > 1.0 && free > 0.0 => (0.0, free / (cnt - 1.0)),
+                        Align::SpaceAround if free > 0.0 => (free / cnt / 2.0, free / cnt),
+                        Align::SpaceEvenly if free > 0.0 => (free / (cnt + 1.0), free / (cnt + 1.0)),
+                        _ => (0.0, 0.0),
+                    }
+                };
+                let auto_share = if n_auto > 0 && free > 0.0 { free / n_auto as f32 } else { 0.0 };
+                if reverse {
+                    start = cw - start;
+                }
+                let mut x = start;
+                for &k in line.iter() {
+                    let it = &items[k];
+                    let ch = &mut children[it.idx];
+                    let cs = ch.style.clone();
+                    let ml_auto = if cs.margin[3].is_none() { auto_share } else { 0.0 };
+                    let mr_auto = if cs.margin[1].is_none() { auto_share } else { 0.0 };
+                    let mb = ch.margin_box();
+                    let align = if cs.align_self == Align::Auto { s.align_items } else { cs.align_self };
+                    // Stretch
+                    if align == Align::Stretch && cs.height.is_none() && cs.margin[0].is_some() && cs.margin[2].is_some() {
+                        let target = cross - ch.margin.v();
+                        if target > ch.border_box().h + 0.01 {
+                            let bw = ch.border_box().w;
+                            ch.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cw, cb_h: Some(target), width: WidthMode::Exact(bw), height: Some(target) }, None, abs);
+                        }
+                    }
+                    let mb2 = ch.margin_box();
+                    let cy = match align {
+                        Align::End => cross - mb2.h,
+                        Align::Center => (cross - mb2.h) / 2.0,
+                        _ => 0.0,
+                    };
+                    let cy = if cs.margin[0].is_none() && cs.margin[2].is_none() {
+                        (cross - mb2.h) / 2.0
+                    } else if cs.margin[0].is_none() {
+                        cross - mb2.h
+                    } else {
+                        cy
+                    };
+                    let _ = mb;
+                    let item_x = if reverse { x - mr_auto - mb2.w } else { x + ml_auto };
+                    ch.translate(x0 + item_x - mb2.x, y + cy - mb2.y);
+                    ch.apply_relative(cw);
+                    let adv = ml_auto + mb2.w + mr_auto + col_gap + between;
+                    if reverse {
+                        x -= adv;
+                    } else {
+                        x += adv;
+                    }
+                }
+                line_results.push((y, cross));
+                y += cross + row_gap;
+            }
+            if n_lines > 0 {
+                y -= row_gap;
+            }
+            content_h = y - y0;
+            if let Some(first) = order.first() {
+                self.first_baseline = children[*first].first_baseline;
+            }
+        } else {
+            // Column direction.
+            let mut y = 0.0;
+            let mut placed: Vec<(usize, f32)> = Vec::new();
+            for &i in &order {
+                let ch = &mut children[i];
+                ch.compute_edges(cw);
+                let cs = ch.style.clone();
+                let align = if cs.align_self == Align::Auto { s.align_items } else { cs.align_self };
+                let width = if align == Align::Stretch && cs.width.is_none() && cs.margin[1].is_some() && cs.margin[3].is_some() {
+                    WidthMode::Fill
+                } else {
+                    WidthMode::Shrink
+                };
+                let height = cs.flex_basis.and_then(|b| b.resolve_opt(definite_h)).filter(|_| cs.height.is_none() || true).filter(|b| *b > 0.0);
+                ch.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cw, cb_h: definite_h, width, height: height.map(|h| h + 0.0) }, None, abs);
+                placed.push((i, y));
+                y += ch.margin_box().h + row_gap;
+            }
+            if !placed.is_empty() {
+                y -= row_gap;
+            }
+            let total = y;
+            // Grow / shrink with a definite height.
+            if let Some(h) = definite_h {
+                let free = h - total;
+                let sum_g: f32 = order.iter().map(|&i| children[i].style.flex_grow).sum();
+                if free > 0.0 && sum_g > 0.0 {
+                    let mut acc = 0.0;
+                    for (i, py) in placed.iter_mut() {
+                        *py += acc;
+                        let g = children[*i].style.flex_grow;
+                        if g > 0.0 {
+                            let add = free * g / sum_g;
+                            let ch = &mut children[*i];
+                            let bb = ch.border_box();
+                            let bw = bb.w;
+                            ch.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: cw, cb_h: definite_h, width: WidthMode::Exact(bw), height: Some(bb.h + add) }, None, abs);
+                            acc += add;
+                        }
+                    }
+                    y = h;
+                }
+            }
+            let used = placed.last().map_or(0.0, |(i, py)| py + children[*i].margin_box().h);
+            let free = definite_h.map_or(0.0, |h| h - used);
+            let cnt = placed.len() as f32;
+            let (start, between) = if free > 0.0 {
+                match s.justify_content {
+                    Align::End => (free, 0.0),
+                    Align::Center => (free / 2.0, 0.0),
+                    Align::SpaceBetween if cnt > 1.0 => (0.0, free / (cnt - 1.0)),
+                    Align::SpaceAround => (free / cnt / 2.0, free / cnt),
+                    Align::SpaceEvenly => (free / (cnt + 1.0), free / (cnt + 1.0)),
+                    _ => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let total_h = definite_h.unwrap_or(used);
+            for (n, (i, py)) in placed.iter().enumerate() {
+                let ch = &mut children[*i];
+                let cs = ch.style.clone();
+                let mb = ch.margin_box();
+                let align = if cs.align_self == Align::Auto { s.align_items } else { cs.align_self };
+                let cx = if cs.margin[1].is_none() && cs.margin[3].is_none() {
+                    (cw - mb.w) / 2.0
+                } else if cs.margin[3].is_none() {
+                    cw - mb.w
+                } else {
+                    match align {
+                        Align::End => cw - mb.w,
+                        Align::Center => (cw - mb.w) / 2.0,
+                        _ => 0.0,
+                    }
+                };
+                let iy = if reverse { total_h - (py + start + between * n as f32) - mb.h } else { py + start + between * n as f32 };
+                ch.translate(x0 + cx - mb.x, y0 + iy - mb.y);
+                ch.apply_relative(cw);
+            }
+            content_h = y.max(used);
+            if let Some((i, _)) = placed.first() {
+                self.first_baseline = children[*i].first_baseline;
+            }
+        }
+        self.children = children;
+        content_h
+    }
+
+    // -----------------------------------------------------------------
+    // Grid (equal tracks, auto placement)
+    // -----------------------------------------------------------------
+
+    fn layout_grid(&mut self, ctx: &mut LayoutCtx, abs: AbsCb) -> f32 {
+        let s = self.style.clone();
+        let cols = s.grid_columns.max(1);
+        let cw = self.content.w;
+        let col_gap = s.column_gap.resolve(cw);
+        let row_gap = s.row_gap.resolve(cw);
+        let track = ((cw - col_gap * (cols as f32 - 1.0)) / cols as f32).max(0.0);
+        let x0 = self.content.x;
+        let y0 = self.content.y;
+        let mut children = std::mem::take(&mut self.children);
+        let mut y = y0;
+        let mut col = 0;
+        let mut row_h: f32 = 0.0;
+        let mut row_items: Vec<usize> = Vec::new();
+        let flow: Vec<usize> = (0..children.len()).filter(|&i| !children[i].style.is_out_of_flow()).collect();
+        for i in 0..children.len() {
+            if children[i].style.is_out_of_flow() {
+                children[i].layout_abs(ctx, x0, y0, abs);
+            }
+        }
+        let finish_row = |children: &mut Vec<LayoutBox>, items: &mut Vec<usize>, row_h: f32, ctx: &mut LayoutCtx| {
+            for &k in items.iter() {
+                let ch = &mut children[k];
+                if ch.style.height.is_none() && matches!(s.align_items, Align::Stretch) {
+                    let bb = ch.border_box();
+                    let target = row_h - ch.margin.v();
+                    if target > bb.h + 0.01 {
+                        let mb = ch.margin_box();
+                        ch.layout(ctx, Constraint { x: mb.x, y: mb.y, cb_w: track, cb_h: None, width: WidthMode::Exact(bb.w), height: Some(target) }, None, abs);
+                    }
+                }
+            }
+            items.clear();
+        };
+        for i in flow {
+            let x = x0 + col as f32 * (track + col_gap);
+            children[i].layout(ctx, Constraint { x, y, cb_w: track, cb_h: None, width: WidthMode::Fill, height: None }, None, abs);
+            row_h = row_h.max(children[i].margin_box().h);
+            row_items.push(i);
+            col += 1;
+            if col == cols {
+                finish_row(&mut children, &mut row_items, row_h, ctx);
+                col = 0;
+                y += row_h + row_gap;
+                row_h = 0.0;
+            }
+        }
+        if col > 0 {
+            finish_row(&mut children, &mut row_items, row_h, ctx);
+            y += row_h;
+        } else if y > y0 {
+            y -= row_gap;
+        }
+        self.children = children;
+        y - y0
+    }
+
+    // -----------------------------------------------------------------
+    // Tables
+    // -----------------------------------------------------------------
+
+    fn layout_table(&mut self, ctx: &mut LayoutCtx, abs: AbsCb) -> f32 {
+        let s = self.style.clone();
+        let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
+        let tw = self.content.w;
+        let x0 = self.content.x;
+        let y0 = self.content.y;
+        let mut children = std::mem::take(&mut self.children);
+
+        // Build the cell grid.
+        let mut grid: Vec<Vec<Option<(usize, usize)>>> = Vec::new(); // [row][col] -> (row child, cell child)
+        let mut cells: Vec<(usize, usize, usize, usize, u32, u32)> = Vec::new(); // (row idx, cell idx, r, c, colspan, rowspan)
+        let row_ids: Vec<usize> = (0..children.len()).filter(|&i| children[i].kind == BoxKind::TableRow).collect();
+        for (r, &ri) in row_ids.iter().enumerate() {
+            if grid.len() <= r {
+                grid.push(Vec::new());
+            }
+            let mut c = 0;
+            for (ci, cell) in children[ri].children.iter().enumerate() {
+                let (cs, rs) = match cell.kind {
+                    BoxKind::TableCell { colspan, rowspan } => (colspan.clamp(1, 1000), rowspan.clamp(1, 1000)),
+                    _ => (1, 1),
+                };
+                while grid[r].get(c).map_or(false, |x| x.is_some()) {
+                    c += 1;
+                }
+                for dr in 0..rs as usize {
+                    let rr = r + dr;
+                    if rr >= row_ids.len() {
+                        break;
+                    }
+                    while grid.len() <= rr {
+                        grid.push(Vec::new());
+                    }
+                    for dc in 0..cs as usize {
+                        let cc = c + dc;
+                        if grid[rr].len() <= cc {
+                            grid[rr].resize(cc + 1, None);
+                        }
+                        grid[rr][cc] = Some((ri, ci));
+                    }
+                }
+                cells.push((ri, ci, r, c, cs, rs));
+                c += cs as usize;
+            }
+        }
+        let ncols = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+        let nrows = row_ids.len();
+
+        // Column min/max widths.
+        let mut cmin = vec![0.0f32; ncols];
+        let mut cmax = vec![0.0f32; ncols];
+        let mut cfixed: Vec<Option<f32>> = vec![None; ncols];
+        let mut multi: Vec<(usize, usize, f32, f32)> = Vec::new();
+        for &(ri, ci, _r, c, cs, _) in &cells {
+            let cell = &mut children[ri].children[ci];
+            let (mn, mx) = cell.intrinsic(ctx);
+            let fixed = cell.style.width.filter(|w| !w.has_pct()).map(|w| {
+                cell.compute_edges(tw);
+                cell.content_size(w, tw, true) + cell.padding.h() + cell.border.h()
+            });
+            let pct = cell.style.width.filter(|w| w.has_pct()).map(|w| w.resolve(tw));
+            let (mn, mx) = match fixed.or(pct) {
+                Some(f) => (mn.max(f.min(mn.max(f))), f.max(mn)),
+                None => (mn, mx),
+            };
+            if cs == 1 && c < ncols {
+                cmin[c] = cmin[c].max(mn);
+                cmax[c] = cmax[c].max(mx);
+                if let Some(f) = fixed.or(pct) {
+                    cfixed[c] = Some(cfixed[c].map_or(f, |x: f32| x.max(f)));
+                }
+            } else {
+                multi.push((c, cs as usize, mn, mx));
+            }
+        }
+        for (c, span, mn, mx) in multi {
+            let end = (c + span).min(ncols);
+            if end <= c {
+                continue;
+            }
+            let gaps = spacing * (end - c - 1) as f32;
+            let cur_min: f32 = cmin[c..end].iter().sum::<f32>() + gaps;
+            let cur_max: f32 = cmax[c..end].iter().sum::<f32>() + gaps;
+            let n = (end - c) as f32;
+            if mn > cur_min {
+                for k in c..end {
+                    cmin[k] += (mn - cur_min) / n;
+                }
+            }
+            if mx > cur_max {
+                for k in c..end {
+                    cmax[k] += (mx - cur_max) / n;
+                }
+            }
+        }
+        for k in 0..ncols {
+            cmax[k] = cmax[k].max(cmin[k]);
+        }
+        let spacing_total = spacing * (ncols as f32 + 1.0);
+        let sum_min: f32 = cmin.iter().sum();
+        let sum_max: f32 = cmax.iter().sum();
+        let avail = (tw - spacing_total).max(0.0);
+        let mut widths = vec![0.0f32; ncols];
+        if sum_max <= avail {
+            let auto_width = s.width.is_none();
+            let extra = if auto_width { 0.0 } else { avail - sum_max };
+            // Distribute extra to non-fixed columns first.
+            let flex_cols: Vec<usize> = (0..ncols).filter(|&k| cfixed[k].is_none()).collect();
+            let flex_sum: f32 = flex_cols.iter().map(|&k| cmax[k]).sum();
+            for k in 0..ncols {
+                widths[k] = cmax[k];
+            }
+            if extra > 0.0 {
+                if !flex_cols.is_empty() {
+                    for &k in &flex_cols {
+                        widths[k] += if flex_sum > 0.0 { extra * cmax[k] / flex_sum } else { extra / flex_cols.len() as f32 };
+                    }
+                } else if sum_max > 0.0 {
+                    for k in 0..ncols {
+                        widths[k] += extra * cmax[k] / sum_max;
+                    }
+                }
+            }
+        } else if sum_min >= avail {
+            widths = cmin.clone();
+        } else {
+            let range = sum_max - sum_min;
+            let free = avail - sum_min;
+            for k in 0..ncols {
+                widths[k] = cmin[k] + if range > 0.0 { free * (cmax[k] - cmin[k]) / range } else { 0.0 };
+            }
+        }
+        let table_inner_w = widths.iter().sum::<f32>() + spacing_total;
+        if (s.width.is_none() && table_inner_w < tw) || table_inner_w > tw {
+            // Auto tables shrink to their content; no table is narrower than
+            // its minimum content width.
+            self.content.w = table_inner_w.max(0.0);
+        }
+        let mut col_x = vec![0.0f32; ncols + 1];
+        col_x[0] = spacing;
+        for k in 0..ncols {
+            col_x[k + 1] = col_x[k] + widths[k] + spacing;
+        }
+
+        // Captions first.
+        let mut y = y0;
+        for ch in children.iter_mut() {
+            if ch.kind == BoxKind::Caption {
+                ch.layout(ctx, Constraint { x: x0, y, cb_w: self.content.w, cb_h: None, width: WidthMode::Fill, height: None }, None, abs);
+                y = ch.margin_box().bottom();
+            }
+        }
+        y += spacing;
+
+        // Lay out cells to find row heights.
+        let mut row_h = vec![0.0f32; nrows];
+        for &(ri, ci, r, c, cs, rs) in &cells {
+            let end = (c + cs as usize).min(ncols);
+            let w = col_x[end] - col_x[c] - spacing;
+            let cell = &mut children[ri].children[ci];
+            cell.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: w, cb_h: None, width: WidthMode::Exact(w), height: None }, None, abs);
+            let h = cell.border_box().h;
+            if rs == 1 {
+                row_h[r] = row_h[r].max(h);
+            }
+        }
+        for (r, &ri) in row_ids.iter().enumerate() {
+            if let Some(h) = children[ri].style.height.and_then(|h| h.resolve_opt(None)) {
+                row_h[r] = row_h[r].max(h);
+            }
+        }
+        for &(ri, ci, r, _c, _cs, rs) in &cells {
+            if rs > 1 {
+                let end = (r + rs as usize).min(nrows);
+                let h = children[ri].children[ci].border_box().h;
+                let cur: f32 = row_h[r..end].iter().sum::<f32>() + spacing * (end - r - 1) as f32;
+                if h > cur {
+                    row_h[end - 1] += h - cur;
+                }
+            }
+        }
+        let mut row_y = vec![0.0f32; nrows + 1];
+        row_y[0] = y;
+        for r in 0..nrows {
+            row_y[r + 1] = row_y[r] + row_h[r] + spacing;
+        }
+        // Position rows and cells.
+        for (r, &ri) in row_ids.iter().enumerate() {
+            let row = &mut children[ri];
+            row.compute_edges(tw);
+            row.content = Rect::new(x0 + spacing, row_y[r], (col_x[ncols] - 2.0 * spacing).max(0.0), row_h[r]);
+            row.border = Edges::default();
+            row.padding = Edges::default();
+            row.margin = Edges::default();
+        }
+        for &(ri, ci, r, c, cs, rs) in &cells {
+            let end_c = (c + cs as usize).min(ncols);
+            let end_r = (r + rs as usize).min(nrows);
+            let w = col_x[end_c] - col_x[c] - spacing;
+            let h = row_y[end_r] - row_y[r] - spacing;
+            let cell = &mut children[ri].children[ci];
+            let content_h = cell.border_box().h;
+            let va = cell.style.vertical_align;
+            cell.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: w, cb_h: Some(h), width: WidthMode::Exact(w), height: Some(h) }, None, abs);
+            // Vertical alignment of the cell's content.
+            let shift = match va {
+                VerticalAlign::Top => 0.0,
+                VerticalAlign::Bottom => h - content_h,
+                VerticalAlign::Baseline => 0.0,
+                _ => (h - content_h) / 2.0,
+            }
+            .max(0.0);
+            let bb = cell.border_box();
+            cell.translate(x0 + col_x[c] - bb.x, row_y[r] - bb.y);
+            if shift > 0.0 {
+                let content_rect = cell.content;
+                for k in &mut cell.children {
+                    k.translate(0.0, shift);
+                }
+                for l in &mut cell.lines {
+                    l.rect.y += shift;
+                    l.baseline += shift;
+                    for f in &mut l.frags {
+                        match f {
+                            Frag::Text { baseline, .. } => *baseline += shift,
+                            Frag::Span { rect, .. } => rect.y += shift,
+                        }
+                    }
+                }
+                cell.content = content_rect;
+            }
+        }
+        let mut bottom = row_y[nrows];
+        if nrows == 0 {
+            bottom = y;
+        }
+        self.children = children;
+        bottom - y0
+    }
+
+    // -----------------------------------------------------------------
+    // Intrinsic sizes
+    // -----------------------------------------------------------------
+
+    /// (min-content, max-content) outer widths including margins.
+    pub fn intrinsic(&mut self, ctx: &mut LayoutCtx) -> (f32, f32) {
+        if let Some(c) = self.intrinsic_cache {
+            return c;
+        }
+        let s = self.style.clone();
+        let pad = s.padding[1].px + s.padding[3].px;
+        let border = s.border_px(1) + s.border_px(3);
+        let margin = s.margin[1].map_or(0.0, |l| l.px) + s.margin[3].map_or(0.0, |l| l.px);
+        let edges = pad + border;
+        let res = if self.is_replaced() {
+            let (w, _) = self.replaced_size(ctx, 0.0, None);
+            let w = w + edges + margin;
+            let min = if s.max_width.map_or(false, |m| m.has_pct()) || s.width.map_or(false, |w| w.has_pct()) { 0.0 } else { w };
+            (min, w)
+        } else if let Some(w) = s.width.filter(|w| !w.has_pct()) {
+            let cw = if s.box_sizing_border { (w.px - edges).max(0.0) } else { w.px };
+            let cw = cw + edges + margin;
+            (cw, cw)
+        } else {
+            let (mn, mx) = match self.kind {
+                BoxKind::Flex => {
+                    let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+                    let gap = s.column_gap.px;
+                    let mut mn: f32 = 0.0;
+                    let mut mx: f32 = 0.0;
+                    let mut n = 0;
+                    for c in self.children.iter_mut().filter(|c| !c.style.is_out_of_flow()) {
+                        let (a, b) = c.intrinsic(ctx);
+                        n += 1;
+                        if row {
+                            if s.flex_wrap {
+                                mn = mn.max(a);
+                            } else {
+                                mn += a;
+                            }
+                            mx += b;
+                        } else {
+                            mn = mn.max(a);
+                            mx = mx.max(b);
+                        }
+                    }
+                    if row && n > 1 {
+                        mx += gap * (n - 1) as f32;
+                        if !s.flex_wrap {
+                            mn += gap * (n - 1) as f32;
+                        }
+                    }
+                    (mn, mx)
+                }
+                BoxKind::Grid if s.grid_columns > 0 => {
+                    let mut mn: f32 = 0.0;
+                    let mut mx: f32 = 0.0;
+                    for c in self.children.iter_mut().filter(|c| !c.style.is_out_of_flow()) {
+                        let (a, b) = c.intrinsic(ctx);
+                        mn = mn.max(a);
+                        mx = mx.max(b);
+                    }
+                    let n = s.grid_columns as f32;
+                    (mn, mx * n + s.column_gap.px * (n - 1.0))
+                }
+                BoxKind::Table => {
+                    let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
+                    let mut mn: f32 = 0.0;
+                    let mut mx: f32 = 0.0;
+                    for r in self.children.iter_mut() {
+                        if r.kind == BoxKind::TableRow {
+                            let (a, b) = r.intrinsic(ctx);
+                            let n = r.children.len() as f32;
+                            mn = mn.max(a + spacing * (n + 1.0));
+                            mx = mx.max(b + spacing * (n + 1.0));
+                        } else {
+                            let (a, _) = r.intrinsic(ctx);
+                            mn = mn.max(a);
+                        }
+                    }
+                    (mn, mx)
+                }
+                BoxKind::TableRow => {
+                    let mut mn = 0.0;
+                    let mut mx = 0.0;
+                    for c in self.children.iter_mut() {
+                        let (a, b) = c.intrinsic(ctx);
+                        mn += a;
+                        mx += b;
+                    }
+                    (mn, mx)
+                }
+                _ => {
+                    if let Some(ifc) = self.ifc.take() {
+                        let r = self.inline_intrinsic(&ifc, ctx);
+                        self.ifc = Some(ifc);
+                        r
+                    } else {
+                        let mut mn: f32 = 0.0;
+                        let mut mx: f32 = 0.0;
+                        let mut float_run: f32 = 0.0;
+                        for c in self.children.iter_mut().filter(|c| !c.style.is_out_of_flow()) {
+                            let (a, b) = c.intrinsic(ctx);
+                            mn = mn.max(a);
+                            if c.style.float != Float::None {
+                                float_run += b;
+                                mx = mx.max(float_run);
+                            } else {
+                                float_run = 0.0;
+                                mx = mx.max(b);
+                            }
+                        }
+                        (mn, mx)
+                    }
+                }
+            };
+            let mut mn = mn;
+            let mut mx = mx;
+            if let Some(m) = s.max_width.filter(|m| !m.has_pct()) {
+                let m = if s.box_sizing_border { (m.px - edges).max(0.0) } else { m.px };
+                mx = mx.min(m);
+                mn = mn.min(m);
+            }
+            if !s.min_width.has_pct() && s.min_width.px > 0.0 {
+                let m = if s.box_sizing_border { (s.min_width.px - edges).max(0.0) } else { s.min_width.px };
+                mx = mx.max(m);
+                mn = mn.max(m);
+            }
+            (mn + edges + margin, mx.max(mn) + edges + margin)
+        };
+        self.intrinsic_cache = Some(res);
+        res
+    }
+
+    fn inline_intrinsic(&mut self, ifc: &Ifc, ctx: &mut LayoutCtx) -> (f32, f32) {
+        let mut mn: f32 = 0.0;
+        let mut mx: f32 = 0.0;
+        let mut line: f32 = 0.0;
+        let mut word: f32 = 0.0;
+        let wraps = self.style.white_space.wraps();
+        for a in &ifc.atoms {
+            match a {
+                Atom::Word { width, break_before, .. } => {
+                    if *break_before && wraps {
+                        mn = mn.max(word);
+                        word = 0.0;
+                    }
+                    word += width;
+                    line += width;
+                }
+                Atom::Space { width } => {
+                    if wraps {
+                        mn = mn.max(word);
+                        word = 0.0;
+                    } else {
+                        word += width;
+                    }
+                    line += width;
+                }
+                Atom::SpanStart(i) | Atom::SpanEnd(i) => {
+                    let st = &ifc.spans[*i as usize].style;
+                    let e = if matches!(a, Atom::SpanStart(_)) {
+                        st.margin[3].map_or(0.0, |l| l.px) + st.border_px(3) + st.padding[3].px
+                    } else {
+                        st.margin[1].map_or(0.0, |l| l.px) + st.border_px(1) + st.padding[1].px
+                    };
+                    word += e;
+                    line += e;
+                }
+                Atom::Box(ci) => {
+                    let (a, b) = self.children[*ci as usize].intrinsic(ctx);
+                    word += a;
+                    line += b;
+                }
+                Atom::Float(ci) => {
+                    let (a, b) = self.children[*ci as usize].intrinsic(ctx);
+                    mn = mn.max(a);
+                    line += b;
+                }
+                Atom::Break => {
+                    mn = mn.max(word);
+                    mx = mx.max(line);
+                    word = 0.0;
+                    line = 0.0;
+                }
+                Atom::Abs(_) => {}
+            }
+        }
+        mn = mn.max(word);
+        mx = mx.max(line);
+        let indent = self.style.text_indent.px.max(0.0);
+        (mn, mx + indent)
+    }
+}
+
+fn half_leading(ts: &TextStyle) -> (f32, f32) {
+    let m = ts.metrics;
+    let content = m.ascent + m.descent;
+    let lh = ts.style.line_height_px(m.height());
+    let half = (lh - content) / 2.0;
+    (m.ascent + half, m.descent + half)
+}
+
+/// Lay out the root box for a viewport.
+#[allow(dead_code)]
+struct Placed {
+    kind: u8, // 0 text, 1 box, 2 abs
+    idx: usize,
+    x: f32,
+    w: f32,
+    a: f32,
+    d: f32,
+    shift: f32,
+}
+
+/// Simplified Unicode bidi (rules W/N resolved per word, then L2): each word
+/// is LTR, RTL or neutral; neutrals between equal directions take that
+/// direction, others take the paragraph's. Runs at an odd level are mirrored
+/// within the span they occupy; an RTL paragraph mirrors the whole line first.
+fn reorder_bidi(placed: &mut [Placed], ifc: &Ifc, base_rtl: bool, line_start: f32, line_end: f32) {
+    use crate::font::BidiClass;
+    let class = |p: &Placed| -> BidiClass {
+        match (&p.kind, &ifc.atoms[p.idx]) {
+            (0, Atom::Word { bidi, .. }) => *bidi,
+            _ => BidiClass::Neutral,
+        }
+    };
+    let classes: Vec<BidiClass> = placed.iter().map(class).collect();
+    if !base_rtl && !classes.contains(&BidiClass::Rtl) {
+        return;
+    }
+    let base = if base_rtl { BidiClass::Rtl } else { BidiClass::Ltr };
+    // Resolve neutrals.
+    let mut rtl: Vec<bool> = Vec::with_capacity(classes.len());
+    for i in 0..classes.len() {
+        let d = match classes[i] {
+            BidiClass::Neutral => {
+                let prev = classes[..i].iter().rev().find(|c| **c != BidiClass::Neutral).copied().unwrap_or(base);
+                let next = classes[i + 1..].iter().find(|c| **c != BidiClass::Neutral).copied().unwrap_or(base);
+                if prev == next { prev } else { base }
+            }
+            c => c,
+        };
+        rtl.push(d == BidiClass::Rtl);
+    }
+    let mirror = |p: &mut Placed, a: f32, b: f32| p.x = a + (b - (p.x + p.w));
+    if base_rtl {
+        // Whole line reverses; then LTR runs inside are flipped back.
+        for p in placed.iter_mut() {
+            mirror(p, line_start, line_end);
+        }
+        for r in rtl.iter_mut() {
+            *r = !*r;
+        }
+    }
+    let mut i = 0;
+    while i < placed.len() {
+        if !rtl[i] {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j + 1 < placed.len() && rtl[j + 1] {
+            j += 1;
+        }
+        let a = placed[i..=j].iter().map(|p| p.x).fold(f32::MAX, f32::min);
+        let b = placed[i..=j].iter().map(|p| p.x + p.w).fold(f32::MIN, f32::max);
+        for p in &mut placed[i..=j] {
+            mirror(p, a, b);
+        }
+        i = j + 1;
+    }
+}
+
+pub fn layout_root(root: &mut LayoutBox, ctx: &mut LayoutCtx) {
+    let (vw, vh) = ctx.viewport;
+    let abs = AbsCb { rect: Rect::new(0.0, 0.0, vw, vh), definite_h: true };
+    let mut floats = FloatCtx::default();
+    root.layout(ctx, Constraint { x: 0.0, y: 0.0, cb_w: vw, cb_h: Some(vh), width: WidthMode::Fill, height: None }, Some(&mut floats), abs);
+}
+
+/// Total scrollable height of the document.
+pub fn document_height(b: &LayoutBox) -> f32 {
+    fn walk(b: &LayoutBox, max: &mut f32) {
+        if b.fixed {
+            return;
+        }
+        let mb = b.margin_box();
+        if mb.h > 0.0 || mb.w > 0.0 {
+            *max = max.max(mb.bottom());
+        }
+        for l in &b.lines {
+            *max = max.max(l.rect.bottom());
+        }
+        if b.style.overflow != Overflow::Visible {
+            return;
+        }
+        for c in &b.children {
+            walk(c, max);
+        }
+    }
+    let mut m = 0.0;
+    walk(b, &mut m);
+    m
+}
+
+/// Debug dump of the layout tree.
+pub fn dump(b: &LayoutBox, doc: &crate::dom::Document, depth: usize, out: &mut String) {
+    let bb = b.border_box();
+    let name = b.node.and_then(|n| doc.element(n)).map(|e| {
+        let mut s = e.name.clone();
+        if let Some(id) = &e.id {
+            s.push('#');
+            s.push_str(id);
+        }
+        for c in e.classes.iter().take(3) {
+            s.push('.');
+            s.push_str(c);
+        }
+        s
+    });
+    out.push_str(&format!(
+        "{}{:?} {} [{:.0},{:.0} {:.0}x{:.0}] lines={} bg={:?}\n",
+        "  ".repeat(depth),
+        b.kind,
+        name.unwrap_or_else(|| "-".into()),
+        bb.x, bb.y, bb.w, bb.h,
+        b.lines.len(),
+        b.style.background_color
+    ));
+    if let Some(ifc) = &b.ifc {
+        if !b.lines.is_empty() && ifc.atoms.len() <= 24 {
+            let kinds: Vec<String> = ifc
+                .atoms
+                .iter()
+                .map(|a| match a {
+                    Atom::Word { .. } => "W".into(),
+                    Atom::Space { .. } => "_".into(),
+                    Atom::SpanStart(_) => "<".into(),
+                    Atom::SpanEnd(_) => ">".into(),
+                    Atom::Box(_) => "B".into(),
+                    Atom::Float(_) => "F".into(),
+                    Atom::Abs(_) => "A".into(),
+                    Atom::Break => "|".into(),
+                })
+                .collect();
+            out.push_str(&format!("{}  atoms: {}\n", "  ".repeat(depth), kinds.join(" ")));
+        }
+    }
+    for c in &b.children {
+        dump(c, doc, depth + 1, out);
+    }
+}

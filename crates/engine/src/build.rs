@@ -44,6 +44,8 @@ pub struct Builder<'a> {
     pub resolve_url: &'a dyn Fn(&str) -> Option<String>,
     /// Inline `<svg>` elements rendered as images.
     pub svg_urls: &'a std::collections::HashMap<NodeId, String>,
+    /// The text field being edited: (field, anchor, focus) in chars.
+    pub edit: Option<(NodeId, usize, usize)>,
 }
 
 fn anon_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
@@ -887,6 +889,14 @@ impl<'a> Builder<'a> {
                     }
                     let mut s2 = (*style).clone();
                     s2.overflow = Overflow::Hidden;
+                    // As wide as the widest option, like other browsers.
+                    if s2.width.is_none() && s2.min_width_auto {
+                        let face = self.fonts.resolve(&ts.font_family, crate::font::FaceStyle { bold: ts.bold(), italic: ts.font_italic });
+                        let widest = mine.iter().map(|&o| label(o)).map(|l| self.fonts.measure(face, ts.font_size, &l)).fold(0.0f32, f32::max);
+                        let outer = if s2.box_sizing_border { s2.padding[1].px + s2.padding[3].px + s2.border_width[1] + s2.border_width[3] + if native { 16.0 } else { 0.0 } } else { 0.0 };
+                        s2.min_width = Len::px((widest + outer).ceil());
+                        s2.min_width_auto = false;
+                    }
                     if native {
                         b.widget = Some(Widget::SelectArrow);
                         s2.padding[1].px += 16.0;
@@ -907,6 +917,50 @@ impl<'a> Builder<'a> {
                 b.style = Arc::new(s2);
             }
             _ => {}
+        }
+        // The field being edited: caret and selection positions.
+        if let Some((en, a, f)) = self.edit.filter(|e| e.0 == node) {
+            let _ = en;
+            let shown: String = if placeholder { String::new() } else { text.clone() };
+            let face = self.fonts.resolve(&ts.font_family, crate::font::FaceStyle { bold: ts.bold(), italic: ts.font_italic });
+            let size = ts.font_size;
+            // (line, column) of a char offset, and x of a column.
+            let lines: Vec<&str> = if name == "textarea" { shown.split('\n').collect() } else { vec![shown.as_str()] };
+            let locate = |off: usize| -> (usize, usize) {
+                let mut left = off;
+                for (i, l) in lines.iter().enumerate() {
+                    let n = l.chars().count();
+                    if left <= n || i + 1 == lines.len() {
+                        return (i, left.min(n));
+                    }
+                    left -= n + 1;
+                }
+                (0, 0)
+            };
+            let mut x_of = |line: usize, col: usize| -> f32 {
+                let prefix: String = lines.get(line).map_or(String::new(), |l| l.chars().take(col).collect());
+                self.fonts.measure(face, size, &prefix)
+            };
+            let (cl, cc) = locate(f);
+            let caret = (cl, x_of(cl, cc));
+            let mut sel = Vec::new();
+            if a != f {
+                let (s0, s1) = (a.min(f), a.max(f));
+                let (l0, c0) = locate(s0);
+                let (l1, c1) = locate(s1);
+                for l in l0..=l1 {
+                    let from = if l == l0 { c0 } else { 0 };
+                    let to = if l == l1 { c1 } else { lines.get(l).map_or(0, |x| x.chars().count()) };
+                    let (x0, mut x1) = (x_of(l, from), x_of(l, to));
+                    if l != l1 {
+                        x1 += size * 0.3; // the newline
+                    }
+                    sel.push((l, x0, x1));
+                }
+            }
+            if matches!(b.widget, None) {
+                b.widget = Some(Widget::Edit { caret, sel, single_line: name != "textarea" });
+            }
         }
         if placeholder {
             if let Some(ps) = self.styles.placeholder.get(&node) {
@@ -1057,7 +1111,7 @@ impl<'a> Builder<'a> {
                 width += style.letter_spacing * glyphs.len() as f32;
             }
             let bidi = crate::font::bidi_class(word);
-            ifc.atoms.push(Atom::Word { glyphs, width, ts, node, break_before: *break_before, bidi });
+            ifc.atoms.push(Atom::Word { glyphs, width, ts, node, break_before: *break_before, bidi, text: Arc::from(word.as_str()) });
             word.clear();
             *break_before = false;
         };

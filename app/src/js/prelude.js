@@ -251,6 +251,16 @@
       let n = up(this);
       while (n) { path.push(n); n = up(n); }
       ev.__rc_path = [this, ...path];
+      // Activation behaviour (HTML §2.4 "dispatch", legacy-pre-activation):
+      // checkboxes and radios change before listeners run and change back
+      // if the click is cancelled.
+      let act = null, undo = null;
+      if (ev.type === "click" && evIs(ev, "MouseEvent")) {
+        for (const n of ev.__rc_bubbles ? ev.__rc_path : [this]) {
+          if (n && n.nodeType === 1 && hasActivation(n)) { act = n; break; }
+        }
+        if (act) undo = preActivate(act);
+      }
       ev.__rc_phase = 1;
       for (let i = path.length - 1; i >= 0 && !ev.__rc_stop; i--) invoke(path[i], ev, true);
       ev.__rc_phase = 2;
@@ -258,8 +268,80 @@
       if (!ev.__rc_stop) invoke(this, ev, false, true);
       if (ev.__rc_bubbles) { ev.__rc_phase = 3; for (let i = 0; i < path.length && !ev.__rc_stop; i++) invoke(path[i], ev, false); }
       ev.__rc_phase = 0; ev.__rc_ct = null; ev.__rc_path = null; ev.__rc_disp = false;
+      if (act) {
+        if (ev.defaultPrevented) { if (undo) undo(); }
+        else activate(act, ev, this, !!undo);
+      }
       return !ev.defaultPrevented;
     }
+  }
+  function isDisabledControl(n) { return n.hasAttribute("disabled") && /^(INPUT|BUTTON|SELECT|TEXTAREA)$/.test(n.tagName); }
+  function hasActivation(n) {
+    switch (n.localName) {
+      case "input": return !isDisabledControl(n) && /^(checkbox|radio|submit|reset|image|button)$/.test(n.type);
+      case "button": return !isDisabledControl(n);
+      case "label": return true;
+      case "a": case "area": return n.hasAttribute("href");
+      case "summary": return n.parentNode && n.parentNode.localName === "details";
+    }
+    return false;
+  }
+  function radioGroup(r) {
+    const name = r.getAttribute("name");
+    if (!name || !r.isConnected) return [r];
+    const scope = r.form || r.getRootNode();
+    return [...scope.querySelectorAll("input[type=radio]")].filter(o => o.getAttribute("name") === name && o.form === r.form);
+  }
+  function preActivate(n) {
+    if (n.localName !== "input") return null;
+    if (n.type === "checkbox") { const was = n.checked; n.checked = !was; return () => { n.checked = was; }; }
+    if (n.type === "radio") {
+      const prev = radioGroup(n).find(o => o.checked) || null;
+      n.checked = true;
+      return () => { n.checked = false; if (prev) prev.checked = true; };
+    }
+    return null;
+  }
+  function fireChange(n) {
+    n.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    n.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  function activate(n, ev, target, changed) {
+    switch (n.localName) {
+      case "input":
+        if (n.type === "checkbox" || n.type === "radio") { if (changed) fireChange(n); return; }
+        break;
+      case "label": {
+        const c = n.control;
+        // Clicks on the control itself, or on other interactive content in
+        // the label, are not forwarded.
+        if (!c || c === target || (c.contains && c.contains(target))) return;
+        for (let x = target; x && x !== n; x = x.parentNode) if (x.nodeType === 1 && /^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(x.tagName)) return;
+        if (isDisabledControl(c)) return;
+        if (/^(checkbox|radio|submit|reset|button|image)$/.test(c.type) || c.localName === "button") c.click(); else c.focus();
+        return;
+      }
+      case "summary": {
+        const d = n.parentNode;
+        if (d.hasAttribute("open")) d.removeAttribute("open"); else d.setAttribute("open", "");
+        d.dispatchEvent(new Event("toggle"));
+        return;
+      }
+    }
+    // Links and submit buttons: a real click is handled by the browser
+    // after this dispatch; script-made clicks are handled here.
+    if (ev.__rc_trusted) return;
+    if (n.localName === "a" || n.localName === "area") {
+      const h = n.href;
+      if (/^javascript:/i.test(h)) return;
+      if (h) { const t = (n.getAttribute("target") || "").toLowerCase(); if (t === "_blank") G.open(h); else G.location.assign(h); }
+      return;
+    }
+    const ty = (n.getAttribute("type") || (n.localName === "button" ? "submit" : "")).toLowerCase();
+    const f = n.form;
+    if (!f) return;
+    if (ty === "submit" || ty === "image") f.requestSubmit(n);
+    else if (ty === "reset") f.reset();
   }
   let CURRENT_EVENT;
   function invoke(target, ev, capture, atTarget) {
@@ -821,6 +903,20 @@
     setTimeout(() => fullscreenEvent(el), 0);
   }
   H.hookExitFullscreen = function () { leaveFullscreen(); };
+  // Named access on Window (HTML §7.2.2.3): `window.foo` / `foo` find the
+  // element with id "foo" unless a real global of that name exists.
+  H.hookNamedAccess = function () {
+    for (const id of H.newIds()) {
+      if (id in G) continue;
+      try {
+        Object.defineProperty(G, id, {
+          configurable: true, enumerable: false,
+          get() { return G.document.getElementById(id) || undefined; },
+          set(v) { Object.defineProperty(G, id, { value: v, writable: true, configurable: true, enumerable: true }); },
+        });
+      } catch (e) {}
+    }
+  };
   H.hookSheetDone = function (url, ok) {
     for (const [el, href] of [...LINK_WAIT]) if (href === url) { LINK_WAIT.delete(el); linkEvent(el, ok); }
   };
@@ -935,15 +1031,35 @@
     get value() { const v = H.formValue(this.__rc_id); return v === null ? (this.getAttribute("value") || "") : v; }
     set value(v) { H.setFormValue(this.__rc_id, String(v)); }
     get checked() { const c = H.formChecked(this.__rc_id); return c === null ? this.hasAttribute("checked") : c; }
-    set checked(v) { H.setFormChecked(this.__rc_id, !!v); }
+    set checked(v) {
+      v = !!v;
+      H.setFormChecked(this.__rc_id, v);
+      if (v && this.type === "radio") for (const o of radioGroup(this)) if (o !== this && o.checked) H.setFormChecked(o.__rc_id, false);
+    }
     get defaultValue() { return this.getAttribute("value") || ""; } set defaultValue(v) { this.setAttribute("value", v); }
     get defaultChecked() { return this.hasAttribute("checked"); }
     get type() { return (this.getAttribute("type") || "text").toLowerCase(); } set type(v) { this.setAttribute("type", v); }
     get form() { return this.closest("form"); }
     get validity() { return { valid: true, valueMissing: false }; }
     checkValidity() { return true; } reportValidity() { return true; } setCustomValidity() {}
-    select() {} setSelectionRange() {}
-    get selectionStart() { return this.value.length; } get selectionEnd() { return this.value.length; }
+    select() { H.setFieldSel(this.__rc_id, 0, this.value.length, false); }
+    setSelectionRange(s, e, dir) { H.setFieldSel(this.__rc_id, s >>> 0, e >>> 0, dir === "backward"); }
+    get selectionStart() { return H.fieldSel(this.__rc_id)[0]; }
+    set selectionStart(v) { const s = H.fieldSel(this.__rc_id); v = v >>> 0; H.setFieldSel(this.__rc_id, v, Math.max(v, s[1]), false); }
+    get selectionEnd() { return H.fieldSel(this.__rc_id)[1]; }
+    set selectionEnd(v) { const s = H.fieldSel(this.__rc_id); v = v >>> 0; H.setFieldSel(this.__rc_id, Math.min(s[0], v), v, false); }
+    get selectionDirection() { return H.fieldSel(this.__rc_id)[2] ? "backward" : "forward"; }
+    setRangeText(text, start, end, mode) {
+      const s = H.fieldSel(this.__rc_id);
+      if (start === undefined) { start = s[0]; end = s[1]; }
+      const v = this.value, a = Math.min(start >>> 0, v.length), b = Math.min(Math.max(end >>> 0, a), v.length);
+      this.value = v.slice(0, a) + text + v.slice(b);
+      const e = a + String(text).length;
+      if (mode === "select") H.setFieldSel(this.__rc_id, a, e, false);
+      else if (mode === "start") H.setFieldSel(this.__rc_id, a, a, false);
+      else if (mode === "end") H.setFieldSel(this.__rc_id, e, e, false);
+      else H.setFieldSel(this.__rc_id, s[0], s[1], false);
+    }
     get labels() { return []; }
   }
   reflect(HTMLInputElement, ["name", "placeholder", "autocomplete", "pattern", "min", "max", "step", "accept", "inputMode", "enterKeyHint"]);
@@ -970,9 +1086,19 @@
   }
   class HTMLFormElement extends HTMLElement {
     get elements() { return this.querySelectorAll("input,select,textarea,button"); }
-    submit() { H.navigate(this.action || G.location.href, false); }
-    requestSubmit() { if (this.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))) this.submit(); }
-    reset() {}
+    submit() { H.submitForm(this.__rc_id, -1); }
+    requestSubmit(by) {
+      const ev = new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: by || null });
+      if (this.dispatchEvent(ev)) H.submitForm(this.__rc_id, by ? by.__rc_id : -1);
+    }
+    reset() {
+      if (!this.dispatchEvent(new Event("reset", { bubbles: true, cancelable: true }))) return;
+      for (const e of this.querySelectorAll("input,textarea,select")) {
+        if (e.localName !== "input") continue;
+        if (/^(checkbox|radio)$/.test(e.type)) e.checked = e.defaultChecked;
+        else if (!/^(submit|reset|button|image|file)$/.test(e.type)) e.value = e.defaultValue;
+      }
+    }
     checkValidity() { return true; } reportValidity() { return true; }
   }
   reflectUrl(HTMLFormElement, ["action"]);
@@ -2394,7 +2520,20 @@
     },
     upgrade(root) { if (root && (root.nodeType === 1 || root.nodeType === 11)) ceUpgradeTree(root); },
   };
-  function getSelection() { return { rangeCount: 0, isCollapsed: true, type: "None", toString: () => "", removeAllRanges() {}, addRange() {}, getRangeAt() { return null; }, collapse() {}, empty() {} }; }
+  // The page text selection (made by the user; ranges are not modelled).
+  const SELECTION = {
+    get rangeCount() { return H.pageSelection() ? 1 : 0; },
+    get isCollapsed() { return !H.pageSelection(); },
+    get type() { return H.pageSelection() ? "Range" : "Caret"; },
+    get anchorNode() { return null; }, get focusNode() { return null; }, anchorOffset: 0, focusOffset: 0,
+    toString() { return H.pageSelection(); },
+    removeAllRanges() { H.clearSelection(); }, empty() { H.clearSelection(); },
+    addRange() {}, getRangeAt() { return G.document.createRange ? G.document.createRange() : null; },
+    collapse() { H.clearSelection(); }, collapseToStart() { H.clearSelection(); }, collapseToEnd() { H.clearSelection(); },
+    selectAllChildren(n) { if (n === G.document.body || n === G.document.documentElement) H.selectAll(); },
+    containsNode() { return false; }, extend() {}, setBaseAndExtent() {}, modify() {}, deleteFromDocument() {},
+  };
+  function getSelection() { return SELECTION; }
 
   // Interface objects, so `x instanceof Window` and friends work.
   class Window extends EventTarget {}

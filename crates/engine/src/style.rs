@@ -324,6 +324,8 @@ pub struct ComputedStyle {
     /// `appearance: none` (also the -webkit-/-moz- forms): form controls
     /// drop their native look (select arrow, check marks).
     pub appearance_none: bool,
+    /// `user-select: none` (inherited here, as its `auto` resolves so).
+    pub user_select_none: bool,
     /// The translation part of `transform` / `translate` (x, y); percentages
     /// refer to the box's own border box. Other transform functions are
     /// not applied.
@@ -415,6 +417,7 @@ impl Default for ComputedStyle {
             outline_color: None,
             outline_offset: 0.0,
             appearance_none: false,
+            user_select_none: false,
             translate: None,
             box_shadow: None,
             grid_columns: 0,
@@ -487,6 +490,7 @@ impl ComputedStyle {
             border_spacing: parent.border_spacing,
             border_collapse: parent.border_collapse,
             cursor_pointer: parent.cursor_pointer,
+            user_select_none: parent.user_select_none,
             custom: parent.custom.clone(),
             // text-decoration propagates to descendants' text.
             text_decoration: parent.text_decoration,
@@ -562,6 +566,8 @@ pub struct ElementState {
     pub focus: Option<NodeId>,
     pub active: Option<NodeId>,
     pub fullscreen: Option<NodeId>,
+    /// The text field being edited: (field, anchor, focus) in chars.
+    pub edit: Option<(NodeId, usize, usize)>,
 }
 
 impl Cascade {
@@ -2294,6 +2300,7 @@ impl<'a> Applier<'a> {
             "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => s.masked = id != "none",
             "cursor" => s.cursor_pointer = id == "pointer",
             "appearance" | "-webkit-appearance" | "-moz-appearance" => s.appearance_none = id == "none",
+            "user-select" | "-webkit-user-select" | "-moz-user-select" => s.user_select_none = id == "none",
             "outline-width" => {
                 s.outline_width = match id {
                     "thin" => 1.0,
@@ -2378,6 +2385,7 @@ fn is_inherited(name: &str) -> bool {
             | "text-indent" | "text-transform" | "letter-spacing" | "word-spacing" | "white-space"
             | "list-style-type" | "list-style-position" | "list-style-image" | "visibility" | "pointer-events"
             | "border-spacing" | "border-collapse" | "cursor" | "text-decoration-line"
+            | "user-select" | "-webkit-user-select" | "-moz-user-select"
     )
 }
 
@@ -2441,6 +2449,7 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "outline-color" => s.outline_color = src.outline_color,
         "outline-offset" => s.outline_offset = src.outline_offset,
         "appearance" | "-webkit-appearance" | "-moz-appearance" => s.appearance_none = src.appearance_none,
+        "user-select" | "-webkit-user-select" | "-moz-user-select" => s.user_select_none = src.user_select_none,
         _ => {}
     }
 }

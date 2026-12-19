@@ -20,6 +20,7 @@ pub mod layout;
 pub mod page;
 pub mod paint;
 pub mod scroll;
+pub mod selection;
 pub mod style;
 pub mod values;
 

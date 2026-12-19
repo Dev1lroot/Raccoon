@@ -33,7 +33,11 @@ pub struct DisplayList {
     pub background: Color,
 }
 
+/// Selected text to highlight: frag address → (x0, x1, background, text colour).
+pub type SelPaint = std::collections::HashMap<usize, (f32, f32, Color, Option<Color>)>;
+
 struct Painter<'a> {
+    sel: &'a SelPaint,
     out: Vec<DisplayItem>,
     images: &'a dyn ImageSizes,
     fonts: &'a crate::font::FontContext,
@@ -364,7 +368,15 @@ impl<'a> Painter<'a> {
                     if s.visibility_hidden || glyphs.is_empty() {
                         continue;
                     }
-                    let color = s.color.with_alpha_mul(opacity);
+                    let mut color = s.color.with_alpha_mul(opacity);
+                    if let Some(&(x0, x1, bg, fg)) = self.sel.get(&(f as *const Frag as usize)) {
+                        let m = tsd.metrics;
+                        let top = baseline - m.ascent;
+                        self.out.push(DisplayItem::Rect { rect: Rect::new(x0, top, x1 - x0, m.ascent + m.descent), color: bg.with_alpha_mul(opacity), radii: [0.0; 4], blur: 0.0 });
+                        if let Some(fg) = fg {
+                            color = fg.with_alpha_mul(opacity);
+                        }
+                    }
                     if color.is_transparent() {
                         continue;
                     }
@@ -468,7 +480,22 @@ impl<'a> Painter<'a> {
         if b.widget.is_some() {
             self.paint_widget(b, opacity);
         }
+        let mark = self.out.len();
         self.paint_lines(b, opacity);
+        if let Some(Widget::Edit { caret, single_line: true, .. }) = &b.widget {
+            // Scroll a long single-line value so the caret stays in view.
+            let start = line_text_x(b, 0);
+            let dx = (start + caret.1 - (b.content.right() - 1.0)).max(0.0);
+            if dx > 0.0 {
+                for it in &mut self.out[mark..] {
+                    shift_item(it, -dx);
+                }
+                // The widget (selection, caret) was painted before the text.
+                for it in self.out[..mark].iter_mut().rev().take_while(|it| matches!(it, DisplayItem::Rect { .. })) {
+                    shift_item(it, -dx);
+                }
+            }
+        }
         for &i in &inline_children {
             let c = &b.children[i];
             if c.style.is_positioned() {
@@ -555,6 +582,20 @@ impl<'a> Painter<'a> {
             Widget::Swatch(c) => {
                 rect(&mut self.out, cb, *c, 0.0);
             }
+            Widget::Edit { caret, sel, .. } => {
+                let sel_color = Color::rgb(0xb4, 0xd5, 0xfe);
+                for &(l, x0, x1) in sel {
+                    if let Some(line) = b.lines.get(l) {
+                        let sx = line_text_x(b, l);
+                        rect(&mut self.out, Rect::new(sx + x0, line.rect.y, (x1 - x0).max(1.0), line.rect.h), sel_color, 0.0);
+                    }
+                }
+                if let Some(line) = b.lines.get(caret.0) {
+                    let sx = line_text_x(b, caret.0);
+                    let h = line.rect.h;
+                    rect(&mut self.out, Rect::new((sx + caret.1).round(), line.rect.y, 1.0, h), b.style.color, 0.0);
+                }
+            }
             Widget::ListBox { selected } => {
                 for &i in selected {
                     if let Some(l) = b.lines.get(i) {
@@ -637,6 +678,25 @@ impl<'a> Painter<'a> {
     }
 }
 
+/// Where the text of line `l` of a box starts (after text-align).
+fn line_text_x(b: &LayoutBox, l: usize) -> f32 {
+    b.lines.get(l).map_or(b.content.x, |line| {
+        line.frags.iter().find_map(|f| if let Frag::Text { x, .. } = f { Some(*x) } else { None }).unwrap_or(line.rect.x)
+    })
+}
+
+fn shift_item(it: &mut DisplayItem, dx: f32) {
+    match it {
+        DisplayItem::Rect { rect, .. } | DisplayItem::Ring { rect, .. } | DisplayItem::Image { rect, .. } | DisplayItem::Gradient { rect, .. } => rect.x += dx,
+        DisplayItem::Shadow { rect, hole, .. } => {
+            rect.x += dx;
+            hole.x += dx;
+        }
+        DisplayItem::Glyphs { x, .. } => *x += dx,
+        _ => {}
+    }
+}
+
 fn marker_face(b: &LayoutBox) -> FaceId {
     b.ifc.as_ref().map(|i| i.text_styles[0].face).unwrap_or_else(|| {
         // Fall back to the first descendant with text.
@@ -674,8 +734,8 @@ fn canvas_background(root: &LayoutBox) -> (Color, bool, bool) {
     (Color::WHITE, false, false)
 }
 
-pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, images: &dyn ImageSizes, viewport: (f32, f32)) -> DisplayList {
-    let mut p = Painter { out: Vec::new(), images, fonts, viewport };
+pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, images: &dyn ImageSizes, viewport: (f32, f32), sel: &SelPaint) -> DisplayList {
+    let mut p = Painter { sel, out: Vec::new(), images, fonts, viewport };
     let (bg, from_root, _from_body) = canvas_background(root);
     let _ = p.viewport;
     // The root's background is drawn as the canvas, so skip it on the element.

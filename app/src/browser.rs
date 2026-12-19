@@ -19,7 +19,24 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use crate::content::{Cmd, ContentHandle, JsState, JsStats, Mods, Update};
+use crate::content::{Cmd, ContentHandle, EditCmd, JsState, JsStats, Mods, PopupItem, Update};
+
+/// An open `<select>` drop-down, drawn by the browser over the page.
+struct SelectPopup {
+    tab: u64,
+    node: i64,
+    /// The whole popup, device px.
+    rect: Rect,
+    row_h: f32,
+    font: f32,
+    items: Vec<PopupItem>,
+    hover: Option<usize>,
+    /// First visible row.
+    first: usize,
+    rows: usize,
+}
+
+const POPUP_MAX_ROWS: usize = 20;
 use crate::loader::{LoadEvent, Loader};
 use crate::memory::{self, Pressure, SwapDir};
 use crate::plugins::{self, ActivePlugin, PluginInfo};
@@ -297,6 +314,7 @@ pub struct Browser {
     /// The active page shows an element fullscreen (Fullscreen API): the
     /// window is fullscreen and the tab strip and toolbar are hidden.
     page_fullscreen: bool,
+    popup: Option<SelectPopup>,
     touch: Option<(u64, f32, f32, bool)>,
     start_url: Url,
     cursor: CursorIcon,
@@ -370,6 +388,7 @@ impl Browser {
             drag_scroll: None,
             wheel_latch: None,
             page_fullscreen: false,
+            popup: None,
             touch: None,
             start_url,
             cursor: CursorIcon::Default,
@@ -796,6 +815,7 @@ impl Browser {
         }
         if idx != self.active {
             self.set_page_fullscreen(false);
+            self.close_popup();
         }
         let old = self.active;
         self.active = idx;
@@ -1024,9 +1044,25 @@ impl Browser {
                     self.set_page_fullscreen(*on);
                     return;
                 }
-                Update::Committed { nav, .. } if *nav == self.tabs[i].nav => self.set_page_fullscreen(false),
+                Update::Committed { nav, .. } if *nav == self.tabs[i].nav => {
+                    self.set_page_fullscreen(false);
+                    self.close_popup();
+                }
                 _ => {}
             }
+        }
+        if let Update::Copy(t) = &update {
+            if active {
+                let t = t.clone();
+                self.copy(&t);
+            }
+            return;
+        }
+        if let Update::SelectPopup { node, rect, items, selected, font_size } = update {
+            if active && !self.tabs[i].is_settings() {
+                self.open_popup(tab_id, node, rect, items, selected, font_size);
+            }
+            return;
         }
         let (_, vh) = self.viewport_css();
         let tab = &mut self.tabs[i];
@@ -1144,6 +1180,7 @@ impl Browser {
                 tab.scrollers = r;
             }
             Update::Fullscreen(_) => {}
+            Update::SelectPopup { .. } | Update::Copy(_) => {}
             Update::ScrollTo(y) => {
                 let max = (tab.content_height() - vh).max(0.0);
                 tab.scroll_y = y.clamp(0.0, max);
@@ -1300,6 +1337,251 @@ impl Browser {
         }
         if !self.page_fullscreen {
             self.draw_chrome();
+        }
+        self.draw_popup();
+    }
+
+    // ------------------------------------------------------------------
+    // <select> drop-downs
+    // ------------------------------------------------------------------
+
+    fn open_popup(&mut self, tab: u64, node: i64, r: [f32; 4], items: Vec<PopupItem>, selected: Option<usize>, font_size: f32) {
+        let c = self.content_rect();
+        let s = self.scale;
+        let anchor = Rect::new(c.x + r[0] * s, c.y + r[1] * s, r[2] * s, r[3] * s);
+        let font = (font_size.clamp(11.0, 22.0) * s).round();
+        let row_h = (font * 1.45).round();
+        let pad = (8.0 * s).round();
+        let indent = (12.0 * s).round();
+        let face = self.ui_face;
+        let mut w = anchor.w;
+        for it in &items {
+            let tw = self.text_width(face, font, &it.label) + 2.0 * pad + if it.nested { indent } else { 0.0 };
+            w = w.max(tw.ceil());
+        }
+        let (ww, wh) = (self.size.0 as f32, self.size.1 as f32);
+        w = w.min(ww - 4.0);
+        let rows = items.len().min(POPUP_MAX_ROWS);
+        let h = rows as f32 * row_h + 2.0 * s;
+        let below = anchor.bottom();
+        let y = if below + h <= wh || anchor.y - h < c.y { below.min(wh - h).max(c.y) } else { anchor.y - h };
+        let x = anchor.x.min(ww - w - 2.0).max(0.0);
+        let hover = selected.filter(|&i| !items[i].disabled);
+        let first = selected.map_or(0, |i| i.saturating_sub(rows / 2)).min(items.len() - rows);
+        self.popup = Some(SelectPopup { tab, node, rect: Rect::new(x, y, w, h), row_h, font, items, hover, first, rows });
+        self.request_redraw();
+    }
+
+    fn close_popup(&mut self) {
+        if self.popup.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
+    /// The popup row under device point (x, y).
+    fn popup_row(&self, x: f32, y: f32) -> Option<usize> {
+        let p = self.popup.as_ref()?;
+        if !p.rect.contains(x, y) {
+            return None;
+        }
+        let i = ((y - p.rect.y - self.scale) / p.row_h).floor();
+        let i = p.first + (i.max(0.0) as usize).min(p.rows.saturating_sub(1));
+        (i < p.items.len()).then_some(i)
+    }
+
+    fn choose_popup(&mut self, i: usize) {
+        let Some(p) = self.popup.take() else { return };
+        let it = &p.items[i];
+        if it.disabled || it.group {
+            self.popup = Some(p);
+            return;
+        }
+        if let Some(t) = self.tabs.iter().find(|t| t.id == p.tab) {
+            t.content.send(Cmd::SelectChoose { node: p.node, option: it.option, toggle: false });
+        }
+        self.request_redraw();
+    }
+
+    fn popup_key(&mut self, key: &Key) {
+        let Some(p) = self.popup.as_mut() else { return };
+        let n = p.items.len();
+        let step = |from: Option<usize>, d: isize, items: &[PopupItem]| -> Option<usize> {
+            let mut i = from.map_or(if d > 0 { -1 } else { n as isize }, |i| i as isize);
+            loop {
+                i += d;
+                if i < 0 || i >= n as isize {
+                    return from;
+                }
+                if !items[i as usize].disabled {
+                    return Some(i as usize);
+                }
+            }
+        };
+        match key {
+            Key::Named(NamedKey::ArrowDown) => p.hover = step(p.hover, 1, &p.items),
+            Key::Named(NamedKey::ArrowUp) => p.hover = step(p.hover, -1, &p.items),
+            Key::Named(NamedKey::Home) => p.hover = step(None, 1, &p.items),
+            Key::Named(NamedKey::End) => p.hover = step(None, -1, &p.items),
+            Key::Named(NamedKey::PageDown) => {
+                for _ in 0..p.rows {
+                    p.hover = step(p.hover, 1, &p.items);
+                }
+            }
+            Key::Named(NamedKey::PageUp) => {
+                for _ in 0..p.rows {
+                    p.hover = step(p.hover, -1, &p.items);
+                }
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                if let Some(i) = p.hover {
+                    self.choose_popup(i);
+                } else {
+                    self.close_popup();
+                }
+                return;
+            }
+            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Tab) => {
+                self.close_popup();
+                return;
+            }
+            Key::Character(c) => {
+                // Type-ahead: the next option starting with the letter.
+                let c = c.to_lowercase();
+                let start = p.hover.map_or(0, |i| i + 1);
+                if let Some(i) = (0..n).map(|k| (start + k) % n).find(|&i| !p.items[i].disabled && p.items[i].label.to_lowercase().starts_with(&c)) {
+                    p.hover = Some(i);
+                }
+            }
+            _ => {}
+        }
+        if let Some(h) = p.hover {
+            if h < p.first {
+                p.first = h;
+            } else if h >= p.first + p.rows {
+                p.first = h + 1 - p.rows;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn draw_popup(&mut self) {
+        let Some(p) = self.popup.take() else { return };
+        let s = self.scale;
+        let r = p.rect;
+        let full = Rect::new(0.0, 0.0, self.size.0 as f32, self.size.1 as f32);
+        self.scene.push_clip_rect(full);
+        // Soft shadow, border, background.
+        for (k, a) in [(6.0, 14u8), (3.0, 22), (1.5, 30)] {
+            let g = k * s;
+            self.scene.rect(Rect::new(r.x - g / 2.0, r.y - g / 4.0, r.w + g, r.h + g), Color::rgba(0, 0, 0, a), 4.0 * s + g);
+        }
+        self.scene.rect(r, Color::rgb(0x9a, 0x9a, 0xa4), 3.0 * s);
+        let inner = Rect::new(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s);
+        self.scene.rect(inner, Color::WHITE, 2.5 * s);
+        self.scene.push_clip_rect(inner);
+        let face = self.ui_face;
+        let m = self.fonts.line_metrics(face, p.font);
+        let pad = (8.0 * s).round();
+        for (k, i) in (p.first..(p.first + p.rows).min(p.items.len())).enumerate() {
+            let it = &p.items[i];
+            let row = Rect::new(inner.x, inner.y + k as f32 * p.row_h, inner.w, p.row_h);
+            let hovered = p.hover == Some(i);
+            if hovered {
+                self.scene.rect(row, Color::rgb(0x00, 0x75, 0xff), 0.0);
+            }
+            let color = if hovered {
+                Color::WHITE
+            } else if it.group {
+                Color::rgb(0x20, 0x20, 0x20)
+            } else if it.disabled {
+                Color::rgb(0x9a, 0x9a, 0x9a)
+            } else {
+                Color::rgb(0x10, 0x10, 0x10)
+            };
+            let x = row.x + pad + if it.nested { (12.0 * s).round() } else { 0.0 };
+            let base = row.y + (row.h + m.ascent - m.descent) / 2.0;
+            let label = self.ellipsize(face, p.font, &it.label, row.right() - x - pad / 2.0);
+            self.scene.text(&mut self.fonts, face, p.font, x.round(), base.round(), color, &label);
+            if it.group {
+                // Faux bold: draw twice.
+                self.scene.text(&mut self.fonts, face, p.font, x.round() + s.max(1.0) * 0.6, base.round(), color, &label);
+            }
+        }
+        if p.items.len() > p.rows {
+            // A thin scroll indicator.
+            let frac = p.rows as f32 / p.items.len() as f32;
+            let th = (inner.h * frac).max(12.0 * s);
+            let ty = inner.y + (inner.h - th) * (p.first as f32 / (p.items.len() - p.rows) as f32);
+            self.scene.rect(Rect::new(inner.right() - 5.0 * s, ty, 3.0 * s, th), Color::rgba(0, 0, 0, 90), 1.5 * s);
+        }
+        self.scene.pop_clip_rect();
+        self.scene.pop_clip_rect();
+        self.popup = Some(p);
+    }
+
+    /// Events while a drop-down is open; true when consumed.
+    fn popup_event(&mut self, event: &WindowEvent) -> bool {
+        if self.popup.is_none() {
+            return false;
+        }
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32, position.y as f32);
+                if let Some(i) = self.popup_row(x, y) {
+                    let p = self.popup.as_mut().unwrap();
+                    let h = (!p.items[i].disabled).then_some(i);
+                    if h.is_some() && p.hover != h {
+                        p.hover = h;
+                        self.request_redraw();
+                    }
+                }
+                false
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = self.mouse;
+                if !self.popup.as_ref().unwrap().rect.contains(x, y) {
+                    self.close_popup();
+                    return false;
+                }
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * 3.0,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / 20.0,
+                };
+                let p = self.popup.as_mut().unwrap();
+                let max = p.items.len() - p.rows;
+                p.first = (p.first as f32 + dy.round()).clamp(0.0, max as f32) as usize;
+                self.request_redraw();
+                true
+            }
+            WindowEvent::MouseInput { state, .. } => {
+                let (x, y) = self.mouse;
+                let inside = self.popup.as_ref().unwrap().rect.contains(x, y);
+                if !inside {
+                    // A press outside closes the popup and is not passed on.
+                    if *state == ElementState::Pressed {
+                        self.close_popup();
+                    }
+                    return true;
+                }
+                if *state == ElementState::Released {
+                    if let Some(i) = self.popup_row(x, y) {
+                        self.choose_popup(i);
+                    }
+                }
+                true
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                if event.state == ElementState::Pressed {
+                    let k = event.logical_key.clone();
+                    self.popup_key(&k);
+                }
+                true
+            }
+            WindowEvent::Resized(_) | WindowEvent::Focused(false) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.close_popup();
+                false
+            }
+            _ => false,
         }
     }
 
@@ -1947,6 +2229,7 @@ impl Browser {
     // ------------------------------------------------------------------
 
     fn scroll_by(&mut self, dy: f32) {
+        self.close_popup();
         let (_, vh) = self.viewport_css();
         if self.tabs.get(self.active).map_or(false, |t| t.is_settings() && !t.is_unlock()) {
             let max = (self.settings_height - vh).max(0.0);
@@ -2150,6 +2433,11 @@ impl Browser {
         self.request_redraw();
     }
 
+    /// The active tab shows a web page (not a browser page).
+    fn page_tab(&self) -> bool {
+        self.tabs.get(self.active).map_or(false, |t| !t.is_settings() && !t.is_unlock())
+    }
+
     fn focus_address(&mut self) {
         self.address.focused = true;
         self.address.all_selected = !self.address.text.is_empty();
@@ -2209,6 +2497,23 @@ impl Browser {
                     "v" if self.address.focused => {
                         if let Some(p) = self.paste() {
                             self.address.insert(p.trim());
+                        }
+                    }
+                    "a" | "c" | "x" if self.page_tab() => {
+                        let cmd = match c.to_lowercase().as_str() {
+                            "a" => EditCmd::SelectAll,
+                            "c" => EditCmd::Copy,
+                            _ => EditCmd::Cut,
+                        };
+                        if let Some(t) = self.tabs.get(self.active) {
+                            t.content.send(Cmd::Edit(cmd));
+                        }
+                    }
+                    "v" if self.page_tab() && self.tabs.get(self.active).map_or(false, |t| t.editing) => {
+                        if let Some(p) = self.paste() {
+                            if let Some(t) = self.tabs.get(self.active) {
+                                t.content.send(Cmd::Edit(EditCmd::Paste(p)));
+                            }
                         }
                     }
                     "v" => {
@@ -2490,6 +2795,12 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            self.mouse = (position.x as f32, position.y as f32);
+        }
+        if self.popup_event(&event) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {

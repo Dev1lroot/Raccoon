@@ -65,6 +65,7 @@ pub struct Page {
     styles: Option<Styles>,
     root: Option<LayoutBox>,
     display_list: Option<DisplayList>,
+    selection: Option<crate::selection::Selection>,
     viewport: (f32, f32),
     pub content_height: f32,
     dirty: bool,
@@ -234,6 +235,7 @@ impl Page {
             styles: None,
             root: None,
             display_list: None,
+            selection: None,
             viewport: (0.0, 0.0),
             content_height: 0.0,
             dirty: true,
@@ -505,7 +507,7 @@ impl Page {
         let resolve_url = move |s: &str| resolve(&base2, s).map(|u| u.to_string());
         let t_build = std::time::Instant::now();
         let mut root = {
-            let mut b = Builder { doc: &self.doc, styles: &styles, fonts, resolve_url: &resolve_url, svg_urls: &self.svg_urls };
+            let mut b = Builder { doc: &self.doc, styles: &styles, fonts, resolve_url: &resolve_url, svg_urls: &self.svg_urls, edit: self.state.edit };
             b.build_root()
         };
         let d_build = t_build.elapsed();
@@ -880,8 +882,9 @@ impl Page {
 
     pub fn display_list(&mut self, fonts: &FontContext) -> Option<&DisplayList> {
         if self.display_list.is_none() {
+            let sel = self.selection_paint();
             let root = self.root.as_ref()?;
-            self.display_list = Some(paint::build_display_list(root, fonts, &self.images, self.viewport));
+            self.display_list = Some(paint::build_display_list(root, fonts, &self.images, self.viewport, &sel));
         }
         self.display_list.as_ref()
     }
@@ -933,6 +936,89 @@ impl Page {
         }
         self.state.hover = chain;
         needs
+    }
+
+    /// A form control's text lines: its content box and, per line, the
+    /// line rect and where its text starts (layout coordinates).
+    pub fn control_lines(&self, node: NodeId) -> Option<(Rect, Vec<(Rect, f32)>)> {
+        fn find<'a>(b: &'a crate::layout::LayoutBox, n: NodeId) -> Option<&'a crate::layout::LayoutBox> {
+            if b.node == Some(n) && b.ifc.is_some() {
+                return Some(b);
+            }
+            b.children.iter().find_map(|c| find(c, n))
+        }
+        let b = find(self.root.as_ref()?, node)?;
+        let lines = b
+            .lines
+            .iter()
+            .map(|l| {
+                let x = l.frags.iter().find_map(|f| if let crate::layout::Frag::Text { x, .. } = f { Some(*x) } else { None }).unwrap_or(l.rect.x);
+                (l.rect, x)
+            })
+            .collect();
+        Some((b.content, lines))
+    }
+
+    /// Select text from `anchor` to `focus` (layout coordinates), or clear.
+    pub fn set_selection(&mut self, sel: Option<crate::selection::Selection>) {
+        if self.selection != sel {
+            self.selection = sel;
+            self.display_list = None;
+        }
+    }
+
+    pub fn selection(&self) -> Option<crate::selection::Selection> {
+        self.selection
+    }
+
+    /// The selected page text.
+    pub fn selection_text(&self) -> String {
+        match (&self.selection, &self.root) {
+            (Some(s), Some(r)) => crate::selection::text(&crate::selection::runs(r), s),
+            _ => String::new(),
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.set_selection(Some(crate::selection::Selection {
+            anchor: (f32::MIN / 4.0, f32::MIN / 4.0),
+            focus: (f32::MAX / 4.0, f32::MAX / 4.0),
+            mode: crate::selection::Granularity::Char,
+        }));
+    }
+
+    /// Highlight colours for the selected frags (::selection, inherited).
+    fn selection_paint(&self) -> paint::SelPaint {
+        let mut out = paint::SelPaint::new();
+        let (Some(sel), Some(root)) = (&self.selection, &self.root) else { return out };
+        let runs = crate::selection::runs(root);
+        let styles = self.styles.as_ref();
+        for (i, x0, x1) in crate::selection::spans(&runs, sel) {
+            let r = &runs[i];
+            let mut colors = (crate::values::Color::rgb(0xb4, 0xd5, 0xfe), None);
+            if let Some(st) = styles.filter(|s| !s.selection.is_empty()) {
+                let mut n = Some(r.node);
+                while let Some(x) = n {
+                    if let Some(&(bg, fg)) = st.selection.get(&x) {
+                        colors = (if bg.is_transparent() { colors.0 } else { bg }, fg);
+                        break;
+                    }
+                    n = self.doc.node(x).parent;
+                }
+            }
+            out.insert(r.frag as *const crate::layout::Frag as usize, (x0, x1, colors.0, colors.1));
+        }
+        out
+    }
+
+    /// The caret / selection of the text field being edited (None: no
+    /// field is being edited).
+    pub fn set_edit(&mut self, edit: Option<(NodeId, usize, usize)>) {
+        if self.state.edit == edit {
+            return;
+        }
+        self.state.edit = edit;
+        self.layout_changed();
     }
 
     /// Keyboard focus moved: restyle for `:focus` / `:focus-within`.

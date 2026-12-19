@@ -134,7 +134,7 @@ pub struct Span {
 
 #[derive(Debug, Clone)]
 pub enum Atom {
-    Word { glyphs: Vec<ShapedGlyph>, width: f32, ts: u32, node: NodeId, break_before: bool, bidi: crate::font::BidiClass },
+    Word { glyphs: Vec<ShapedGlyph>, width: f32, ts: u32, node: NodeId, break_before: bool, bidi: crate::font::BidiClass, text: Arc<str> },
     Space { width: f32 },
     SpanStart(u32),
     SpanEnd(u32),
@@ -154,7 +154,7 @@ pub struct Ifc {
 
 #[derive(Debug, Clone)]
 pub enum Frag {
-    Text { x: f32, baseline: f32, w: f32, glyphs: Vec<ShapedGlyph>, ts: u32, node: NodeId },
+    Text { x: f32, baseline: f32, w: f32, glyphs: Vec<ShapedGlyph>, ts: u32, node: NodeId, text: Arc<str> },
     /// Background/border of an inline element on one line.
     Span { rect: Rect, span: u32, first: bool, last: bool },
 }
@@ -181,6 +181,9 @@ pub enum Widget {
     Swatch(Color),
     /// A `<select size>` list box: highlighted rows (line indices).
     ListBox { selected: Vec<usize> },
+    /// A text field being edited: the caret (line, x from the line's text
+    /// start) and selected spans (line, x0, x1).
+    Edit { caret: (usize, f32), sel: Vec<(usize, f32, f32)>, single_line: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -1190,8 +1193,8 @@ impl LayoutBox {
             for p in &placed {
                 match p.kind {
                     0 => {
-                        if let Atom::Word { glyphs, ts, node, width, .. } = &ifc.atoms[p.idx] {
-                            frags.push(Frag::Text { x: p.x, baseline: baseline + p.shift, w: *width, glyphs: glyphs.clone(), ts: *ts, node: *node });
+                        if let Atom::Word { glyphs, ts, node, width, text, .. } = &ifc.atoms[p.idx] {
+                            frags.push(Frag::Text { x: p.x, baseline: baseline + p.shift, w: *width, glyphs: glyphs.clone(), ts: *ts, node: *node, text: text.clone() });
                         }
                     }
                     1 => {

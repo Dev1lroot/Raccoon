@@ -8513,8 +8513,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         if (stack_trace_limit == 0)
             goto done;
         if (filename) {
+            /* Raccoon: Firefox stack format, "name@file:line:col" */
             i++;
-            dbuf_printf(&dbuf, "    at %s", filename);
+            dbuf_printf(&dbuf, "@%s", filename);
             if (line_num != -1)
                 dbuf_printf(&dbuf, ":%d:%d", line_num, col_num);
             dbuf_putc(&dbuf, '\n');
@@ -8555,39 +8556,38 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         if (has_prepare) {
             js_new_callsite_data(ctx, &csd[i], sf);
         } else {
+            /* Raccoon: Firefox stack format, "name@file:line:col", with
+               native (built-in) frames left out as Firefox does. */
+            if (!b)
+                goto next_frame;
             /* func_name_str is UTF-8 encoded if needed */
             func_name_str = get_func_name(ctx, sf->cur_func);
-            if (!func_name_str || func_name_str[0] == '\0')
-                str1 = "<anonymous>";
-            else
-                str1 = func_name_str;
-            dbuf_printf(&dbuf, "    at %s", str1);
+            str1 = func_name_str ? func_name_str : "";
+            /* top-level script/eval code has no name in Firefox */
+            if (b->func_name == JS_ATOM__eval_)
+                str1 = "";
+            dbuf_printf(&dbuf, "%s@", str1);
             JS_FreeCString(ctx, func_name_str);
-
-            if (b && sf->cur_pc) {
+            {
                 const char *atom_str;
                 int line_num1, col_num1;
-                uint32_t pc;
 
-                pc = sf->cur_pc - b->byte_code_buf - 1;
-                line_num1 = find_line_num(ctx, b, pc, &col_num1);
                 atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
-                dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
+                dbuf_printf(&dbuf, "%s", atom_str ? atom_str : "");
                 JS_FreeCString(ctx, atom_str);
+                if (sf->cur_pc) {
+                    line_num1 = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, &col_num1);
+                } else {
+                    line_num1 = b->line_num;
+                    col_num1 = b->col_num;
+                }
                 if (line_num1 != -1)
                     dbuf_printf(&dbuf, ":%d:%d", line_num1, col_num1);
-                dbuf_putc(&dbuf, ')');
-            } else if (b) {
-                // FIXME(bnoordhuis) Missing `sf->cur_pc = pc` in bytecode
-                // handler in JS_CallInternal. Almost never user observable
-                // except with intercepting JS proxies that throw exceptions.
-                dbuf_printf(&dbuf, " (missing)");
-            } else {
-                dbuf_printf(&dbuf, " (native)");
             }
             dbuf_putc(&dbuf, '\n');
         }
         i++;
+    next_frame:
 
         /* stop backtrace if JS_EVAL_FLAG_BACKTRACE_BARRIER was used */
         if (backtrace_barrier)
@@ -38841,22 +38841,61 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                               flags, scope_idx);
 }
 
-static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
-                             JSValueConst val, int flags, int scope_idx)
+/* Raccoon: name code compiled by eval() or new Function() the way
+   Firefox does: "<caller file> line <caller line> > eval" (or "> Function").
+   Nested evals chain naturally. Without a JS caller it stays "<input>". */
+static void js_eval_source_name(JSContext *ctx, const char *kind,
+                                char *buf, size_t size)
+{
+    JSStackFrame *sf;
+
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        JSObject *p;
+        JSFunctionBytecode *b;
+        const char *fn;
+        int line, col;
+
+        if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+            continue;
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (!js_class_has_bytecode(p->class_id))
+            continue;
+        b = p->u.func.function_bytecode;
+        line = b->line_num;
+        if (sf->cur_pc)
+            line = find_line_num(ctx, b, sf->cur_pc - b->byte_code_buf - 1, &col);
+        fn = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
+        snprintf(buf, size, "%s line %d > %s", fn ? fn : "", line, kind);
+        JS_FreeCString(ctx, fn);
+        return;
+    }
+    snprintf(buf, size, "<input>");
+}
+
+static JSValue JS_EvalObjectKind(JSContext *ctx, JSValueConst this_obj,
+                                 JSValueConst val, int flags, int scope_idx,
+                                 const char *kind)
 {
     JSValue ret;
     const char *str;
     size_t len;
+    char name[2048];
 
     if (!JS_IsString(val))
         return js_dup(val);
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
-    ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
+    js_eval_source_name(ctx, kind, name, sizeof(name));
+    ret = JS_EvalInternal(ctx, this_obj, str, len, name, 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
+}
 
+static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                             JSValueConst val, int flags, int scope_idx)
+{
+    return JS_EvalObjectKind(ctx, this_obj, val, flags, scope_idx, "eval");
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -42965,7 +43004,7 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
     if (JS_IsException(s))
         goto fail1;
 
-    obj = JS_EvalObject(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
+    obj = JS_EvalObjectKind(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1, "Function");
     JS_FreeValue(ctx, s);
     if (JS_IsException(obj))
         goto fail1;

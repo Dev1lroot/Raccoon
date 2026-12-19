@@ -23,3 +23,17 @@ function into it. Top-level code that is not inside a function (such as
 large inline JSON data) is not kept at all, as before.
 
 `toString()` output is unchanged byte for byte.
+
+### Firefox-style stack traces
+
+`Error.prototype.stack` uses Firefox's format, `name@file:line:col` with one
+frame per line, no frames for built-in (native) functions, and no name for
+top-level code. Code compiled by `eval()` or `new Function()` is named like
+Firefox names it: `<caller file> line <caller line> > eval` (or
+`> Function`), instead of `<input>`. The prelude also removes V8's
+`Error.stackTraceLimit` and `Error.prepareStackTrace`, which Firefox lacks.
+
+## Build script
+
+`build.rs` now also declares `rerun-if-changed=quickjs`; upstream it only
+watches environment variables, so edits to the C sources were not rebuilt.

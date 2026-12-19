@@ -691,10 +691,19 @@
   // Frames that load a document are not supported yet (null).
   const FRAME_WIN = new WeakMap();
   let PLATFORM_GLOBALS = [];
+  // Firefox has no Error.stackTraceLimit / Error.prepareStackTrace (V8's).
+  // The engine keeps the limit once set, so set it and remove both.
+  function firefoxErrors(E) {
+    try { E.stackTraceLimit = 50; } catch (e) {}
+    delete E.stackTraceLimit;
+    delete E.prepareStackTrace;
+  }
+  firefoxErrors(G.Error);
   function frameWindow(el) {
     let w = FRAME_WIN.get(el);
     if (w) return w;
     w = H.newRealm();
+    firefoxErrors(w.Error);
     FRAME_WIN.set(el, w);
     const doc = G.document.implementation.createHTMLDocument("");
     const val = (k, v) => Object.defineProperty(w, k, { value: v, writable: true, configurable: true, enumerable: true });

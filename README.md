@@ -153,26 +153,34 @@ Shortcuts: `Ctrl+L` address bar, `Ctrl+T` / `Ctrl+W` open/close tab,
 middle-click or `Ctrl+click` opens a link in a new tab, and
 `Space` / `PgUp` / `PgDn` / `Home` / `End` scroll.
 
-### Windows
+### Packages for every platform
 
-Native build (MSVC or GNU toolchain): `cargo build --release -p raccoon`.
-Cross-compile from Linux:
+`scripts/build-packages.sh` cross-compiles from Linux and puts the packages
+in `builds/` (not tracked by git):
 
-```sh
-rustup target add x86_64-pc-windows-gnu
-cargo build --release -p raccoon --target x86_64-pc-windows-gnu
+```
+builds/Linux/{x86,ARM,x86_64}/raccoon-VERSION-ARCH.{AppImage,deb}
+builds/Windows/{x86,ARM,x86_64}/raccoon-VERSION-ARCH.exe
+builds/Android/{x86,ARM,x86_64}/raccoon-VERSION-ARCH.apk
 ```
 
-### Android
+`ARM` is 64-bit ARM (aarch64 / arm64). Pass `OS` or `OS/ARCH` to build only
+some of them, for example `scripts/build-packages.sh linux/arm android`.
 
-The app crate also builds as a `cdylib` with a NativeActivity entry point
-(`android_main`). Packaging metadata is in `app/Cargo.toml`.
+- **Linux:** built against glibc 2.31, so the same binary runs on Debian 11,
+  Ubuntu 20.04 and older Armbian images. The `.deb` recommends libvpx, Opus
+  and ALSA for media; they are loaded only when a video plays.
+- **Windows:** a single `.exe` that only needs DLLs Windows ships with.
+- **Android:** a NativeActivity `.apk` per ABI (API 26+, GLES 3), signed with
+  `~/.android/debug.keystore` unless `RACCOON_KEYSTORE` /
+  `RACCOON_KEYSTORE_PASS` name a release key.
 
-```sh
-rustup target add aarch64-linux-android
-cargo install cargo-apk
-cargo apk build --release -p raccoon --lib
-```
+Needs rustup, gcc and mingw-w64, `mksquashfs`, `dpkg-deb`, ImageMagick, and
+the Android SDK + NDK (`ANDROID_HOME`, default `~/Android/Sdk`). zig and
+cargo-zigbuild, used for the ARM and 32-bit cross builds, are installed into
+`builds/.tools` on first use.
+
+A plain native build is still `cargo build --release -p raccoon`.
 
 ## Tests
 

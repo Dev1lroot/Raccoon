@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Raccoon
+GenericName=Web Browser
+Comment=Independent, private, low-memory web browser
+Exec=raccoon %U
+Icon=raccoon
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=raccoon

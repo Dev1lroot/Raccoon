@@ -1749,8 +1749,8 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
             size_t lim = rt->malloc_state.malloc_limit;
             size_t cap = lim - (lim >> 3);
             if (rt->malloc_gc_threshold > cap) {
-                size_t near = rt->malloc_state.malloc_size + (lim >> 5);
-                rt->malloc_gc_threshold = near > cap ? near : cap;
+                size_t soon = rt->malloc_state.malloc_size + (lim >> 5);
+                rt->malloc_gc_threshold = soon > cap ? soon : cap;
             }
         }
     }

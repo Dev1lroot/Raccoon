@@ -483,6 +483,26 @@ impl Browser {
         }
     }
 
+    /// A circular reload arrow drawn from shapes (the "↻" glyph is missing
+    /// from many system fonts, Android's included).
+    fn draw_reload(&mut self, r: Rect, color: Color, bg: Color) {
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let rad = self.s(7.0);
+        let st = self.s(2.0);
+        self.scene.rect(Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), color, rad);
+        let ir = rad - st;
+        self.scene.rect(Rect::new(cx - ir, cy - ir, ir * 2.0, ir * 2.0), bg, ir);
+        // Open the upper-right quadrant.
+        self.scene.rect(Rect::new(cx + self.s(0.5), cy - rad - self.s(1.0), rad + self.s(1.0), rad + self.s(0.5)), bg, 0.0);
+        // Arrowhead at the top end of the arc, pointing clockwise.
+        let tip = (cx + self.s(3.0), cy - rad + st / 2.0);
+        let len = self.s(5.0);
+        for deg in [45.0f32, -45.0] {
+            let bar = Rect::new(tip.0 - len, tip.1 - st / 2.0, len + st / 2.0, st);
+            self.scene.rect_rotated(bar, color, st / 2.0, deg, tip.0, tip.1);
+        }
+    }
+
     /// A cog drawn from shapes, so no symbol font has to be loaded.
     fn draw_cog(&mut self, r: Rect, color: Color, bg: Color) {
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
@@ -2258,10 +2278,15 @@ impl Browser {
         .enumerate()
         {
             let r = self.button_rect(i);
-            if self.hover == hit && enabled {
+            let hovered = self.hover == hit && enabled;
+            if hovered {
                 self.scene.rect(r, theme::HOVER, self.s(16.0));
             }
-            self.icon(r, glyph, if enabled { theme::TEXT } else { theme::DISABLED }, self.s(18.0));
+            if glyph == "↻" {
+                self.draw_reload(r, theme::TEXT, if hovered { theme::HOVER_ON_TOOLBAR } else { theme::TOOLBAR });
+            } else {
+                self.icon(r, glyph, if enabled { theme::TEXT } else { theme::DISABLED }, self.s(18.0));
+            }
         }
 
         let sr = self.settings_rect();
@@ -2505,8 +2530,9 @@ impl Browser {
     fn click(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         let (x, y) = self.mouse;
         let hit = self.hit(x, y);
-        if hit != Hit::Address {
+        if hit != Hit::Address && self.address.focused {
             self.address.focused = false;
+            self.hide_soft_keyboard();
         }
         match (hit, button) {
             (Hit::Tab(i), MouseButton::Middle) | (Hit::CloseTab(i), _) => self.close_tab(i, event_loop),
@@ -2596,6 +2622,14 @@ impl Browser {
             app.show_soft_input(true);
         }
         self.request_redraw();
+    }
+
+    /// Close the Android on-screen keyboard (no-op elsewhere).
+    fn hide_soft_keyboard(&self) {
+        #[cfg(target_os = "android")]
+        if let Some(app) = &self.android_app {
+            app.hide_soft_input(false);
+        }
     }
 
     fn copy(&mut self, s: &str) {
@@ -2718,6 +2752,7 @@ impl Browser {
                 Key::Named(NamedKey::Enter) => {
                     let url = raccoon_net::fixup_input(&self.address.text);
                     self.address.focused = false;
+                    self.hide_soft_keyboard();
                     let a = self.active;
                     if self.tabs.is_empty() {
                         self.open_tab(url, true);
@@ -3076,7 +3111,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                     self.set_page_fullscreen(false);
                 } else if event.state == ElementState::Pressed {
                     let text = event.text.as_ref().map(|s| s.to_string());
-                    self.key(&event.logical_key, text.as_deref(), event_loop);
+                    // Android's key map gives Enter/Tab as characters.
+                    let key = match &event.logical_key {
+                        Key::Character(c) if c == "\n" || c == "\r" => Key::Named(NamedKey::Enter),
+                        Key::Character(c) if c == "\t" => Key::Named(NamedKey::Tab),
+                        k => k.clone(),
+                    };
+                    self.key(&key, text.as_deref(), event_loop);
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Commit(s)) => {

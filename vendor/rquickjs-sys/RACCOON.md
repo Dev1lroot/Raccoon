@@ -91,3 +91,14 @@ which can be above `malloc_limit`: a page then fails with "out of memory"
 while cyclic garbage is still held. With a limit set, the threshold is capped
 at 7/8 of the limit (or 1/32 of the limit above the current heap once the
 heap is past that), so collections run before the limit is reached.
+
+## Extra bundled bindings
+
+`src/bindings/` also holds bindings generated with bindgen for
+`i686-pc-windows-gnu`, `aarch64-linux-android`, `x86_64-linux-android` and
+`i686-linux-android`. `aarch64-pc-windows-gnullvm` reuses the
+`x86_64-pc-windows-gnu` file: both are LLP64 MinGW targets with the same
+layout, and bindgen cannot parse the `gnullvm` triple.
+
+The GC threshold patch avoids the name `near`, which Windows headers define
+as a macro.

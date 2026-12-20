@@ -8,6 +8,8 @@ use std::thread::JoinHandle;
 use raccoon_gfx::RgbaImage;
 use raccoon_net::{Response, Url};
 
+use crate::devtools::NetEntry;
+
 /// Identifies the navigation a request belongs to, so stale results from a
 /// page the user already left can be dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,6 +27,9 @@ pub enum LoadEvent {
     Font { id: NavId, url: Url, data: Option<Vec<u8>> },
     /// A fetch()/XMLHttpRequest issued by page script.
     Fetch { id: NavId, request: u32, result: Result<Response, String> },
+    /// A request finished (for the developer tools' Requests panel). Sent
+    /// after the event carrying its result.
+    Net { id: NavId, entry: crate::devtools::NetEntry },
 }
 
 enum Kind {
@@ -132,50 +137,80 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
         };
         let Job { id, url, referrer, kind } = job;
         let r = referrer.as_ref();
-        let text_of = |dest| {
-            fetch_as(&url, dest, r).ok().filter(|r| r.status < 400).map(|r| raccoon_net::decode_text(&r.body, &r.content_type))
+        let started = std::time::Instant::now();
+        // What the Requests panel shows about a finished request.
+        let record = |method: &str, kind: &'static str, url: &Url, res: &Result<Response, String>| {
+            let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            let entry = match res {
+                Ok(resp) => NetEntry { method: method.to_owned(), url: url.to_string(), kind, status: resp.status, mime: resp.mime(), size: resp.body.len(), ms, error: None },
+                Err(e) => NetEntry { method: method.to_owned(), url: url.to_string(), kind, status: 0, mime: String::new(), size: 0, ms, error: Some(e.clone()) },
+            };
+            LoadEvent::Net { id, entry }
+        };
+        let text_of = |res: &Result<Response, String>| {
+            res.as_ref().ok().filter(|r| r.status < 400).map(|r| raccoon_net::decode_text(&r.body, &r.content_type))
         };
         match kind {
             Kind::Document => {
                 let result = fetch_as(&url, Dest::Document, r);
+                let net = record("GET", "document", &url, &result);
                 sink(LoadEvent::Document { id, requested: url, result });
+                sink(net);
             }
             Kind::DocumentPost(req) => {
                 let result = raccoon_net::request(&req);
+                let net = record("POST", "document", &url, &result);
                 sink(LoadEvent::Document { id, requested: url, result });
+                sink(net);
             }
             Kind::Stylesheet => {
-                let text = text_of(Dest::Style);
+                let res = fetch_as(&url, Dest::Style, r);
+                let net = record("GET", "stylesheet", &url, &res);
+                let text = text_of(&res);
+                drop(res);
                 sink(LoadEvent::Stylesheet { id, url, text });
+                sink(net);
             }
             Kind::Script => {
-                let text = text_of(Dest::Script);
+                let res = fetch_as(&url, Dest::Script, r);
+                let net = record("GET", "script", &url, &res);
+                let text = text_of(&res);
+                drop(res);
                 sink(LoadEvent::Script { id, url, text });
+                sink(net);
             }
             Kind::Image if !raccoon_gfx::quality::images() => {
                 sink(LoadEvent::Image { id, url, image: None });
             }
             Kind::Image => {
-                let image = fetch_as(&url, Dest::Image, r)
+                let res = fetch_as(&url, Dest::Image, r);
+                let net = record("GET", "img", &url, &res);
+                let image = res
                     .ok()
                     .filter(|r| r.status < 400)
                     .and_then(|r| raccoon_gfx::decode_image_typed(&r.body, &r.content_type, url.as_str()))
                     .map(Arc::new);
                 sink(LoadEvent::Image { id, url, image });
+                sink(net);
             }
             Kind::Font => {
                 // Fonts over 8 MiB (huge CJK or emoji fonts) are skipped:
                 // they would cost far more memory than they are worth.
-                let data = fetch_as(&url, Dest::Font, r)
+                let res = fetch_as(&url, Dest::Font, r);
+                let net = record("GET", "font", &url, &res);
+                let data = res
                     .ok()
                     .filter(|r| r.status < 400 && r.body.len() <= 8 << 20)
                     .and_then(|r| raccoon_engine::font::decode_web_font(&r.body))
                     .filter(|d| d.len() <= 16 << 20);
                 sink(LoadEvent::Font { id, url, data });
+                sink(net);
             }
             Kind::Fetch(request, req) => {
                 let result = raccoon_net::request(&req);
+                let net = record(&req.method.to_ascii_uppercase(), "fetch", &url, &result);
                 sink(LoadEvent::Fetch { id, request, result });
+                sink(net);
             }
         }
     }

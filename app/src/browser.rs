@@ -51,6 +51,10 @@ struct SelectPopup {
 
 const POPUP_MAX_ROWS: usize = 20;
 use crate::loader::{LoadEvent, Loader};
+
+#[path = "browser_devtools.rs"]
+mod devtools_ui;
+use devtools_ui::{DevHit, DevPanel, Tool};
 use crate::memory::{self, Pressure, SwapDir};
 use crate::plugins::{self, ActivePlugin, PluginInfo};
 use crate::profile::{self, Profile};
@@ -275,6 +279,8 @@ enum Hit {
     Address,
     Scrollbar,
     Content,
+    /// The developer tools panel.
+    DevTools,
     None,
 }
 
@@ -365,6 +371,8 @@ pub struct Browser {
     active: usize,
     next_tab_id: u64,
     address: TextField,
+    /// The developer tools panel (F12), when open.
+    devtools: Option<DevPanel>,
     mouse: (f32, f32),
     hover: Hit,
     hover_link: Option<Url>,
@@ -447,6 +455,7 @@ impl Browser {
             active: 0,
             next_tab_id: 1,
             address: TextField::default(),
+            devtools: None,
             mouse: (0.0, 0.0),
             hover: Hit::None,
             hover_link: None,
@@ -479,7 +488,8 @@ impl Browser {
 
     fn content_rect(&self) -> Rect {
         let top = if self.page_fullscreen { 0.0 } else { self.s(CHROME_H).round() };
-        Rect::new(0.0, top, self.size.0 as f32, (self.size.1 as f32 - top).max(0.0))
+        let bottom = self.devtools_rect().map_or(self.size.1 as f32, |r| r.y.round());
+        Rect::new(0.0, top, self.size.0 as f32, (bottom - top).max(0.0))
     }
 
     /// Viewport size in CSS pixels.
@@ -613,6 +623,12 @@ impl Browser {
                 return Hit::Address;
             }
             return Hit::None;
+        }
+        if let Some(r) = self.devtools_rect() {
+            // The top edge (resize handle) reaches a little into the page.
+            if y >= r.y - self.s(3.0) {
+                return Hit::DevTools;
+            }
         }
         if let Some((track, _)) = self.scrollbar() {
             if track.contains(x, y) {
@@ -1134,7 +1150,8 @@ impl Browser {
             | LoadEvent::Image { id, .. }
             | LoadEvent::Script { id, .. }
             | LoadEvent::Font { id, .. }
-            | LoadEvent::Fetch { id, .. } => *id,
+            | LoadEvent::Fetch { id, .. }
+            | LoadEvent::Net { id, .. } => *id,
         };
         let Some(i) = self.tab_by_id(id.tab) else { return };
         let tab = &mut self.tabs[i];
@@ -1156,6 +1173,9 @@ impl Browser {
     }
 
     fn on_content(&mut self, tab_id: u64, update: Update) {
+        if matches!(update, Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. }) {
+            return self.devtools_update(tab_id, update);
+        }
         let Some(i) = self.tab_by_id(tab_id) else { return };
         let active = i == self.active;
         // Fullscreen follows the active page; a new document leaves it.
@@ -1308,6 +1328,7 @@ impl Browser {
             }
             Update::Fullscreen(_) => {}
             Update::SelectPopup { .. } | Update::Copy(_) | Update::ContextMenu { .. } => {}
+            Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. } => {}
             Update::ScrollTo(y) => {
                 let max = (tab.content_height() - vh).max(0.0);
                 tab.scroll_y = y.clamp(0.0, max);
@@ -1480,6 +1501,7 @@ impl Browser {
                 );
             }
         }
+        self.draw_devtools();
         if !self.page_fullscreen {
             self.draw_chrome();
         }
@@ -2579,7 +2601,14 @@ impl Browser {
             Some(_) if hit == Hit::Content => (None, self.settings_hits.iter().any(|(r, _)| r.contains(self.mouse.0, self.mouse.1))),
             _ => (None, false),
         };
-        let cursor = if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload | Hit::Settings) {
+        let dev = if hit == Hit::DevTools { self.devtools_hit_at(self.mouse.0, self.mouse.1) } else { None };
+        let cursor = if dev == Some(DevHit::Resize) {
+            CursorIcon::RowResize
+        } else if dev == Some(DevHit::Input) {
+            CursorIcon::Text
+        } else if dev.is_some() {
+            CursorIcon::Pointer
+        } else if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload | Hit::Settings) {
             CursorIcon::Pointer
         } else if hit == Hit::Address {
             CursorIcon::Text
@@ -2702,6 +2731,9 @@ impl Browser {
     }
 
     fn focus_address(&mut self) {
+        if let Some(p) = &mut self.devtools {
+            p.input.focused = false;
+        }
         self.address.focused = true;
         self.address.all_selected = !self.address.text.is_empty();
         self.address.caret = self.address.len();
@@ -2741,6 +2773,31 @@ impl Browser {
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let alt = self.modifiers.alt_key();
         let mut forward = false;
+        // Developer tools: F12, Ctrl+Shift+I, and Ctrl+Shift+K / C for the
+        // console / inspector, as in Firefox.
+        let shift = self.modifiers.shift_key();
+        let dev_tool = match key {
+            Key::Named(NamedKey::F12) => Some(None),
+            Key::Character(c) if ctrl && shift => match c.to_lowercase().as_str() {
+                "i" => Some(None),
+                "k" => Some(Some(Tool::Console)),
+                "c" => Some(Some(Tool::Code)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(tool) = dev_tool {
+            if tool.is_some() && self.devtools.is_some() {
+                // Switch to that tool (or close when it is already shown).
+                self.toggle_devtools(tool);
+            } else {
+                self.toggle_devtools(tool);
+            }
+            return;
+        }
+        if self.devtools_key(key, text, ctrl) {
+            return;
+        }
         // Global shortcuts.
         match key {
             Key::Character(c) if ctrl => {
@@ -3108,6 +3165,9 @@ impl ApplicationHandler<UserEvent> for Browser {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = (position.x as f32, position.y as f32);
+                if self.devtools_drag(self.mouse.1) {
+                    return;
+                }
                 if let Some(off) = self.drag_scroll {
                     if let Some((track, thumb)) = self.scrollbar() {
                         let (_, vh) = self.viewport_css();
@@ -3136,13 +3196,26 @@ impl ApplicationHandler<UserEvent> for Browser {
                     MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
                     MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.scale,
                 };
-                self.scroll_by(dy);
+                if self.hit(self.mouse.0, self.mouse.1) == Hit::DevTools {
+                    self.devtools_scroll(dy);
+                } else {
+                    self.scroll_by(dy);
+                }
                 self.update_hover();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let hit = self.hit(self.mouse.0, self.mouse.1);
                 match state {
                     ElementState::Pressed => {
+                        if hit == Hit::DevTools {
+                            if button == MouseButton::Left {
+                                self.devtools_press(self.mouse.0, self.mouse.1);
+                            }
+                            return;
+                        }
+                        if let Some(p) = &mut self.devtools {
+                            p.input.focused = false;
+                        }
                         if hit == Hit::Content && matches!(button, MouseButton::Left | MouseButton::Middle) {
                             self.page_mouse_down(button);
                         }
@@ -3166,6 +3239,11 @@ impl ApplicationHandler<UserEvent> for Browser {
                     ElementState::Released => {
                         if self.drag_scroll.take().is_some() {
                             return;
+                        }
+                        if let Some(p) = &mut self.devtools {
+                            if p.resizing.take().is_some() || hit == Hit::DevTools {
+                                return;
+                            }
                         }
                         if matches!(button, MouseButton::Left | MouseButton::Middle) {
                             self.click(button, event_loop);
@@ -3227,7 +3305,10 @@ impl ApplicationHandler<UserEvent> for Browser {
                 }
             }
             WindowEvent::Ime(winit::event::Ime::Commit(s)) => {
-                if self.address.focused {
+                if let Some(p) = self.devtools.as_mut().filter(|p| p.input.focused) {
+                    p.input.insert(&s);
+                    self.request_redraw();
+                } else if self.address.focused {
                     self.address.insert(&s);
                     self.request_redraw();
                 }

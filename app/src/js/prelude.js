@@ -454,7 +454,7 @@
     return [x, y];
   }
   function reportError(err) {
-    try { H.log(2, (err && err.stack) ? String(err) + "\n" + err.stack : String(err)); } catch (e) {}
+    try { H.log(2, "Uncaught " + ((err && err.stack) ? String(err) + "\n" + err.stack : String(err))); } catch (e) {}
   }
 
   // ---------------------------------------------------------------------
@@ -3208,13 +3208,111 @@
       },
     },
   };
+  // How the console shows a value (Firefox-like, kept short).
+  const devFmt = (v, depth, quote) => {
+    const t = typeof v;
+    if (v === null) return "null";
+    if (t === "undefined") return "undefined";
+    if (t === "string") return quote ? JSON.stringify(v.length > 2000 ? v.slice(0, 2000) + "…" : v) : v;
+    if (t === "bigint") return String(v) + "n";
+    if (t === "number" || t === "boolean") return Object.is(v, -0) ? "-0" : String(v);
+    if (t === "symbol") return v.toString();
+    try {
+      if (t === "function") return (/^class\b/.test(Function.prototype.toString.call(v)) ? "class " : "function ") + (v.name || "") + "()";
+      if (v instanceof Error) return String(v) + (depth === 0 && v.stack ? "\n" + v.stack : "");
+      if (typeof v.nodeType === "number" && typeof v.nodeName === "string") {
+        if (v.nodeType === 1) {
+          let o = "<" + v.localName;
+          if (v.id) o += ' id="' + v.id + '"';
+          const c = v.getAttribute && v.getAttribute("class");
+          if (c) o += ' class="' + c + '"';
+          return o + ">";
+        }
+        if (v.nodeType === 3) return "#text " + JSON.stringify(String(v.data).slice(0, 200));
+        if (v.nodeType === 9) return "HTMLDocument " + (G.location ? G.location.href : "");
+        return v.nodeName;
+      }
+      if (v === G) return "Window " + (G.location ? G.location.href : "");
+      const name = (v.constructor && v.constructor.name) || "Object";
+      if (Array.isArray(v) || ArrayBuffer.isView(v)) {
+        const n = v.length;
+        if (depth > 1) return name + "(" + n + ")";
+        const items = [];
+        for (let i = 0; i < Math.min(n, 100); i++) items.push(devFmt(v[i], depth + 1, true));
+        return name + "(" + n + ") [ " + items.join(", ") + (n > 100 ? ", …" : "") + " ]";
+      }
+      if (v instanceof Map || v instanceof Set) {
+        if (depth > 1) return name + "(" + v.size + ")";
+        const items = [];
+        for (const e of v) { if (items.length >= 50) { items.push("…"); break; } items.push(v instanceof Map ? devFmt(e[0], depth + 1, true) + " → " + devFmt(e[1], depth + 1, true) : devFmt(e, depth + 1, true)); }
+        return name + "(" + v.size + ") { " + items.join(", ") + " }";
+      }
+      if (v instanceof Promise) return "Promise { … }";
+      if (v instanceof Date) return "Date " + (isNaN(v) ? "Invalid Date" : v.toISOString());
+      if (v instanceof RegExp) return String(v);
+      if (depth > 1) return (name === "Object" ? "" : name + " ") + "{…}";
+      const keys = Object.keys(v);
+      const parts = keys.slice(0, 40).map(k => (/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k)) + ": " + devFmt(v[k], depth + 1, true));
+      return (name === "Object" ? "" : name + " ") + "{ " + parts.join(", ") + (keys.length > 40 ? ", …" : "") + " }";
+    } catch (e) {
+      return Object.prototype.toString.call(v);
+    }
+  };
+  // printf-style substitution (%s %d %i %f %o %O %c) on a leading string.
+  const devArgs = (a) => {
+    const out = [];
+    let i = 0;
+    if (typeof a[0] === "string" && a[0].includes("%")) {
+      i = 1;
+      out.push(a[0].replace(/%[sdifoOc%]/g, (m) => {
+        if (m === "%%") return "%";
+        if (i >= a.length) return m;
+        const x = a[i++];
+        switch (m) {
+          case "%c": return "";
+          case "%s": return typeof x === "string" ? x : devFmt(x, 1, false);
+          case "%d": case "%i": return typeof x === "symbol" ? "NaN" : String(parseInt(x, 10));
+          case "%f": return typeof x === "symbol" ? "NaN" : String(parseFloat(x));
+          default: return devFmt(x, 1, true);
+        }
+      }));
+    }
+    for (; i < a.length; i++) out.push(typeof a[i] === "string" ? a[i] : devFmt(a[i], 0, true));
+    return out.join(" ");
+  };
+  H.hookDevEval = function (code) {
+    let v;
+    try {
+      v = (0, eval)(code);
+    } catch (e) {
+      // Frames of the console's own eval are noise.
+      const st = e instanceof Error && e.stack ? String(e.stack).split("\n").filter(l => l.trim() && !/eval_script|> eval/.test(l)).join("\n") : "";
+      return [false, "Uncaught " + (e instanceof Error ? String(e) + (st ? "\n" + st : "") : devFmt(e, 1, true))];
+    }
+    return [true, devFmt(v, 0, true)];
+  };
   const consoleImpl = {};
-  for (const [name, level] of [["log", 0], ["info", 0], ["debug", 0], ["trace", 0], ["warn", 1], ["error", 2], ["assert", 2], ["table", 0], ["dir", 0], ["group", 0], ["groupCollapsed", 0], ["groupEnd", 0], ["time", 0], ["timeEnd", 0], ["timeLog", 0], ["count", 0], ["countReset", 0], ["clear", 0]]) {
+  const counts = new Map(), timers = new Map();
+  for (const [name, level] of [["log", 0], ["info", 0], ["debug", 0], ["trace", 0], ["warn", 1], ["error", 2], ["assert", 2], ["table", 0], ["dir", 0], ["dirxml", 0], ["group", 0], ["groupCollapsed", 0]]) {
     consoleImpl[name] = function (...a) {
-      if (name === "assert") { if (a[0]) return; a = a.slice(1); }
-      H.log(level, a.map(x => { try { return typeof x === "string" ? x : x instanceof Error ? String(x) : JSON.stringify(x); } catch (e) { return String(x); } }).join(" "));
+      if (name === "assert") { if (a[0]) return; a = a.slice(1); a.unshift("Assertion failed:"); }
+      if ((name === "group" || name === "groupCollapsed") && !a.length) return;
+      H.log(level, devArgs(a));
     };
   }
+  consoleImpl.groupEnd = consoleImpl.clear = function () {};
+  consoleImpl.count = function (label = "default") { const n = (counts.get(label) || 0) + 1; counts.set(label, n); H.log(0, label + ": " + n); };
+  consoleImpl.countReset = function (label = "default") { counts.delete(label); };
+  consoleImpl.time = function (label = "default") { timers.set(String(label), G.performance ? G.performance.now() : Date.now()); };
+  const timeMsg = (label, end) => {
+    label = String(label);
+    if (!timers.has(label)) return;
+    const ms = (G.performance ? G.performance.now() : Date.now()) - timers.get(label);
+    if (end) timers.delete(label);
+    H.log(0, label + ": " + ms.toFixed(0) + " ms" + (end ? " - timer ended" : ""));
+  };
+  consoleImpl.timeLog = function (label = "default") { timeMsg(label, false); };
+  consoleImpl.timeEnd = function (label = "default") { timeMsg(label, true); };
   class Audio extends HTMLAudioElement { constructor(src) { const a = G.document.createElement("audio"); a.preload = "auto"; if (src !== undefined) a.src = src; return a; } }
   class Image extends HTMLImageElement { constructor(w, h) { const i = G.document.createElement("img"); if (w) i.width = w; if (h) i.height = h; return i; } }
   class Option extends HTMLOptionElement { constructor(t, v) { const o = G.document.createElement("option"); if (t) o.textContent = t; if (v !== undefined) o.value = v; return o; } }

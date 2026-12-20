@@ -12,6 +12,7 @@ pub mod memory;
 pub mod media;
 pub mod idb;
 pub mod viewer;
+pub mod devtools;
 
 use raccoon_net::Url;
 use winit::event_loop::EventLoop;

@@ -209,6 +209,12 @@ pub enum Cmd {
     Stop,
     /// Wake the loop (after unfreezing).
     Wake,
+    /// The developer tools attached to (true) or left (false) this tab.
+    DevAttach(bool),
+    /// Run code typed into the developer tools console.
+    DevEval(String),
+    /// The inspector wants the children of a node (-1: the document).
+    DevDom(i64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -287,6 +293,14 @@ pub enum Update {
     Playing(bool),
     /// A new frame of a playing video (sent by the player thread).
     MediaFrame { nav: u64, key: Arc<str>, image: Arc<raccoon_gfx::RgbaImage> },
+    /// Developer tools: a new document replaced the old one.
+    DevReset,
+    /// Developer tools: console messages (appended).
+    DevConsole(Vec<crate::devtools::ConsoleEntry>),
+    /// Developer tools: finished requests (appended).
+    DevNet(Vec<crate::devtools::NetEntry>),
+    /// Developer tools: the children of node `parent` (-1: the document).
+    DevDom { parent: i64, children: Vec<crate::devtools::DomLine> },
 }
 
 pub type UpdateSink = Arc<dyn Fn(u64, Update) + Send + Sync>;
@@ -402,6 +416,8 @@ struct Doc {
     /// requestIdleCallback is waiting for the event loop to go idle.
     idle: bool,
     out: Vec<Update>,
+    /// Console messages for the developer tools (shared with Content).
+    dev_log: Rc<RefCell<Vec<crate::devtools::ConsoleEntry>>>,
     /// Elements that scrolled since their last `scroll` event.
     scrolled: Vec<NodeId>,
     /// Text field selections (anchor, focus) in chars; absent = caret at end.
@@ -779,6 +795,16 @@ struct Content {
     undo_doc: usize,
     last_media_poll: Instant,
     media_playing: bool,
+    /// Developer tools: a panel is attached and gets updates.
+    dev_attached: bool,
+    /// The last console messages and requests of the current document.
+    dev_console: VecDeque<crate::devtools::ConsoleEntry>,
+    dev_net: VecDeque<crate::devtools::NetEntry>,
+    /// Console messages logged since the last flush (shared with the
+    /// document and the script runtime).
+    dev_log: Rc<RefCell<Vec<crate::devtools::ConsoleEntry>>>,
+    /// Promise rejections without a handler yet: (promise address, message).
+    rejections: Rc<RefCell<Vec<(usize, String)>>>,
 }
 
 impl Content {
@@ -843,6 +869,11 @@ impl Content {
             undo_doc: 0,
             last_media_poll: now,
             media_playing: false,
+            dev_attached: false,
+            dev_console: VecDeque::new(),
+            dev_net: VecDeque::new(),
+            dev_log: Rc::new(RefCell::new(Vec::new())),
+            rejections: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -1288,7 +1319,77 @@ impl Content {
             Cmd::Wake => {
                 self.last_stats = None;
             }
+            Cmd::DevAttach(on) => {
+                self.dev_attached = on;
+                if on {
+                    self.flush_dev();
+                    self.send(Update::DevReset);
+                    self.send(Update::DevConsole(self.dev_console.iter().cloned().collect()));
+                    self.send(Update::DevNet(self.dev_net.iter().cloned().collect()));
+                }
+            }
+            Cmd::DevEval(code) => self.dev_eval(code),
+            Cmd::DevDom(parent) => {
+                let children = match &self.doc {
+                    Some(doc) => {
+                        let d = doc.borrow();
+                        let p = if parent < 0 { None } else { Some(NodeId(parent as u32)) };
+                        crate::devtools::dom_children(&d.page.doc, p)
+                    }
+                    None => Vec::new(),
+                };
+                self.send(Update::DevDom { parent, children });
+            }
         }
+    }
+
+    /// Moves logged console messages into the tab's buffer, and to the
+    /// developer tools when they are attached.
+    fn flush_dev(&mut self) {
+        // Rejections still unhandled at the end of the task.
+        let unhandled: Vec<(usize, String)> = std::mem::take(&mut *self.rejections.borrow_mut());
+        for (_, msg) in unhandled {
+            if js_log_enabled() {
+                eprintln!("raccoon[js tab {}]: unhandled rejection: {}", self.tab, msg.chars().take(600).collect::<String>());
+            }
+            push_dev_log(&self.dev_log, crate::devtools::ConsoleEntry::new(crate::devtools::ConsoleLevel::Error, format!("Uncaught (in promise) {}", msg.trim_end())));
+        }
+        let new: Vec<crate::devtools::ConsoleEntry> = std::mem::take(&mut *self.dev_log.borrow_mut());
+        if new.is_empty() {
+            return;
+        }
+        for e in &new {
+            if self.dev_console.len() >= crate::devtools::MAX_ENTRIES {
+                self.dev_console.pop_front();
+            }
+            self.dev_console.push_back(e.clone());
+        }
+        if self.dev_attached {
+            self.send(Update::DevConsole(new));
+        }
+    }
+
+    /// Runs console input in the page (like typing into Firefox's console).
+    fn dev_eval(&mut self, code: String) {
+        use crate::devtools::{ConsoleEntry, ConsoleLevel};
+        push_dev_log(&self.dev_log, ConsoleEntry::new(ConsoleLevel::Input, code.as_str()));
+        if self.js.is_none() {
+            push_dev_log(&self.dev_log, ConsoleEntry::new(ConsoleLevel::Error, "JavaScript is not running in this page."));
+        } else {
+            let result: Rc<RefCell<Option<(bool, String)>>> = Rc::new(RefCell::new(None));
+            let r2 = result.clone();
+            self.call_js(move |ctx| {
+                let f: Function = hook(&ctx, "hookDevEval")?;
+                let r: rquickjs::Array = f.call((code,))?;
+                let (ok, text): (bool, String) = (r.get(0)?, r.get(1)?);
+                *r2.borrow_mut() = Some((ok, text));
+                Ok(())
+            });
+            let (ok, text) = result.borrow_mut().take().unwrap_or((false, "The code could not be run.".into()));
+            push_dev_log(&self.dev_log, ConsoleEntry::new(if ok { ConsoleLevel::Result } else { ConsoleLevel::Error }, text));
+            self.need_frame = true;
+        }
+        self.flush_out();
     }
 
     // ------------------------------------------------------------------
@@ -1297,6 +1398,18 @@ impl Content {
 
     fn on_load(&mut self, ev: LoadEvent) {
         match ev {
+            LoadEvent::Net { id, entry } => {
+                if id.nav != self.nav {
+                    return;
+                }
+                if self.dev_net.len() >= crate::devtools::MAX_ENTRIES {
+                    self.dev_net.pop_front();
+                }
+                self.dev_net.push_back(entry.clone());
+                if self.dev_attached {
+                    self.send(Update::DevNet(vec![entry]));
+                }
+            }
             LoadEvent::Document { id, requested, result } => {
                 if id.nav != self.nav {
                     return;
@@ -1454,6 +1567,14 @@ impl Content {
         // Tear down the previous document and its sandbox.
         self.js = None;
         self.doc = None;
+        // The developer tools start over with the new document.
+        self.dev_log.borrow_mut().clear();
+        self.rejections.borrow_mut().clear();
+        self.dev_console.clear();
+        self.dev_net.clear();
+        if self.dev_attached {
+            self.send(Update::DevReset);
+        }
         self.ordered.clear();
         self.async_scripts.clear();
         self.tasks.clear();
@@ -1492,6 +1613,7 @@ impl Content {
             raf: false,
             idle: false,
             out: Vec::new(),
+            dev_log: self.dev_log.clone(),
             scrolled: Vec::new(),
             submits: Vec::new(),
             named_ids: Default::default(),
@@ -1586,21 +1708,37 @@ impl Content {
         let imports: ImportMap = Rc::new(RefCell::new(Vec::new()));
         rt.set_loader(UrlResolver { imports: imports.clone() }, UrlLoader { referrer: url.clone() });
         let guard = Rc::new(Guard { deadline: Cell::new(Instant::now() + Duration::from_secs(3600)), timed_out: Cell::new(false) });
-        if js_log_enabled() {
-            let tab = self.tab;
-            rt.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, _p, reason, handled| {
+        {
+            // A rejection without a handler is only reported if no handler
+            // was attached by the time the task finished (flush_dev), as
+            // browsers do; QuickJS calls back again with `handled` when one
+            // is attached later.
+            let pending = self.rejections.clone();
+            rt.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, p, reason, handled| {
+                // The promise's address identifies it until the report.
+                let key = unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(p.as_raw()) } as usize;
                 if handled {
+                    pending.borrow_mut().retain(|(k, _)| *k != key);
                     return;
                 }
-                let msg = match reason.as_object() {
-                    Some(o) => {
-                        let m: String = o.get("message").unwrap_or_default();
-                        let st: String = o.get("stack").unwrap_or_default();
-                        format!("{m}\n{st}")
-                    }
-                    None => format!("{reason:?}"),
+                let msg = if let Some(o) = reason.as_object() {
+                    let m: String = o.get("message").unwrap_or_default();
+                    let n: String = o.get("name").unwrap_or_default();
+                    let st: String = o.get("stack").unwrap_or_default();
+                    if n.is_empty() && m.is_empty() { "Object".into() } else if n.is_empty() { format!("{m}\n{st}") } else { format!("{n}: {m}\n{st}") }
+                } else if let Some(s) = reason.as_string() {
+                    s.to_string().unwrap_or_default()
+                } else if reason.is_undefined() {
+                    "undefined".into()
+                } else if reason.is_null() {
+                    "null".into()
+                } else {
+                    reason.as_number().map(|n| n.to_string()).or_else(|| reason.as_bool().map(|b| b.to_string())).unwrap_or_default()
                 };
-                eprintln!("raccoon[js tab {tab}]: unhandled rejection: {}", msg.chars().take(600).collect::<String>());
+                let mut q = pending.borrow_mut();
+                if q.len() < 200 {
+                    q.push((key, msg));
+                }
             })));
         }
         {
@@ -2250,6 +2388,9 @@ impl Content {
                 eprintln!("raccoon[js tab {}]: error: {e}", self.tab);
             }
         }
+        for e in &errors {
+            push_dev_log(&self.dev_log, crate::devtools::ConsoleEntry::new(crate::devtools::ConsoleLevel::Error, format!("Uncaught {e}")));
+        }
         if timed_out {
             js.timeouts += 1;
             eprintln!("raccoon: tab {}: a script ran longer than {}s and was stopped", self.tab, self.settings.js_time_limit_s);
@@ -2286,6 +2427,7 @@ impl Content {
     }
 
     fn flush_out(&mut self) {
+        self.flush_dev();
         let Some(doc) = &self.doc else { return };
         let out = std::mem::take(&mut doc.borrow_mut().out);
         for u in out {
@@ -3490,6 +3632,17 @@ fn new_realm<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
 
 /// Run a classic script. `name` is what stack traces and error reports
 /// show: the script URL, or the page URL for inline scripts.
+/// Adds a console message for the developer tools (bounded, so a page
+/// logging in a loop cannot grow memory while nobody flushes).
+fn push_dev_log(log: &Rc<RefCell<Vec<crate::devtools::ConsoleEntry>>>, e: crate::devtools::ConsoleEntry) {
+    let mut l = log.borrow_mut();
+    if l.len() >= crate::devtools::MAX_ENTRIES * 2 {
+        let n = l.len() - crate::devtools::MAX_ENTRIES;
+        l.drain(..n);
+    }
+    l.push(e);
+}
+
 fn eval_classic<'js>(ctx: &Ctx<'js>, src: String, name: &str) -> rquickjs::Result<Value<'js>> {
     // Debugging aid: RACCOON_DUMP_SCRIPTS=DIR saves every script run.
     if let Some(dir) = std::env::var_os("RACCOON_DUMP_SCRIPTS") {
@@ -4681,6 +4834,12 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
     });
     def!("log", |d, level: i32, msg: String| -> () {
+        let lvl = match level {
+            2 => crate::devtools::ConsoleLevel::Error,
+            1 => crate::devtools::ConsoleLevel::Warn,
+            _ => crate::devtools::ConsoleLevel::Log,
+        };
+        push_dev_log(&d.dev_log, crate::devtools::ConsoleEntry::new(lvl, msg.as_str()));
         if js_log_enabled() {
             let tag = match level {
                 2 => "error",

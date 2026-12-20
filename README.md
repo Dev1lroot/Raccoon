@@ -156,6 +156,31 @@ plays. After about 40 s, though, its servers ask for an attestation token
 (YouTube's BotGuard "proof of origin") that Raccoon's script environment
 does not produce yet, and the player stops with "Something went wrong".
 
+## Viewers and developer tools
+
+- **JSON and Markdown** open in a viewer instead of as plain text:
+  `application/json` (and `*.json` served as text) as a collapsible tree,
+  `text/markdown` and `*.md` rendered. The **Raw** tab shows the text as
+  received. The viewers are plain HTML and CSS, so they also work with
+  JavaScript off. Try `http://ip-api.com/json`.
+- **Page source**: `inspect:URL` (or `view-source:URL`), Ctrl+U, or "View
+  page source" in the context menu shows the page as the server sent it,
+  with line numbers and highlighting. `href` and `src` values open the
+  source of what they point to. Web pages cannot open `inspect:` URLs.
+- **Developer tools**: F12 (or Ctrl+Shift+I) opens a panel under the page,
+  as in Firefox:
+  - **Code**: the live DOM as a tree (Ctrl+Shift+C).
+  - **Console**: the page's messages and uncaught errors, and a prompt that
+    runs JavaScript in the page (Ctrl+Shift+K). Up and Down go through what
+    you typed before.
+  - **Requests**: everything the page loaded, with status, type, size and
+    time. Click a row for the full URL and details.
+
+  Drag the panel's top edge to resize it. The panel is drawn by the browser
+  itself, so it adds no document or script engine. Each tab keeps its last
+  500 console messages and requests, so opening the panel after a page
+  loaded still shows them.
+
 ## Low memory (512 MB boards)
 
 With the memory saver on, free memory is checked every 2 s. When it runs low

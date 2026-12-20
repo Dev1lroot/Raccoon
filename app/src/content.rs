@@ -1422,6 +1422,11 @@ impl Content {
                 "<!DOCTYPE html><title>{0}</title><body style='margin:0;background:#222;display:flex;justify-content:center;align-items:center;min-height:100vh'><img src=\"{0}\" style='max-width:100%'></body>",
                 r.url.as_str().replace('"', "%22")
             ),
+            // inspect:{url}: the page's source.
+            Ok(r) if r.mime() == "application/x-raccoon-source" => {
+                let ty = r.content_type.split("type=").nth(1).unwrap_or("").trim().to_owned();
+                crate::viewer::source_page(&r.text(), &r.url, &ty)
+            }
             // JSON and Markdown get a viewer (with a Raw tab).
             Ok(r) if r.status < 400 && crate::viewer::kind_for(&r.mime(), r.url.path()).is_some() => {
                 let text = r.text();

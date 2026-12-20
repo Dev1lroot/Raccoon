@@ -134,6 +134,243 @@ pub fn markdown_page(text: &str, title: &str) -> String {
     page(title, "Markdown", &rendered, text, &format!("{} bytes", text.len()))
 }
 
+// --- Page source (inspect:) ------------------------------------------------
+
+const SOURCE_STYLE: &str = r#"
+:root { color-scheme: light dark; }
+body { margin: 0; background: #fff; color: #15141a; font: 13px/1.5 monospace; }
+#bar { position: sticky; top: 0; display: flex; gap: 12px; padding: 6px 12px; background: #f0f0f4; border-bottom: 1px solid #cfcfd8; font: 13px/1.5 sans-serif; color: #5b5b66; }
+#bar a { color: #0061e0; } #bar .info { margin-left: auto; }
+#src { padding: 4px 0 24px; }
+.l { position: relative; padding-left: 64px; padding-right: 12px; min-height: 1.5em; white-space: pre-wrap; word-break: break-all; }
+.l > i { position: absolute; left: 0; width: 52px; text-align: right; color: #8f8f9d; font-style: normal; user-select: none; }
+.t { color: #c50042; } .a { color: #7c3aed; } .v { color: #0061e0; } .c { color: #058b00; } .d { color: #8f8f9d; } .e { color: #b45309; }
+.v a { color: inherit; }
+@media (prefers-color-scheme: dark) {
+  body { background: #1c1b22; color: #fbfbfe; }
+  #bar { background: #2b2a33; border-color: #52525e; color: #bfbfc9; } #bar a { color: #00ddff; }
+  .t { color: #ff7de9; } .a { color: #b98eff; } .v { color: #75baff; } .c { color: #86de74; } .e { color: #ffbd4f; }
+}
+"#;
+
+/// Splits highlighted runs into numbered lines; spans never cross lines.
+struct Lines {
+    out: String,
+    n: usize,
+    open: bool,
+}
+
+impl Lines {
+    fn new(cap: usize) -> Self {
+        let mut l = Lines { out: String::with_capacity(cap), n: 0, open: false };
+        l.start();
+        l
+    }
+    fn start(&mut self) {
+        self.n += 1;
+        let _ = write!(self.out, "<div class=l id=L{0}><i>{0}</i>", self.n);
+        self.open = true;
+    }
+    /// Text in class `cls` (None: plain), with an optional link.
+    fn push(&mut self, cls: Option<&str>, text: &str, href: Option<&str>) {
+        let mut first = true;
+        for part in text.split('\n') {
+            if !first {
+                self.out.push_str("</div>");
+                self.start();
+            }
+            first = false;
+            if part.is_empty() {
+                continue;
+            }
+            match (cls, href) {
+                (Some(c), Some(h)) => {
+                    let _ = write!(self.out, "<span class={c}><a href=\"{}\">{}</a></span>", esc(h), esc(part));
+                }
+                (Some(c), None) => {
+                    let _ = write!(self.out, "<span class={c}>{}</span>", esc(part));
+                }
+                (None, _) => self.out.push_str(&esc(part)),
+            }
+        }
+    }
+    fn finish(mut self) -> (String, usize) {
+        if self.open {
+            self.out.push_str("</div>");
+        }
+        (self.out, self.n)
+    }
+}
+
+/// Highlights HTML: tags, attributes, values, comments and doctypes;
+/// script and style contents stay plain. `href`/`src` values link to their
+/// own source view.
+fn highlight_html(src: &str, base: Option<&url::Url>, lines: &mut Lines) {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut text_start = 0;
+    let link = |v: &str| -> Option<String> {
+        let u = base?.join(v.trim()).ok()?;
+        matches!(u.scheme(), "http" | "https").then(|| format!("inspect:{u}"))
+    };
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &src[i..];
+        let kind = if rest.starts_with("<!--") {
+            1
+        } else if rest.starts_with("<!") || rest.starts_with("<?") {
+            2
+        } else if rest.len() > 1 && (b[i + 1].is_ascii_alphabetic() || (b[i + 1] == b'/' && rest.len() > 2 && b[i + 2].is_ascii_alphabetic())) {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        if text_start < i {
+            let t = &src[text_start..i];
+            lines.push(None, t, None);
+        }
+        match kind {
+            1 => {
+                let end = rest[4..].find("-->").map_or(src.len(), |e| i + 4 + e + 3);
+                lines.push(Some("c"), &src[i..end], None);
+                i = end;
+            }
+            2 => {
+                let end = rest.find('>').map_or(src.len(), |e| i + e + 1);
+                lines.push(Some("d"), &src[i..end], None);
+                i = end;
+            }
+            _ => {
+                // <name or </name
+                let close = b[i + 1] == b'/';
+                let ns = i + if close { 2 } else { 1 };
+                let mut j = ns;
+                while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' {
+                    j += 1;
+                }
+                let name = src[ns..j].to_ascii_lowercase();
+                lines.push(Some("t"), &src[i..j], None);
+                i = j;
+                // Attributes.
+                let mut attr = String::new();
+                loop {
+                    let ws = i;
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if ws < i {
+                        lines.push(None, &src[ws..i], None);
+                    }
+                    if i >= b.len() {
+                        break;
+                    }
+                    if b[i] == b'>' || (b[i] == b'/' && b.get(i + 1) == Some(&b'>')) {
+                        let e = if b[i] == b'>' { i + 1 } else { i + 2 };
+                        lines.push(Some("t"), &src[i..e], None);
+                        i = e;
+                        break;
+                    }
+                    if b[i] == b'=' {
+                        lines.push(None, "=", None);
+                        i += 1;
+                        while i < b.len() && b[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        let vs = i;
+                        let (inner_s, inner_e);
+                        if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                            let q = b[i];
+                            let e = src[i + 1..].find(q as char).map_or(src.len(), |e| i + 1 + e + 1);
+                            inner_s = i + 1;
+                            inner_e = e.saturating_sub(1).max(inner_s);
+                            i = e;
+                        } else {
+                            while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                                i += 1;
+                            }
+                            inner_s = vs;
+                            inner_e = i;
+                        }
+                        let href = if matches!(attr.as_str(), "href" | "src") { link(&crate::viewer::unescape(&src[inner_s..inner_e])) } else { None };
+                        lines.push(Some("v"), &src[vs..i], href.as_deref());
+                        attr.clear();
+                        continue;
+                    }
+                    let as_ = i;
+                    while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'>' && !(b[i] == b'/' && b.get(i + 1) == Some(&b'>')) {
+                        i += 1;
+                    }
+                    if as_ == i {
+                        // A stray '/'.
+                        lines.push(None, &src[i..i + 1], None);
+                        i += 1;
+                        continue;
+                    }
+                    attr = src[as_..i].to_ascii_lowercase();
+                    lines.push(Some("a"), &src[as_..i], None);
+                }
+                // Raw text elements: everything up to the end tag is text.
+                if !close && matches!(name.as_str(), "script" | "style" | "textarea" | "title" | "xmp" | "noscript" | "iframe" | "noembed" | "noframes") {
+                    let end_tag = format!("</{name}");
+                    let lower_rest = &src[i..];
+                    let e = find_ci(lower_rest, &end_tag).map_or(src.len(), |e| i + e);
+                    if e > i {
+                        lines.push(None, &src[i..e], None);
+                    }
+                    i = e;
+                }
+            }
+        }
+        text_start = i;
+    }
+    if text_start < src.len() {
+        lines.push(None, &src[text_start..], None);
+    }
+}
+
+/// Case-insensitive ASCII search.
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+/// The few character references that appear in URLs.
+pub fn unescape(s: &str) -> String {
+    s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
+}
+
+/// The source view for `inspect:{url}`: the document as received, with
+/// line numbers, highlighted when it is HTML or XML.
+pub fn source_page(text: &str, inspect_url: &url::Url, mime: &str) -> String {
+    let inner = &inspect_url.as_str()[inspect_url.scheme().len() + 1..];
+    let base = url::Url::parse(inner).ok();
+    let mut lines = Lines::new(text.len() * 2 + 4096);
+    let markup = mime.is_empty() || mime.contains("html") || mime.contains("xml") || mime.contains("svg");
+    // Very large documents skip highlighting (each span is a DOM node).
+    if markup && text.len() <= 4 << 20 {
+        highlight_html(text, base.as_ref(), &mut lines);
+    } else {
+        lines.push(None, text, None);
+    }
+    let (body, n) = lines.finish();
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=utf-8><meta name=color-scheme content='light dark'><title>inspect:{t}</title><style>{SOURCE_STYLE}</style></head><body>\
+         <div id=bar><span>Source of <a href=\"{h}\">{t}</a></span><span class=info>{n} lines · {len} bytes · {m}</span></div>\
+         <div id=src>{body}</div></body></html>",
+        t = esc(inner),
+        h = esc(inner),
+        len = text.len(),
+        m = esc(if mime.is_empty() { "text/html" } else { mime }),
+    )
+}
+
 // --- JSON -------------------------------------------------------------------
 
 enum J {
@@ -382,6 +619,20 @@ mod tests {
         assert!(json_page("{oops}", "t").is_none());
         assert!(json_page("[1,2] x", "t").is_none());
         assert!(json_page(r#""😀""#, "t").unwrap().contains('😀'));
+    }
+
+    #[test]
+    fn source_highlights() {
+        let u = url::Url::parse("inspect:https://example.com/dir/").unwrap();
+        let p = source_page("<!DOCTYPE html>\n<a href=\"x.html\" class=big>Hi &amp; <b>there</b></a>\n<!-- c\nd -->\n<script>if (a<b) x()</script>", &u, "text/html");
+        assert!(p.contains("<span class=d>&lt;!DOCTYPE html&gt;</span>"));
+        assert!(p.contains("<span class=v><a href=\"inspect:https://example.com/dir/x.html\">&quot;x.html&quot;</a></span>"));
+        assert!(p.contains("<span class=a>class</span>=<span class=v>big</span>"));
+        assert!(p.contains("Hi &amp;amp; "));
+        // The comment spans two lines without a span crossing them.
+        assert!(p.contains("<span class=c>&lt;!-- c</span></div><div class=l id=L4><i>4</i><span class=c>d --&gt;</span>"));
+        assert!(p.contains("if (a&lt;b) x()"));
+        assert!(p.contains("5 lines"));
     }
 
     #[test]

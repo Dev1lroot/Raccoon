@@ -351,6 +351,30 @@ pub fn request(r: &Request) -> Result<Response, String> {
             let html = about_page(url.path()).ok_or_else(|| format!("unknown page about:{}", url.path()))?;
             Ok(Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.as_bytes().to_vec() })
         }
+        // Page source: the inner URL fetched like a navigation, handed back
+        // as `application/x-raccoon-source` for the source viewer. Web pages
+        // may not open these (as Firefox's view-source:).
+        "inspect" | "view-source" => {
+            if r.referrer.as_ref().map_or(false, |p| !matches!(p.scheme(), "inspect" | "view-source")) {
+                return Err("pages may not open inspect: URLs".into());
+            }
+            let inner = Url::parse(&url.as_str()[url.scheme().len() + 1..]).map_err(|e| e.to_string())?;
+            if matches!(inner.scheme(), "inspect" | "view-source" | "about") {
+                return Err("nothing to inspect".into());
+            }
+            let mut inner_req = r.clone();
+            inner_req.url = inner;
+            inner_req.referrer = None;
+            inner_req.dest = Dest::Document;
+            let resp = request(&inner_req)?;
+            let mime = resp.mime();
+            Ok(Response {
+                url: Url::parse(&format!("inspect:{}", resp.url)).map_err(|e| e.to_string())?,
+                status: resp.status,
+                content_type: format!("application/x-raccoon-source; type={}", if mime.is_empty() { "text/html" } else { &mime }),
+                body: resp.body,
+            })
+        }
         "data" => data_url(url),
         "file" => {
             // Pages from the network may not read local files.
@@ -491,8 +515,14 @@ pub fn fixup_input(input: &str) -> Url {
         return Url::parse("about:home").unwrap();
     }
     if let Ok(u) = Url::parse(t) {
-        if matches!(u.scheme(), "http" | "https" | "file" | "about" | "data") {
+        if matches!(u.scheme(), "http" | "https" | "file" | "about" | "data" | "inspect") {
             return u;
+        }
+        // Firefox's and Chrome's name for the same view.
+        if u.scheme() == "view-source" {
+            if let Ok(v) = Url::parse(&format!("inspect:{}", &t["view-source:".len()..])) {
+                return v;
+            }
         }
     }
     if t.starts_with('/') || t.starts_with("~/") {

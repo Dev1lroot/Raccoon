@@ -207,6 +207,11 @@ impl Tab {
     }
 }
 
+/// `inspect:{url}` for a page whose source can be shown.
+fn inspect_url(u: &Url) -> Option<Url> {
+    matches!(u.scheme(), "http" | "https" | "file").then(|| Url::parse(&format!("inspect:{u}")).ok()).flatten()
+}
+
 fn is_native_url(u: &str) -> bool {
     u == SETTINGS_URL || u == UNLOCK_URL
 }
@@ -1544,6 +1549,9 @@ impl Browser {
             entries.push(("Reload".into(), Some(MenuAction::Reload)));
             entries.push((String::new(), None));
             entries.push(("Select all".into(), Some(MenuAction::Edit(EditCmd::SelectAll))));
+            if let Some(u) = self.tabs.iter().find(|t| t.id == tab).and_then(|t| t.url()).and_then(inspect_url) {
+                entries.push(("View page source".into(), Some(MenuAction::OpenInNewTab(u))));
+            }
         }
         while entries.last().map_or(false, |e| e.0.is_empty()) {
             entries.pop();
@@ -2748,6 +2756,11 @@ impl Browser {
                     }
                     "r" => self.reload(),
                     "q" => event_loop.exit(),
+                    "u" => {
+                        if let Some(u) = self.tabs.get(self.active).and_then(|t| t.url()).and_then(inspect_url) {
+                            self.open_tab(u, true);
+                        }
+                    }
                     "a" if self.address.focused => self.address.all_selected = true,
                     "c" if self.address.focused => {
                         let t = self.address.text.clone();

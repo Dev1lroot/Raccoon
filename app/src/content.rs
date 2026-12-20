@@ -376,6 +376,8 @@ enum Task {
 }
 
 struct Doc {
+    /// `prefers-color-scheme: dark` as last applied to this page.
+    prefers_dark: bool,
     /// The last user input was a key press (not a mouse press): focus
     /// moved by it is shown (:focus-visible).
     keyboard_input: bool,
@@ -1242,6 +1244,20 @@ impl Content {
                 if let Some(js) = &self.js {
                     js.rt.set_memory_limit(s.js_memory_mb as usize * 1024 * 1024);
                 }
+                // The preferred colour scheme may have changed: restyle and
+                // tell matchMedia listeners.
+                if let Some(doc) = &self.doc {
+                    let mut d = doc.borrow_mut();
+                    let dark = raccoon_engine::css::prefers_dark_for(&d.page.url);
+                    if dark != d.prefers_dark {
+                        d.prefers_dark = dark;
+                        d.page.color_scheme_changed();
+                        drop(d);
+                        self.last_layout = None;
+                        self.need_frame = true;
+                        self.tasks.push_back(Task::Event { target: -1, kind: "__mediachange".into(), init: "{}".into() });
+                    }
+                }
                 if let Some(doc) = &self.doc {
                     doc.borrow_mut().max_nodes = max_nodes(&s);
                 }
@@ -1457,6 +1473,7 @@ impl Content {
             focus: None,
             max_nodes: max_nodes(&self.settings),
             keyboard_input: false,
+            prefers_dark: raccoon_engine::css::prefers_dark_for(&final_url),
             pending_sheets: 0,
             pending_scripts: 0,
             pending_fetches: HashSet::new(),
@@ -4588,7 +4605,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("mediaMatches", |d, q: String| -> bool {
         let cv = raccoon_engine::css::parse_component_values(&q);
         let list = raccoon_engine::css::parse_media_query_list(&cv);
-        list.matches(&raccoon_engine::css::MediaEnv { width: d.viewport.0, height: d.viewport.1, touch: cfg!(target_os = "android"), dark: false })
+        let dark = raccoon_engine::css::prefers_dark_for(&d.page.url);
+        list.matches(&raccoon_engine::css::MediaEnv { width: d.viewport.0, height: d.viewport.1, touch: cfg!(target_os = "android"), dark })
     });
     def!("urlParse", |d, url: String, base: Option<String>| -> NullOr<Vec<String>> {
         let _ = &d;

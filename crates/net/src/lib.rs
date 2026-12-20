@@ -136,7 +136,9 @@ pub fn error_page(url: &str, err: &str) -> String {
          body{{font-family:sans-serif;background:#f6f5f9;color:#222;margin:0}}\
          main{{max-width:640px;margin:80px auto;padding:0 24px}}\
          h1{{font-size:28px}} code{{background:#ebe8f2;padding:2px 6px;border-radius:4px;word-break:break-all}}\
-         p{{line-height:1.5;color:#444}}</style></head><body><main>\
+         p{{line-height:1.5;color:#444}}\
+         @media (prefers-color-scheme: dark){{body{{background:#1c1b22;color:#fbfbfe}}p{{color:#cfcdd9}}code{{background:#2b2a33}}a{{color:#a995e6}}}}\
+         </style></head><body><main>\
          <h1>Can't load this page</h1><p>Raccoon couldn't load <code>{}</code>.</p><p>{}</p>\
          <p><a href=\"about:home\">Go to the start page</a></p></main></body></html>",
         html_escape(url),

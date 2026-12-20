@@ -3426,6 +3426,29 @@ pub fn quirks_stylesheet() -> &'static Stylesheet {
     })
 }
 
+/// Extra UA rules when the page uses a dark colour scheme
+/// (`color-scheme: dark`): light text, dark form controls and links.
+pub fn dark_ua_stylesheet() -> &'static Stylesheet {
+    static D: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
+    D.get_or_init(|| {
+        css::parse_stylesheet(
+            "html { color: #fbfbfe; }\n\
+             a:link { color: #8c8cff; } a:visited { color: #ffadff; } a:active { color: #ff6666; }\n\
+             input, textarea, select { background-color: #2b2a33; color: #fbfbfe; border-color: #8f8f9d; }\n\
+             button, input[type=submit], input[type=button], input[type=reset], input[type=color] { background-color: #2b2a33; color: #fbfbfe; border-color: #8f8f9d; }\n\
+             input:disabled, textarea:disabled, select:disabled, button:disabled { color: #8f8f9d; background-color: rgba(43,42,51,0.5); }\n\
+             mark { background-color: #ff0; color: #000; }\n",
+        )
+    })
+}
+
+/// Whether `sel` matches element `el` (for page-level checks such as the
+/// root's `color-scheme`).
+pub fn selector_matches(doc: &Document, state: &ElementState, sel: &css::Selector, el: NodeId) -> bool {
+    let m = Matcher { doc, state, scope: None };
+    sel.pseudo_element.is_none() && m.matches(sel, el)
+}
+
 pub fn ua_stylesheet() -> &'static Stylesheet {
     static UA: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
     UA.get_or_init(|| css::parse_stylesheet(include_str!("ua.css")))

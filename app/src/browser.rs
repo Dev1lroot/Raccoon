@@ -82,26 +82,69 @@ pub struct StartOptions {
     pub private: bool,
 }
 
+/// Push the effective colour scheme to the UI palette and the engine.
+/// Sites see "light" at the Ultra privacy level (like Firefox's
+/// fingerprinting protection).
+fn set_color_scheme(settings: &Settings, system_dark: bool) {
+    let dark = match settings.appearance {
+        settings::Appearance::System => system_dark,
+        settings::Appearance::Light => false,
+        settings::Appearance::Dark => true,
+    };
+    theme::set_dark(dark);
+    let web = dark && settings.privacy != PrivacyLevel::Ultra;
+    raccoon_engine::css::set_prefers_dark(dark, web);
+}
+
 mod theme {
     use raccoon_engine::Color;
-    pub const STRIP: Color = Color::rgb(0xe9, 0xe7, 0xf0);
-    pub const TAB_ACTIVE: Color = Color::rgb(0xff, 0xff, 0xff);
-    pub const TAB_HOVER: Color = Color::rgb(0xf4, 0xf3, 0xf8);
-    pub const TOOLBAR: Color = Color::rgb(0xff, 0xff, 0xff);
-    pub const BORDER: Color = Color::rgb(0xd6, 0xd3, 0xdf);
-    pub const FIELD: Color = Color::rgb(0xf0, 0xef, 0xf5);
-    pub const FIELD_FOCUS: Color = Color::rgb(0xff, 0xff, 0xff);
-    pub const TEXT: Color = Color::rgb(0x1f, 0x23, 0x30);
-    pub const MUTED: Color = Color::rgb(0x6a, 0x70, 0x80);
-    pub const DISABLED: Color = Color::rgb(0xb4, 0xb6, 0xc0);
-    pub const ACCENT: Color = Color::rgb(0x6b, 0x5b, 0x95);
-    pub const SELECTION: Color = Color::rgba(0x6b, 0x5b, 0x95, 0x55);
-    pub const HOVER: Color = Color::rgba(0x1f, 0x23, 0x30, 0x14);
-    /// HOVER composited over TOOLBAR (opaque, for cut-outs).
-    pub const HOVER_ON_TOOLBAR: Color = Color::rgb(0xee, 0xee, 0xef);
-    pub const SCROLL_THUMB: Color = Color::rgba(0x1f, 0x23, 0x30, 0x60);
-    pub const STATUS_BG: Color = Color::rgba(0xf7, 0xf6, 0xfa, 0xf0);
-    pub const PAGE_BG: Color = Color::rgb(0xf6, 0xf5, 0xf9);
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static DARK: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_dark(dark: bool) {
+        DARK.store(dark, Ordering::Relaxed);
+    }
+
+    pub fn is_dark() -> bool {
+        DARK.load(Ordering::Relaxed)
+    }
+
+    macro_rules! palette {
+        ($($(#[$m:meta])* $name:ident = $light:expr, $dark:expr;)*) => {
+            $(
+                $(#[$m])*
+                #[allow(non_snake_case)]
+                pub fn $name() -> Color {
+                    if is_dark() { $dark } else { $light }
+                }
+            )*
+        };
+    }
+
+    palette! {
+        STRIP = Color::rgb(0xe9, 0xe7, 0xf0), Color::rgb(0x1c, 0x1b, 0x22);
+        TAB_ACTIVE = Color::rgb(0xff, 0xff, 0xff), Color::rgb(0x42, 0x41, 0x4d);
+        TAB_HOVER = Color::rgb(0xf4, 0xf3, 0xf8), Color::rgb(0x2f, 0x2e, 0x38);
+        TOOLBAR = Color::rgb(0xff, 0xff, 0xff), Color::rgb(0x2b, 0x2a, 0x33);
+        BORDER = Color::rgb(0xd6, 0xd3, 0xdf), Color::rgb(0x45, 0x43, 0x50);
+        FIELD = Color::rgb(0xf0, 0xef, 0xf5), Color::rgb(0x1c, 0x1b, 0x22);
+        FIELD_FOCUS = Color::rgb(0xff, 0xff, 0xff), Color::rgb(0x42, 0x41, 0x4d);
+        TEXT = Color::rgb(0x1f, 0x23, 0x30), Color::rgb(0xfb, 0xfb, 0xfe);
+        MUTED = Color::rgb(0x6a, 0x70, 0x80), Color::rgb(0xb4, 0xb2, 0xc2);
+        DISABLED = Color::rgb(0xb4, 0xb6, 0xc0), Color::rgb(0x6b, 0x6a, 0x78);
+        ACCENT = Color::rgb(0x6b, 0x5b, 0x95), Color::rgb(0x8a, 0x76, 0xc8);
+        SELECTION = Color::rgba(0x6b, 0x5b, 0x95, 0x55), Color::rgba(0x8a, 0x76, 0xc8, 0x77);
+        HOVER = Color::rgba(0x1f, 0x23, 0x30, 0x14), Color::rgba(0xfb, 0xfb, 0xfe, 0x1c);
+        /// HOVER composited over TOOLBAR (opaque, for cut-outs).
+        HOVER_ON_TOOLBAR = Color::rgb(0xee, 0xee, 0xef), Color::rgb(0x42, 0x41, 0x4a);
+        SCROLL_THUMB = Color::rgba(0x1f, 0x23, 0x30, 0x60), Color::rgba(0xfb, 0xfb, 0xfe, 0x60);
+        STATUS_BG = Color::rgba(0xf7, 0xf6, 0xfa, 0xf0), Color::rgba(0x2b, 0x2a, 0x33, 0xf0);
+        PAGE_BG = Color::rgb(0xf6, 0xf5, 0xf9), Color::rgb(0x1c, 0x1b, 0x22);
+        /// Text on ACCENT buttons.
+        ON_ACCENT = Color::WHITE, Color::WHITE;
+        DANGER = Color::rgb(0xb0, 0x30, 0x30), Color::rgb(0xff, 0x84, 0x84);
+    }
 }
 
 struct HistEntry {
@@ -181,6 +224,7 @@ enum SettingsAction {
     ToggleFreeze,
     Render(RenderQuality),
     Privacy(PrivacyLevel),
+    Appearance(settings::Appearance),
     ToggleSaveForms,
     ToggleMemorySaver,
     ClearHistory,
@@ -306,6 +350,8 @@ pub struct Browser {
     settings_height: f32,
     loader: Arc<Loader>,
     settings: Settings,
+    /// The desktop prefers a dark scheme (for Appearance: System).
+    system_dark: bool,
     settings_hits: Vec<(Rect, SettingsAction)>,
     gpu: Option<Gpu>,
     fonts: FontContext,
@@ -352,6 +398,8 @@ impl Browser {
         let small = settings::total_memory_mb().map_or(false, |m| m <= settings::SMALL_MACHINE_MB);
         let settings = Settings::load();
         settings.apply_global();
+        let system_dark = settings.appearance == settings::Appearance::System && settings::desktop_prefers_dark();
+        set_color_scheme(&settings, system_dark);
         let lock = if opts.private {
             None
         } else {
@@ -384,6 +432,7 @@ impl Browser {
             settings_scroll: 0.0,
             settings_height: 0.0,
             loader,
+            system_dark,
             settings,
             settings_hits: Vec::new(),
             gpu: None,
@@ -1299,9 +1348,28 @@ impl Browser {
         }
     }
 
+    /// Apply the Appearance setting: UI palette, what pages are told, the
+    /// window decorations, and restyle open tabs.
+    fn apply_appearance(&mut self) {
+        set_color_scheme(&self.settings, self.system_dark);
+        if let Some(g) = &self.gpu {
+            g.window.set_theme(Some(if theme::is_dark() { winit::window::Theme::Dark } else { winit::window::Theme::Light }));
+        }
+        for t in &self.tabs {
+            t.content.send(Cmd::Settings(self.settings.clone()));
+        }
+        self.request_redraw();
+    }
+
     fn change_setting(&mut self, action: SettingsAction) {
+        if let SettingsAction::Appearance(a) = action {
+            if a == settings::Appearance::System {
+                self.system_dark = settings::desktop_prefers_dark();
+            }
+        }
         let s = &mut self.settings;
         match action {
+            SettingsAction::Appearance(a) => s.appearance = a,
             SettingsAction::ToggleJs => s.javascript = !s.javascript,
             SettingsAction::MemoryDown => s.js_memory_mb = settings::step(settings::MEMORY_STEPS_MB, s.js_memory_mb, false),
             SettingsAction::MemoryUp => s.js_memory_mb = settings::step(settings::MEMORY_STEPS_MB, s.js_memory_mb, true),
@@ -1360,9 +1428,8 @@ impl Browser {
         if let Err(e) = self.settings.save() {
             eprintln!("raccoon: cannot save settings: {e}");
         }
-        for t in &self.tabs {
-            t.content.send(Cmd::Settings(self.settings.clone()));
-        }
+        // Also sends the settings to every tab.
+        self.apply_appearance();
         self.apply_freeze();
         self.request_redraw();
     }
@@ -1383,7 +1450,7 @@ impl Browser {
         self.fonts.sync();
         let settings_page = self.tabs.get(self.active).map_or(false, |t| t.is_settings());
         let bg = if settings_page {
-            theme::PAGE_BG
+            theme::PAGE_BG()
         } else {
             self.tabs.get(self.active).and_then(|t| t.frame.as_ref()).map(|f| f.list.background).unwrap_or(Color::WHITE)
         };
@@ -1771,14 +1838,14 @@ impl Browser {
 
     fn card(&mut self, r: Rect) {
         let s = self.scale;
-        self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER, 12.0 * s);
-        self.scene.rect(r, theme::TOOLBAR, 12.0 * s);
+        self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER(), 12.0 * s);
+        self.scene.rect(r, theme::TOOLBAR(), 12.0 * s);
     }
 
     fn heading(&mut self, x: f32, y: f32, text: &str) -> f32 {
         let h2 = 16.0 * self.scale;
         let bold = self.ui_bold;
-        self.scene.text(&mut self.fonts, bold, h2, x, (y + h2).round(), theme::TEXT, text);
+        self.scene.text(&mut self.fonts, bold, h2, x, (y + h2).round(), theme::TEXT(), text);
         h2 + 14.0 * self.scale
     }
 
@@ -1787,9 +1854,9 @@ impl Browser {
         let s = self.scale;
         let (label, small) = (14.0 * s, 12.5 * s);
         let face = self.ui_face;
-        self.scene.text(&mut self.fonts, face, label, x, (y + label).round(), theme::TEXT, title);
+        self.scene.text(&mut self.fonts, face, label, x, (y + label).round(), theme::TEXT(), title);
         let d = self.ellipsize(face, small, desc, w);
-        self.scene.text(&mut self.fonts, face, small, x, (y + label + 8.0 * s + small).round(), theme::MUTED, &d);
+        self.scene.text(&mut self.fonts, face, small, x, (y + label + 8.0 * s + small).round(), theme::MUTED(), &d);
     }
 
     fn checkbox(&mut self, right: f32, cy: f32, on: bool) {
@@ -1797,10 +1864,10 @@ impl Browser {
         let sz = 22.0 * s;
         let r = Rect::new(right - sz, cy - sz / 2.0, sz, sz);
         if on {
-            self.scene.rect(r, theme::ACCENT, 5.0 * s);
+            self.scene.rect(r, theme::ACCENT(), 5.0 * s);
             self.icon(r, "✓", Color::WHITE, 16.0 * s);
         } else {
-            self.scene.rect(r, theme::DISABLED, 5.0 * s);
+            self.scene.rect(r, theme::DISABLED(), 5.0 * s);
             let inner = Rect::new(r.x + 2.0 * s, r.y + 2.0 * s, r.w - 4.0 * s, r.h - 4.0 * s);
             self.scene.rect(inner, Color::WHITE, 3.5 * s);
         }
@@ -1809,9 +1876,9 @@ impl Browser {
     fn button(&mut self, r: Rect, label: &str, action: SettingsAction, danger: bool) {
         let s = self.scale;
         let hovered = r.contains(self.mouse.0, self.mouse.1);
-        let bg = if hovered { theme::TAB_HOVER } else { theme::FIELD };
+        let bg = if hovered { theme::TAB_HOVER() } else { theme::FIELD() };
         self.scene.rect(r, bg, 8.0 * s);
-        let color = if danger { Color::rgb(0xb0, 0x30, 0x30) } else { theme::TEXT };
+        let color = if danger { theme::DANGER() } else { theme::TEXT() };
         self.icon(r, label, color, 13.0 * s);
         self.settings_hits.push((r, action));
     }
@@ -1819,17 +1886,17 @@ impl Browser {
     /// A row of mutually exclusive choices.
     fn segmented(&mut self, r: Rect, options: &[(&str, SettingsAction, bool)]) {
         let s = self.scale;
-        self.scene.rect(r, theme::FIELD, 9.0 * s);
+        self.scene.rect(r, theme::FIELD(), 9.0 * s);
         let n = options.len().max(1) as f32;
         let w = (r.w - 4.0 * s) / n;
         for (i, (label, action, on)) in options.iter().enumerate() {
             let cell = Rect::new((r.x + 2.0 * s + w * i as f32).round(), r.y + 2.0 * s, w.round(), r.h - 4.0 * s);
             if *on {
-                self.scene.rect(cell, theme::ACCENT, 7.0 * s);
+                self.scene.rect(cell, theme::ACCENT(), 7.0 * s);
             } else if cell.contains(self.mouse.0, self.mouse.1) {
-                self.scene.rect(cell, theme::TAB_HOVER, 7.0 * s);
+                self.scene.rect(cell, theme::TAB_HOVER(), 7.0 * s);
             }
-            self.icon(cell, label, if *on { Color::WHITE } else { theme::TEXT }, 13.0 * s);
+            self.icon(cell, label, if *on { Color::WHITE } else { theme::TEXT() }, 13.0 * s);
             self.settings_hits.push((cell, *action));
         }
     }
@@ -1855,8 +1922,23 @@ impl Browser {
         let row_h = sc(64.0);
 
         let h1 = 26.0 * s;
-        self.scene.text(&mut self.fonts, bold, h1, x0, (y + h1).round(), theme::TEXT, "Settings");
+        self.scene.text(&mut self.fonts, bold, h1, x0, (y + h1).round(), theme::TEXT(), "Settings");
         y += h1 + sc(24.0);
+
+        // --- Appearance ------------------------------------------------
+        y += self.heading(x0, y, "Appearance");
+        let card = Rect::new(x0, y, col_w, sc(118.0));
+        self.card(card);
+        let ap = self.settings.appearance;
+        let desc = match ap {
+            settings::Appearance::System => "Follows your desktop's light or dark setting.",
+            settings::Appearance::Light => "Light browser interface.",
+            settings::Appearance::Dark => "Dark browser interface; sites that support it switch to their dark style.",
+        };
+        self.row_text(x0 + pad, y + pad, inner_w, &format!("Theme: {}", ap.name()), desc);
+        let opts: Vec<(&str, SettingsAction, bool)> = settings::Appearance::ALL.iter().map(|&a| (a.name(), SettingsAction::Appearance(a), a == ap)).collect();
+        self.segmented(Rect::new(x0 + pad, y + sc(66.0), inner_w, sc(34.0)), &opts);
+        y += card.h + sc(28.0);
 
         // --- Rendering -------------------------------------------------
         y += self.heading(x0, y, "Rendering");
@@ -1878,13 +1960,13 @@ impl Browser {
         let opts: Vec<(&str, SettingsAction, bool)> = PrivacyLevel::ALL.iter().map(|&l| (l.name(), SettingsAction::Privacy(l), l == lvl)).collect();
         self.segmented(Rect::new(x0 + pad, y + sc(66.0), inner_w, sc(34.0)), &opts);
         let mut ry = y + sc(118.0) + sc(8.0);
-        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
         let desc = if has_profile { "Logins and form entries are encrypted in your profile and filled in on the same site." } else { "Needs an unlocked profile; without one nothing is saved." };
         self.row_text(x0 + pad, ry, inner_w - sc(60.0), "Remember passwords and form entries", desc);
         self.checkbox(right, ry + sc(18.0), self.settings.save_form_data);
         self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::ToggleSaveForms));
         ry += row_h;
-        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
         let bw = (inner_w - sc(16.0)) / 3.0;
         let bh = sc(34.0);
         self.button(Rect::new(x0 + pad, ry, bw, bh), "View history", SettingsAction::OpenHistory, false);
@@ -1908,7 +1990,7 @@ impl Browser {
             _ => format!("{on_disk} tab(s) on disk"),
         };
         let info = self.ellipsize(face, small, &info, inner_w);
-        self.scene.text(&mut self.fonts, face, small, x0 + pad, (ry + row_h + small).round(), theme::MUTED, &info);
+        self.scene.text(&mut self.fonts, face, small, x0 + pad, (ry + row_h + small).round(), theme::MUTED(), &info);
         y += card.h + sc(28.0);
 
         // --- JavaScript -------------------------------------------------
@@ -1924,7 +2006,7 @@ impl Browser {
         ];
         for (i, (title, desc, toggle, stepper, on)) in rows.into_iter().enumerate() {
             if i > 0 {
-                self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+                self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
             }
             self.row_text(x0 + pad, ry, inner_w - sc(170.0), title, desc);
             let cy = ry + sc(18.0);
@@ -1940,10 +2022,10 @@ impl Browser {
                 let r_down = Rect::new(r_val.x - bw, r_up.y, bw, bw);
                 for (r, g) in [(r_down, "−"), (r_up, "+")] {
                     let hovered = r.contains(self.mouse.0, self.mouse.1);
-                    self.scene.rect(r, if hovered { theme::TAB_HOVER } else { theme::FIELD }, sc(8.0));
-                    self.icon(r, g, theme::TEXT, sc(18.0));
+                    self.scene.rect(r, if hovered { theme::TAB_HOVER() } else { theme::FIELD() }, sc(8.0));
+                    self.icon(r, g, theme::TEXT(), sc(18.0));
                 }
-                self.icon(r_val, &value, theme::TEXT, label);
+                self.icon(r_val, &value, theme::TEXT(), label);
                 self.settings_hits.push((r_down, down));
                 self.settings_hits.push((r_up, up));
             }
@@ -1980,7 +2062,7 @@ impl Browser {
                 format!("No plugins installed. Put a plugin folder (plugin.conf + content.js) in {dir}.")
             };
             let msg = self.ellipsize(face, small, &msg, inner_w);
-            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + sc(26.0) + small / 2.0).round(), theme::MUTED, &msg);
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + sc(26.0) + small / 2.0).round(), theme::MUTED(), &msg);
             y += card.h + sc(28.0);
         } else {
             let n = self.plugin_list.len();
@@ -1990,7 +2072,7 @@ impl Browser {
             let list: Vec<(String, String, plugins::Status)> = self.plugin_list.iter().map(|(p, st)| (p.name.clone(), p.description.clone(), *st)).collect();
             for (i, (name, desc, st)) in list.into_iter().enumerate() {
                 if i > 0 {
-                    self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER, 0.0);
+                    self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
                 }
                 let desc = match st {
                     plugins::Status::Modified => "Its files changed since you enabled it, so it does not run. Click to trust this version.".to_string(),
@@ -1999,7 +2081,7 @@ impl Browser {
                 self.row_text(x0 + pad, ry, inner_w - sc(60.0), &name, &desc);
                 if st == plugins::Status::Modified {
                     let r = Rect::new(right - sc(22.0), ry + sc(7.0), sc(22.0), sc(22.0));
-                    self.scene.rect(r, Color::rgb(0xb0, 0x30, 0x30), sc(5.0));
+                    self.scene.rect(r, theme::DANGER(), sc(5.0));
                     self.icon(r, "!", Color::WHITE, sc(15.0));
                 } else {
                     self.checkbox(right, ry + sc(18.0), st == plugins::Status::Enabled);
@@ -2040,32 +2122,32 @@ impl Browser {
             })
             .collect();
         if rows.is_empty() {
-            self.scene.text(&mut self.fonts, face, small, x0, (y + small).round(), theme::MUTED, "No other tabs are open.");
+            self.scene.text(&mut self.fonts, face, small, x0, (y + small).round(), theme::MUTED(), "No other tabs are open.");
             y += small + sc(12.0);
         }
         for (title, state, mem, frac) in rows {
             let rh = sc(54.0);
             let r = Rect::new(x0, y, col_w, rh);
-            self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER, sc(10.0));
-            self.scene.rect(r, theme::TOOLBAR, sc(10.0));
+            self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER(), sc(10.0));
+            self.scene.rect(r, theme::TOOLBAR(), sc(10.0));
             let t = self.ellipsize(face, label, &title, col_w * 0.55);
-            self.scene.text(&mut self.fonts, face, label, x0 + sc(14.0), (y + sc(10.0) + label).round(), theme::TEXT, &t);
-            self.scene.text(&mut self.fonts, face, small, x0 + sc(14.0), (y + sc(16.0) + label + small).round(), theme::MUTED, &mem);
+            self.scene.text(&mut self.fonts, face, label, x0 + sc(14.0), (y + sc(10.0) + label).round(), theme::TEXT(), &t);
+            self.scene.text(&mut self.fonts, face, small, x0 + sc(14.0), (y + sc(16.0) + label + small).round(), theme::MUTED(), &mem);
             let sw = self.text_width(face, small, &state);
-            let color = if state.starts_with("Stopped") { Color::rgb(0xb0, 0x30, 0x30) } else if state == "Frozen" || state == "On disk" { theme::ACCENT } else { theme::MUTED };
+            let color = if state.starts_with("Stopped") { theme::DANGER() } else if state == "Frozen" || state == "On disk" { theme::ACCENT() } else { theme::MUTED() };
             self.scene.text(&mut self.fonts, face, small, (x0 + col_w - sc(14.0) - sw).round(), (y + sc(10.0) + label).round(), color, &state);
             let mw = sc(120.0);
             let m = Rect::new(x0 + col_w - sc(14.0) - mw, y + rh - sc(16.0), mw, sc(4.0));
-            self.scene.rect(m, theme::FIELD, sc(2.0));
+            self.scene.rect(m, theme::FIELD(), sc(2.0));
             if frac > 0.0 {
-                self.scene.rect(Rect::new(m.x, m.y, (m.w * frac).max(sc(2.0)), m.h), theme::ACCENT, sc(2.0));
+                self.scene.rect(Rect::new(m.x, m.y, (m.w * frac).max(sc(2.0)), m.h), theme::ACCENT(), sc(2.0));
             }
             y += rh + sc(10.0);
         }
         y += sc(14.0);
         let note = format!("Saved to {}", Settings::path_display());
         let note = self.ellipsize(face, small, &note, col_w);
-        self.scene.text(&mut self.fonts, face, small, x0, (y + small).round(), theme::MUTED, &note);
+        self.scene.text(&mut self.fonts, face, small, x0, (y + small).round(), theme::MUTED(), &note);
         y += small + sc(36.0);
         self.settings_height = (y - top) / s;
         // Clicks only count inside the visible page area.
@@ -2097,7 +2179,7 @@ impl Browser {
         y += pad;
         let h1 = 22.0 * s;
         let title = if creating { "Create a profile" } else { "Unlock your profile" };
-        self.scene.text(&mut self.fonts, bold, h1, x0 + pad, (y + h1).round(), theme::TEXT, title);
+        self.scene.text(&mut self.fonts, bold, h1, x0 + pad, (y + h1).round(), theme::TEXT(), title);
         y += h1 + sc(10.0);
         let small = 12.5 * s;
         let sub = if creating {
@@ -2120,7 +2202,7 @@ impl Browser {
         }
         lines.push(line);
         for ln in lines.iter().take(3) {
-            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), theme::MUTED, ln);
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), theme::MUTED(), ln);
             y += small + sc(6.0);
         }
         y += sc(14.0);
@@ -2133,8 +2215,8 @@ impl Browser {
                 }
                 let r = Rect::new(x, y, tw, sc(30.0));
                 let sel = l.fields[0].text.trim() == name;
-                self.scene.rect(r, if sel { theme::ACCENT } else { theme::FIELD }, sc(15.0));
-                self.icon(r, name, if sel { Color::WHITE } else { theme::TEXT }, small);
+                self.scene.rect(r, if sel { theme::ACCENT() } else { theme::FIELD() }, sc(15.0));
+                self.icon(r, name, if sel { Color::WHITE } else { theme::TEXT() }, small);
                 l.hits.push((r, LockAction::Pick(i)));
                 x += tw + sc(8.0);
             }
@@ -2142,42 +2224,42 @@ impl Browser {
         }
         let labels = ["Profile name", "Password", "Repeat password"];
         for i in 0..nfields {
-            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), theme::MUTED, labels[i]);
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), theme::MUTED(), labels[i]);
             y += small + sc(8.0);
             let r = Rect::new(x0 + pad, y, iw, sc(38.0));
             let focused = l.focus == i;
             if focused {
-                self.scene.rect(Rect::new(r.x - sc(2.0), r.y - sc(2.0), r.w + sc(4.0), r.h + sc(4.0)), theme::ACCENT, sc(10.0));
+                self.scene.rect(Rect::new(r.x - sc(2.0), r.y - sc(2.0), r.w + sc(4.0), r.h + sc(4.0)), theme::ACCENT(), sc(10.0));
             }
-            self.scene.rect(r, if focused { theme::FIELD_FOCUS } else { theme::FIELD }, sc(8.0));
+            self.scene.rect(r, if focused { theme::FIELD_FOCUS() } else { theme::FIELD() }, sc(8.0));
             let shown = if i == 0 { l.fields[i].text.clone() } else { "•".repeat(l.fields[i].text.chars().count()) };
             let fs = UI_FONT * s;
             let tx = r.x + sc(12.0);
             let base = r.y + r.h / 2.0 + fs * 0.36;
-            self.scene.text(&mut self.fonts, face, fs, tx.round(), base.round(), theme::TEXT, &shown);
+            self.scene.text(&mut self.fonts, face, fs, tx.round(), base.round(), theme::TEXT(), &shown);
             if focused {
                 let before: String = if i == 0 { l.fields[i].text.chars().take(l.fields[i].caret).collect() } else { "•".repeat(l.fields[i].caret) };
                 let cx = tx + self.text_width(face, fs, &before);
-                self.scene.rect(Rect::new(cx.round(), r.y + sc(9.0), sc(1.5).max(1.0), r.h - sc(18.0)), theme::TEXT, 0.0);
+                self.scene.rect(Rect::new(cx.round(), r.y + sc(9.0), sc(1.5).max(1.0), r.h - sc(18.0)), theme::TEXT(), 0.0);
             }
             l.hits.push((r, LockAction::Field(i)));
             y += sc(38.0) + sc(24.0) - small - sc(8.0) + sc(8.0);
         }
         if !l.error.is_empty() {
             let e = self.ellipsize(face, small, &l.error, iw);
-            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), Color::rgb(0xb0, 0x30, 0x30), &e);
+            self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + small).round(), theme::DANGER(), &e);
             y += sc(26.0);
         }
         y += sc(6.0);
         let r = Rect::new(x0 + pad, y, iw, sc(40.0));
         let hovered = r.contains(self.mouse.0, self.mouse.1);
-        self.scene.rect(r, if hovered { Color::rgb(0x5a, 0x4c, 0x80) } else { theme::ACCENT }, sc(9.0));
+        self.scene.rect(r, if hovered { Color::rgb(0x5a, 0x4c, 0x80) } else { theme::ACCENT() }, sc(9.0));
         self.icon(r, if creating { "Create profile" } else { "Unlock" }, Color::WHITE, 14.0 * s);
         l.hits.push((r, LockAction::Submit));
         y += sc(52.0);
         let r = Rect::new(x0 + pad, y, iw, sc(28.0));
         let hovered = r.contains(self.mouse.0, self.mouse.1);
-        self.icon(r, "Continue without a profile (nothing is saved)", if hovered { theme::ACCENT } else { theme::MUTED }, small);
+        self.icon(r, "Continue without a profile (nothing is saved)", if hovered { theme::ACCENT() } else { theme::MUTED() }, small);
         l.hits.push((r, LockAction::Private));
         self.scene.pop_clip_rect();
         self.lock = Some(l);
@@ -2225,15 +2307,15 @@ impl Browser {
         self.scene.push_clip_rect(full);
 
         // Tab strip.
-        self.scene.rect(Rect::new(0.0, 0.0, w, self.s(TAB_H)), theme::STRIP, 0.0);
+        self.scene.rect(Rect::new(0.0, 0.0, w, self.s(TAB_H)), theme::STRIP(), 0.0);
         let rects = self.tab_rects();
         for (i, r) in rects.iter().enumerate() {
             let active = i == self.active;
             if active {
-                self.scene.rect(Rect::new(r.x, r.y, r.w, r.h + self.s(2.0)), theme::TAB_ACTIVE, self.s(8.0));
-                self.scene.rect(Rect::new(r.x, r.bottom() - self.s(6.0), r.w, self.s(8.0)), theme::TAB_ACTIVE, 0.0);
+                self.scene.rect(Rect::new(r.x, r.y, r.w, r.h + self.s(2.0)), theme::TAB_ACTIVE(), self.s(8.0));
+                self.scene.rect(Rect::new(r.x, r.bottom() - self.s(6.0), r.w, self.s(8.0)), theme::TAB_ACTIVE(), 0.0);
             } else if matches!(self.hover, Hit::Tab(j) | Hit::CloseTab(j) if j == i) {
-                self.scene.rect(*r, theme::TAB_HOVER, self.s(8.0));
+                self.scene.rect(*r, theme::TAB_HOVER(), self.s(8.0));
             }
             let loading = self.tabs[i].loading;
             let title = self.tabs[i].title.clone();
@@ -2243,28 +2325,28 @@ impl Browser {
             let m = self.fonts.line_metrics(face, font);
             let base = r.y + (r.h + m.ascent - m.descent) / 2.0;
             if loading {
-                self.scene.rect(Rect::new(r.x + self.s(9.0), base - self.s(8.0), self.s(7.0), self.s(7.0)), theme::ACCENT, self.s(3.5));
+                self.scene.rect(Rect::new(r.x + self.s(9.0), base - self.s(8.0), self.s(7.0), self.s(7.0)), theme::ACCENT(), self.s(3.5));
             }
             let tx = r.x + self.s(if loading { 22.0 } else { 12.0 });
             self.scene.push_clip_rect(Rect::new(r.x, r.y, r.w - self.s(28.0), r.h));
-            self.scene.text(&mut self.fonts, face, font, tx.round(), base.round(), if active { theme::TEXT } else { theme::MUTED }, &label);
+            self.scene.text(&mut self.fonts, face, font, tx.round(), base.round(), if active { theme::TEXT() } else { theme::MUTED() }, &label);
             self.scene.pop_clip_rect();
             let cr = self.close_rect(*r);
             if self.hover == Hit::CloseTab(i) {
-                self.scene.rect(cr, theme::HOVER, self.s(10.0));
+                self.scene.rect(cr, theme::HOVER(), self.s(10.0));
             }
-            self.icon(cr, "×", theme::MUTED, self.s(16.0));
+            self.icon(cr, "×", theme::MUTED(), self.s(16.0));
         }
         let nt = self.new_tab_rect();
         if self.hover == Hit::NewTab {
-            self.scene.rect(nt, theme::HOVER, self.s(6.0));
+            self.scene.rect(nt, theme::HOVER(), self.s(6.0));
         }
-        self.icon(nt, "+", theme::TEXT, self.s(18.0));
+        self.icon(nt, "+", theme::TEXT(), self.s(18.0));
 
         // Toolbar.
         let tb = Rect::new(0.0, self.s(TAB_H), w, self.s(TOOLBAR_H));
-        self.scene.rect(tb, theme::TOOLBAR, 0.0);
-        self.scene.rect(Rect::new(0.0, tb.bottom() - self.s(1.0).max(1.0), w, self.s(1.0).max(1.0)), theme::BORDER, 0.0);
+        self.scene.rect(tb, theme::TOOLBAR(), 0.0);
+        self.scene.rect(Rect::new(0.0, tb.bottom() - self.s(1.0).max(1.0), w, self.s(1.0).max(1.0)), theme::BORDER(), 0.0);
         let (can_back, can_fwd, loading) = match self.tabs.get(self.active) {
             Some(t) => (t.pos > 0, t.pos + 1 < t.history.len(), t.loading),
             None => (false, false, false),
@@ -2280,29 +2362,29 @@ impl Browser {
             let r = self.button_rect(i);
             let hovered = self.hover == hit && enabled;
             if hovered {
-                self.scene.rect(r, theme::HOVER, self.s(16.0));
+                self.scene.rect(r, theme::HOVER(), self.s(16.0));
             }
             if glyph == "↻" {
-                self.draw_reload(r, theme::TEXT, if hovered { theme::HOVER_ON_TOOLBAR } else { theme::TOOLBAR });
+                self.draw_reload(r, theme::TEXT(), if hovered { theme::HOVER_ON_TOOLBAR() } else { theme::TOOLBAR() });
             } else {
-                self.icon(r, glyph, if enabled { theme::TEXT } else { theme::DISABLED }, self.s(18.0));
+                self.icon(r, glyph, if enabled { theme::TEXT() } else { theme::DISABLED() }, self.s(18.0));
             }
         }
 
         let sr = self.settings_rect();
         let settings_open = self.tabs.get(self.active).and_then(|t| t.url()).map_or(false, |u| u.as_str() == SETTINGS_URL);
         if self.hover == Hit::Settings || settings_open {
-            self.scene.rect(sr, theme::HOVER, self.s(16.0));
+            self.scene.rect(sr, theme::HOVER(), self.s(16.0));
         }
-        self.draw_cog(sr, theme::TEXT, if self.hover == Hit::Settings || settings_open { theme::HOVER_ON_TOOLBAR } else { theme::TOOLBAR });
+        self.draw_cog(sr, theme::TEXT(), if self.hover == Hit::Settings || settings_open { theme::HOVER_ON_TOOLBAR() } else { theme::TOOLBAR() });
 
         // Address field.
         let ar = self.address_rect();
         let focused = self.address.focused;
         if focused {
-            self.scene.rect(Rect::new(ar.x - self.s(2.0), ar.y - self.s(2.0), ar.w + self.s(4.0), ar.h + self.s(4.0)), theme::ACCENT, self.s(18.0));
+            self.scene.rect(Rect::new(ar.x - self.s(2.0), ar.y - self.s(2.0), ar.w + self.s(4.0), ar.h + self.s(4.0)), theme::ACCENT(), self.s(18.0));
         }
-        self.scene.rect(ar, if focused { theme::FIELD_FOCUS } else { theme::FIELD }, self.s(16.0));
+        self.scene.rect(ar, if focused { theme::FIELD_FOCUS() } else { theme::FIELD() }, self.s(16.0));
         let pad = self.s(14.0);
         let face = self.ui_face;
         let m = self.fonts.line_metrics(face, font);
@@ -2318,22 +2400,22 @@ impl Browser {
         let shift = if focused { (caret_x_rel - inner.w + self.s(4.0)).max(0.0) } else { 0.0 };
         let tx = inner.x - shift;
         if text.is_empty() && !focused {
-            self.scene.text(&mut self.fonts, face, font, tx, base, theme::MUTED, "Search or enter address");
+            self.scene.text(&mut self.fonts, face, font, tx, base, theme::MUTED(), "Search or enter address");
         } else {
             if focused && self.address.all_selected && !text.is_empty() {
                 let tw = self.text_width(face, font, &text);
-                self.scene.rect(Rect::new(tx, base - m.ascent, tw, m.ascent + m.descent), theme::SELECTION, self.s(2.0));
+                self.scene.rect(Rect::new(tx, base - m.ascent, tw, m.ascent + m.descent), theme::SELECTION(), self.s(2.0));
             }
             let (scheme_end, color_main) = split_for_display(&text, focused);
             if scheme_end > 0 && !focused {
                 let a = &text[..scheme_end];
-                let adv = self.scene.text(&mut self.fonts, face, font, tx, base, theme::MUTED, a);
+                let adv = self.scene.text(&mut self.fonts, face, font, tx, base, theme::MUTED(), a);
                 self.scene.text(&mut self.fonts, face, font, tx + adv, base, color_main, &text[scheme_end..]);
             } else {
-                self.scene.text(&mut self.fonts, face, font, tx, base, theme::TEXT, &text);
+                self.scene.text(&mut self.fonts, face, font, tx, base, theme::TEXT(), &text);
             }
             if focused && !self.address.all_selected {
-                self.scene.rect(Rect::new((tx + caret_x_rel).round(), base - m.ascent, self.s(1.5).max(1.0), m.ascent + m.descent), theme::TEXT, 0.0);
+                self.scene.rect(Rect::new((tx + caret_x_rel).round(), base - m.ascent, self.s(1.5).max(1.0), m.ascent + m.descent), theme::TEXT(), 0.0);
             }
         }
         self.scene.pop_clip_rect();
@@ -2343,13 +2425,13 @@ impl Browser {
             if let Some(t) = self.tabs.get(self.active) {
                 let el = t.load_started.elapsed().as_secs_f32();
                 let p = 1.0 - (-el * 1.2).exp();
-                self.scene.rect(Rect::new(0.0, tb.bottom() - self.s(2.0), w * (0.1 + 0.85 * p), self.s(2.0)), theme::ACCENT, 0.0);
+                self.scene.rect(Rect::new(0.0, tb.bottom() - self.s(2.0), w * (0.1 + 0.85 * p), self.s(2.0)), theme::ACCENT(), 0.0);
             }
         }
 
         // Scrollbar.
         if let Some((_, thumb)) = self.scrollbar() {
-            self.scene.rect(thumb, theme::SCROLL_THUMB, thumb.w / 2.0);
+            self.scene.rect(thumb, theme::SCROLL_THUMB(), thumb.w / 2.0);
         }
 
         // Status bubble (hovered link).
@@ -2361,12 +2443,12 @@ impl Browser {
             let tw = self.text_width(face, small, &label);
             let bh = self.s(24.0);
             let r = Rect::new(self.s(4.0), self.size.1 as f32 - bh - self.s(4.0), tw + self.s(16.0), bh);
-            self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER, self.s(6.0));
-            self.scene.rect(r, theme::STATUS_BG, self.s(6.0));
+            self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER(), self.s(6.0));
+            self.scene.rect(r, theme::STATUS_BG(), self.s(6.0));
             let m2 = self.fonts.line_metrics(face, small);
             let b2 = (r.y + (r.h + m2.ascent - m2.descent) / 2.0).round();
             let lx = r.x + self.s(8.0);
-            self.scene.text(&mut self.fonts, face, small, lx, b2, theme::TEXT, &label);
+            self.scene.text(&mut self.fonts, face, small, lx, b2, theme::TEXT(), &label);
         }
         self.scene.pop_clip_rect();
     }
@@ -2861,6 +2943,12 @@ impl Browser {
                 return;
             }
         };
+        // Appearance: System follows what the window system reports, when it does.
+        if let Some(t) = window.theme() {
+            self.system_dark = t == winit::window::Theme::Dark;
+            set_color_scheme(&self.settings, self.system_dark);
+        }
+        window.set_theme(Some(if theme::is_dark() { winit::window::Theme::Dark } else { winit::window::Theme::Light }));
         let size = window.inner_size();
         self.size = (size.width.max(1), size.height.max(1));
         self.scale = window.scale_factor() as f32;
@@ -2935,14 +3023,14 @@ fn display_url(u: &Url) -> String {
 /// For unfocused URLs, dim the scheme; returns (byte index where the host starts, host colour).
 fn split_for_display(text: &str, focused: bool) -> (usize, Color) {
     if focused {
-        return (0, theme::TEXT);
+        return (0, theme::TEXT());
     }
     for p in ["https://", "http://"] {
         if text.starts_with(p) {
-            return (p.len(), theme::TEXT);
+            return (p.len(), theme::TEXT());
         }
     }
-    (0, theme::TEXT)
+    (0, theme::TEXT())
 }
 
 impl ApplicationHandler<UserEvent> for Browser {
@@ -3120,6 +3208,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                     self.key(&key, text.as_deref(), event_loop);
                 }
             }
+            WindowEvent::ThemeChanged(t) => {
+                let dark = t == winit::window::Theme::Dark;
+                if dark != self.system_dark && self.settings.appearance == settings::Appearance::System {
+                    self.system_dark = dark;
+                    self.apply_appearance();
+                }
+            }
             WindowEvent::Ime(winit::event::Ime::Commit(s)) => {
                 if self.address.focused {
                     self.address.insert(&s);
@@ -3165,7 +3260,10 @@ fn history_page(profile: Option<&mut Profile>, query: Option<&str>) -> String {
          button{padding:8px 14px;border:0;border-radius:8px;background:#6b5b95;color:#fff;font-size:14px}\
          .e{display:block;padding:10px 14px;margin:0 0 6px;background:#fff;border:1px solid #e3e1ea;border-radius:10px;text-decoration:none;color:#1f2330}\
          .t{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.u{font-size:12px;color:#6a7080;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
-         .m{color:#6a7080;font-size:13px}.d{color:#b03030}</style></head><body><h1>History</h1>",
+         .m{color:#6a7080;font-size:13px}.d{color:#b03030}\
+         @media (prefers-color-scheme: dark){html,body{background:#1c1b22;color:#fbfbfe}.e{background:#2b2a33;border-color:#45434f;color:#fbfbfe}\
+         input{background:#2b2a33;color:#fbfbfe;border-color:#45434f}.u,.m{color:#b4b2c2}.d{color:#ff8484}button{background:#8a76c8}}\
+         </style></head><body><h1>History</h1>",
     );
     let Some(p) = profile else {
         out.push_str("<p class=m>No profile is unlocked, so nothing is remembered. Unlock a profile from Settings to keep history.</p></body></html>");

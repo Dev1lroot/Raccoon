@@ -1325,6 +1325,23 @@ pub struct MediaQuery {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MediaQueryList(pub Vec<MediaQuery>);
 
+static UI_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WEB_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set the preferred colour scheme: `ui` for the browser's own pages,
+/// `web` for what sites see (`prefers-color-scheme`); privacy settings may
+/// keep sites on light.
+pub fn set_prefers_dark(ui: bool, web: bool) {
+    UI_DARK.store(ui, std::sync::atomic::Ordering::Relaxed);
+    WEB_DARK.store(web, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a page at `url` is told the user prefers a dark scheme.
+pub fn prefers_dark_for(url: &url::Url) -> bool {
+    let a = if url.scheme() == "about" || url.scheme() == "view-source" { &UI_DARK } else { &WEB_DARK };
+    a.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MediaEnv {
     pub width: f32,

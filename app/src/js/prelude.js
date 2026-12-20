@@ -2151,7 +2151,9 @@
   }
   H.hookDispatch = function (target, type, init) {
     if (type === "__move") { const t = wrap(target); if (t) mouseMove(t, init.clientX, init.clientY); return true; }
+    if (type === "__mediachange") { mediaRecheck(); return true; }
     if (type === "scroll" || type === "resize") ioSchedule(0);
+    if (type === "resize") setTimeout(mediaRecheck, 0);
     const t = target === -1 ? G : target === -2 ? (G.document.__rc_focus || G.document.body || G.document) : wrap(target);
     if (!t) return true;
     let ev;
@@ -2741,13 +2743,30 @@
     supports: (p, v) => H.cssSupports(v === undefined ? String(p) : "(" + p + ": " + v + ")"),
     escape: s => String(s).replace(/([^\w-]|^-?\d)/g, (m, c, i) => /\d/.test(c) && !/[^\w-]/.test(c) ? "\\3" + c + " " : "\\" + c),
   };
+  // Live MediaQueryLists (weakly held) and their last result, so "change"
+  // fires when the viewport or the preferred colour scheme changes.
+  const MQLS = [];
   function matchMedia(q) {
     const mql = new EventTarget();
     Object.defineProperty(mql, "matches", { get: () => H.mediaMatches(String(q)) });
     mql.media = String(q); mql.onchange = null;
     mql.addListener = cb => mql.addEventListener("change", cb);
     mql.removeListener = cb => mql.removeEventListener("change", cb);
+    MQLS.push({ ref: typeof WeakRef === "function" ? new WeakRef(mql) : { deref: () => mql }, last: mql.matches });
     return mql;
+  }
+  function mediaRecheck() {
+    for (let i = MQLS.length - 1; i >= 0; i--) {
+      const e = MQLS[i], m = e.ref.deref();
+      if (!m) { MQLS.splice(i, 1); continue; }
+      const now = m.matches;
+      if (now === e.last) continue;
+      e.last = now;
+      let ev;
+      try { ev = new Event("change"); Object.defineProperty(ev, "matches", { value: now }); Object.defineProperty(ev, "media", { value: m.media }); } catch (_) { continue; }
+      try { if (typeof m.onchange === "function") m.onchange.call(m, ev); } catch (err) { reportError(err); }
+      m.dispatchEvent(ev);
+    }
   }
   function getComputedStyle(el, pseudo) {
     const id = idOf(el);

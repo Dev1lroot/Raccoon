@@ -8,6 +8,79 @@ use std::time::Duration;
 
 pub use raccoon_net::privacy::Level as PrivacyLevel;
 
+/// Light or dark browser interface (and what pages are told they prefer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    /// Follow the desktop's light/dark preference.
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Appearance> {
+        Appearance::ALL.into_iter().find(|a| a.key() == s)
+    }
+}
+
+/// Whether the desktop prefers a dark scheme, when the window system does
+/// not say: GNOME / GTK settings on Linux, the registry on Windows.
+pub fn desktop_prefers_dark() -> bool {
+    if let Ok(t) = std::env::var("GTK_THEME") {
+        if t.to_ascii_lowercase().contains("dark") {
+            return true;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
+    {
+        let run = |args: &[&str]| std::process::Command::new("gsettings").args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase());
+        if run(&["get", "org.gnome.desktop.interface", "color-scheme"]).map_or(false, |v| v.contains("dark")) {
+            return true;
+        }
+        if run(&["get", "org.gnome.desktop.interface", "gtk-theme"]).map_or(false, |v| v.contains("dark")) {
+            return true;
+        }
+        // KDE writes the colour scheme name to kdeglobals.
+        if let Some(h) = std::env::var_os("HOME") {
+            if let Ok(t) = std::fs::read_to_string(PathBuf::from(h).join(".config/kdeglobals")) {
+                if let Some(l) = t.lines().find(|l| l.starts_with("ColorScheme=")) {
+                    return l.to_ascii_lowercase().contains("dark");
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("reg")
+            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+        if let Some(o) = out {
+            return o.contains("0x0");
+        }
+    }
+    false
+}
+
 /// Render quality presets, from "runs on anything" to "looks best".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RenderQuality {
@@ -123,6 +196,7 @@ pub struct Settings {
     pub freeze_background_tabs: bool,
     pub render: RenderQuality,
     pub privacy: PrivacyLevel,
+    pub appearance: Appearance,
     /// Remember passwords and form entries in the (encrypted) profile.
     pub save_form_data: bool,
     /// When free memory runs low, move background tabs to disk.
@@ -139,6 +213,7 @@ impl Default for Settings {
             freeze_background_tabs: true,
             render: if small { RenderQuality::Low } else { RenderQuality::High },
             privacy: PrivacyLevel::Enhanced,
+            appearance: Appearance::System,
             save_form_data: true,
             memory_saver: true,
         }
@@ -198,6 +273,7 @@ impl Settings {
                 "freeze_background_tabs" => s.freeze_background_tabs = flag,
                 "render" => s.render = RenderQuality::from_key(v).unwrap_or(s.render),
                 "privacy" => s.privacy = PrivacyLevel::from_key(v).unwrap_or(s.privacy),
+                "appearance" => s.appearance = Appearance::from_key(v).unwrap_or(s.appearance),
                 "save_form_data" => s.save_form_data = flag,
                 "memory_saver" => s.memory_saver = flag,
                 _ => {}
@@ -214,13 +290,14 @@ impl Settings {
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
-             render = {}\nprivacy = {}\nsave_form_data = {}\nmemory_saver = {}\n",
+             render = {}\nprivacy = {}\nappearance = {}\nsave_form_data = {}\nmemory_saver = {}\n",
             self.javascript,
             self.js_memory_mb,
             self.js_time_limit_s,
             self.freeze_background_tabs,
             self.render.key(),
             self.privacy.key(),
+            self.appearance.key(),
             self.save_form_data,
             self.memory_saver
         );

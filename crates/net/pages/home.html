@@ -22,6 +22,11 @@
   ul.links li { display: inline-block; margin: 0 14px 10px 0; }
   ul.links a { display: inline-block; padding: 8px 14px; border-radius: 999px; background: #fff; border: 1px solid #e2dfea; }
   footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
+  @media (prefers-color-scheme: dark) {
+    :root { --accent: #a995e6; --ink: #fbfbfe; --muted: #b4b2c2; }
+    html { background: #1c1b22; }
+    .card, ul.links a { background: #2b2a33; border-color: #45434f; box-shadow: none; }
+  }
 </style>
 </head>
 <body>

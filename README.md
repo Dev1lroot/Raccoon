@@ -49,6 +49,13 @@ Environment variables:
 
 ## Settings (`about:settings`)
 
+**Appearance** — System, Light or Dark. The settings cog at the right end of
+the toolbar opens this page. System follows the desktop (the window system's
+theme, GNOME/GTK or KDE settings, or the Windows registry). Dark also tells
+sites `prefers-color-scheme: dark` (not at the Ultra privacy level), and
+pages that declare `color-scheme: dark` get a dark canvas and form controls.
+Open pages switch at once and their `matchMedia` listeners get `change`.
+
 **Rendering** — Potato, Low, Medium, High, Ultra. Lower levels shrink decoded
 images (256 px on Potato, which also skips images entirely), drop shadows and
 gradients, use a 4 MiB instead of 16/64 MiB glyph atlas, and cap animation at

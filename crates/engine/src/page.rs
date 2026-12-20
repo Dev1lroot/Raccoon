@@ -68,6 +68,8 @@ pub struct Page {
     pub images: ImageTable,
     pub state: ElementState,
     cascade: Option<(Cascade, (u32, u32), u64)>,
+    /// The page uses a dark colour scheme (see `uses_dark_scheme`).
+    used_dark: bool,
     sheet_generation: u64,
     /// Rules of each shadow root, and parsed shadow style sets by content
     /// hash and viewport (identical components share one).
@@ -254,6 +256,7 @@ impl Page {
             state: ElementState::default(),
             cascade: None,
             sheet_generation: 0,
+            used_dark: false,
             shadow_cascades: HashMap::new(),
             shadow_cache: HashMap::new(),
             shadow_sig: 0,
@@ -568,8 +571,10 @@ impl Page {
         }
         let vp_changed = self.viewport != vp;
         self.viewport = vp;
-        let env = MediaEnv { width: vp.0, height: vp.1, touch: cfg!(target_os = "android"), dark: false };
-        let key = (vp.0 as u32, vp.1 as u32);
+        let dark = css::prefers_dark_for(&self.url);
+        let env = MediaEnv { width: vp.0, height: vp.1, touch: cfg!(target_os = "android"), dark };
+        // The scheme is part of the key: media queries depend on it.
+        let key = (vp.0 as u32, vp.1 as u32 | if dark { 1 << 31 } else { 0 });
         let regen = match &self.cascade {
             Some((_, k, g)) => *k != key || *g != self.sheet_generation,
             None => true,
@@ -589,6 +594,10 @@ impl Page {
                 })
                 .collect();
             let author = self.author_sheets(&env);
+            let used_dark = self.uses_dark_scheme(&author, &env);
+            if used_dark {
+                sheets.push((Origin::UserAgent, style::dark_ua_stylesheet()));
+            }
             for s in author {
                 // Find whether this sheet came from a link with a media query.
                 let excluded = ext_media.iter().any(|(u, m)| {
@@ -599,6 +608,7 @@ impl Page {
                 }
             }
             let cascade = Cascade::new(&sheets, &env);
+            self.used_dark = used_dark;
             self.cascade = Some((cascade, key, self.sheet_generation));
         }
         let shadow_changed = self.update_shadow_cascades(&env, key);
@@ -1055,6 +1065,60 @@ impl Page {
     }
 
     /// `<meta http-equiv=refresh>`: (delay seconds, target).
+    /// The used colour scheme is dark: `<meta name=color-scheme>` or the
+    /// root element's `color-scheme` asks for dark (or for "light dark"
+    /// while the user prefers dark).
+    fn uses_dark_scheme(&self, author: &[&css::Stylesheet], env: &MediaEnv) -> bool {
+        let decide = |words: &[String]| -> Option<bool> {
+            let has = |w: &str| words.iter().any(|x| x.eq_ignore_ascii_case(w));
+            if words.is_empty() || has("normal") {
+                return None;
+            }
+            Some(has("dark") && (env.dark || !has("light")))
+        };
+        let mut result = None;
+        for n in self.doc.elements_by_tag("meta") {
+            let Some(e) = self.doc.element(n) else { continue };
+            if e.attr("name").map_or(false, |v| v.eq_ignore_ascii_case("color-scheme")) {
+                let words: Vec<String> = e.attr("content").unwrap_or("").split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).map(str::to_owned).collect();
+                if let Some(d) = decide(&words) {
+                    result = Some(d);
+                }
+            }
+        }
+        if let Some(root) = self.doc.html_element() {
+            for sheet in author {
+                for rule in &sheet.rules {
+                    let Some(decl) = rule.declarations.iter().rev().find(|d| d.name == "color-scheme") else { continue };
+                    if !rule.media.iter().all(|m| m.matches(env)) {
+                        continue;
+                    }
+                    if !rule.selectors.iter().any(|sel| style::selector_matches(&self.doc, &self.state, sel, root)) {
+                        continue;
+                    }
+                    let words: Vec<String> = decl.value.iter().filter_map(|c| c.ident().map(str::to_owned)).collect();
+                    if let Some(d) = decide(&words) {
+                        result = Some(d);
+                    }
+                }
+            }
+        }
+        result.unwrap_or(false)
+    }
+
+    /// Whether the page is drawn with a dark colour scheme.
+    pub fn is_dark(&self) -> bool {
+        self.used_dark
+    }
+
+    /// The preferred colour scheme changed: restyle.
+    pub fn color_scheme_changed(&mut self) {
+        self.cascade = None;
+        self.shadow_sig = 0;
+        self.dirty = true;
+        self.display_list = None;
+    }
+
     pub fn meta_refresh(&self) -> Option<(f32, Url)> {
         for n in self.doc.elements_by_tag("meta") {
             let e = self.doc.element(n)?;
@@ -1094,7 +1158,12 @@ impl Page {
         if self.display_list.is_none() {
             let sel = self.selection_paint();
             let root = self.root.as_ref()?;
-            self.display_list = Some(paint::build_display_list(root, fonts, &self.images, self.viewport, &sel));
+            let mut list = paint::build_display_list(root, fonts, &self.images, self.viewport, &sel);
+            if self.used_dark && list.background == crate::Color::WHITE {
+                // Dark colour scheme: the default canvas is dark too.
+                list.background = crate::Color::rgb(0x1c, 0x1b, 0x22);
+            }
+            self.display_list = Some(list);
         }
         self.display_list.as_ref()
     }

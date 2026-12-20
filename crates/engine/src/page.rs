@@ -89,6 +89,8 @@ pub struct Page {
     style_marks: Vec<u8>,
     /// Inline `<svg>` elements as `data:` image URLs.
     svg_urls: HashMap<NodeId, String>,
+    /// Caption text the media layer shows over `<video>` elements.
+    captions: HashMap<NodeId, String>,
     /// Scripting enabled (affects `<noscript>`).
     pub scripting: bool,
     /// Border boxes by node, built lazily after layout for scripts.
@@ -270,6 +272,7 @@ impl Page {
             full_style: true,
             style_marks: Vec::new(),
             svg_urls: HashMap::new(),
+            captions: HashMap::new(),
             scripting: false,
             geometry: None,
             scroll_offsets: HashMap::new(),
@@ -470,6 +473,20 @@ impl Page {
             }
         }
         out
+    }
+
+    /// Show `text` as captions over the `<video>` `node` (empty: none).
+    pub fn set_captions(&mut self, node: NodeId, text: &str) {
+        let old = self.captions.get(&node).map_or("", |s| s.as_str());
+        if old == text {
+            return;
+        }
+        if text.is_empty() {
+            self.captions.remove(&node);
+        } else {
+            self.captions.insert(node, text.to_owned());
+        }
+        self.layout_changed();
     }
 
     pub fn set_image_size(&mut self, url: &Url, w: f32, h: f32) {
@@ -696,7 +713,7 @@ impl Page {
         let resolve_url = move |s: &str| resolve(&base2, s).map(|u| u.to_string());
         let t_build = std::time::Instant::now();
         let mut root = {
-            let mut b = Builder { doc: &self.doc, styles: &styles, fonts, resolve_url: &resolve_url, svg_urls: &self.svg_urls, edit: self.state.edit };
+            let mut b = Builder { doc: &self.doc, styles: &styles, fonts, resolve_url: &resolve_url, svg_urls: &self.svg_urls, captions: &self.captions, edit: self.state.edit };
             b.build_root()
         };
         let d_build = t_build.elapsed();

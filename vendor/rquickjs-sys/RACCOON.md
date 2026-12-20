@@ -33,6 +33,14 @@ Firefox names it: `<caller file> line <caller line> > eval` (or
 `> Function`), instead of `<input>`. The prelude also removes V8's
 `Error.stackTraceLimit` and `Error.prepareStackTrace`, which Firefox lacks.
 
+### Atoms added at the end
+
+`fileName`, `lineNumber` and `columnNumber` (error positions, as Firefox
+has them) are new atoms in `quickjs-atom.h`. They sit after the last
+upstream plain atom, just before `Private_brand`: the precompiled builtins
+(`builtin-*.h`, e.g. `Array.fromAsync`, `Iterator.zip`) refer to built-in
+atoms by index, so inserting atoms anywhere earlier breaks them.
+
 ## Build script
 
 `build.rs` now also declares `rerun-if-changed=quickjs`; upstream it only

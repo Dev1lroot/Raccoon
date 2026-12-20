@@ -44,6 +44,8 @@ pub struct Builder<'a> {
     pub resolve_url: &'a dyn Fn(&str) -> Option<String>,
     /// Inline `<svg>` elements rendered as images.
     pub svg_urls: &'a std::collections::HashMap<NodeId, String>,
+    /// Caption text shown over `<video>` elements.
+    pub captions: &'a std::collections::HashMap<NodeId, String>,
     /// The text field being edited: (field, anchor, focus) in chars.
     pub edit: Option<(NodeId, usize, usize)>,
 }
@@ -215,6 +217,21 @@ impl<'a> Builder<'a> {
             BoxKind::Image { .. } | BoxKind::Replaced => {
                 if style.display == Display::Inline {
                     b.inline_level = true;
+                }
+                if name == "video" {
+                    if let Some(text) = self.captions.get(&node).filter(|t| !t.trim().is_empty()) {
+                        let face = self.fonts.resolve(&["sans-serif".to_owned()], crate::font::FaceStyle { bold: false, italic: false });
+                        let lines = text
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .map(|l| {
+                                let mut g = Vec::new();
+                                let w = self.fonts.shape(face, 100.0, l.trim(), &mut g);
+                                (std::sync::Arc::from(g), w)
+                            })
+                            .collect();
+                        b.widget = Some(Widget::Captions(lines));
+                    }
                 }
                 return b;
             }

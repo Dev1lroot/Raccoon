@@ -991,6 +991,25 @@ impl<'a> Painter<'a> {
         let rect = |out: &mut Vec<DisplayItem>, r: Rect, c: Color, rad: f32| {
             out.push(DisplayItem::Rect { rect: r, color: c.with_alpha_mul(opacity), radii: [rad; 4], blur: 0.0 });
         };
+        if let Widget::Captions(lines) = w {
+            // White text on a translucent black band near the bottom,
+            // sized to the video like browsers do (5% of its height).
+            let size = (cb.h * 0.05).clamp(10.0, 48.0);
+            let widest = lines.iter().map(|l| l.1).fold(0.0f32, f32::max) * size / 100.0;
+            let size = if widest > cb.w * 0.9 && widest > 0.0 { size * cb.w * 0.9 / widest } else { size };
+            let k = size / 100.0;
+            let lh = size * 1.25;
+            let mut y = cb.bottom() - cb.h * 0.06 - lh * lines.len() as f32;
+            for (glyphs, w) in lines {
+                let w = w * k;
+                let x = cb.x + (cb.w - w) / 2.0;
+                rect(&mut self.out, Rect::new(x - size * 0.3, y, w + size * 0.6, lh), Color::rgba(0, 0, 0, 204), 0.0);
+                let scaled: std::sync::Arc<[crate::font::ShapedGlyph]> = glyphs.iter().map(|g| crate::font::ShapedGlyph { x: g.x * k, y: g.y * k, ..*g }).collect();
+                self.out.push(DisplayItem::Glyphs { x, y: y + size * 1.0, size, color: Color::WHITE.with_alpha_mul(opacity), glyphs: scaled, synthetic_bold: false, synthetic_italic: false });
+                y += lh;
+            }
+            return;
+        }
         match w {
             Widget::SelectArrow => {
                 // A chevron centred in the last 16px.
@@ -1036,6 +1055,7 @@ impl<'a> Painter<'a> {
             Widget::Swatch(c) => {
                 rect(&mut self.out, cb, *c, 0.0);
             }
+            Widget::Captions(_) => {}
             Widget::Edit { caret, sel, .. } => {
                 let sel_color = Color::rgb(0xb4, 0xd5, 0xfe);
                 for &(l, x0, x1) in sel {

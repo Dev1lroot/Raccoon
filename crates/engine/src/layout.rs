@@ -186,6 +186,9 @@ pub enum ControlIcon {
 /// The native part of a form control that paint draws itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Widget {
+    /// Captions over a `<video>`: lines shaped at 100px (scaled to the
+    /// video's size when painted), with their widths.
+    Captions(Vec<(std::sync::Arc<[crate::font::ShapedGlyph]>, f32)>),
     /// The drop-down arrow of a `<select>`, in the right padding.
     SelectArrow,
     /// The dot of a checked radio button.

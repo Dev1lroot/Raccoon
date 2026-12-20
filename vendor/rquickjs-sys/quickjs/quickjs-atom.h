@@ -83,9 +83,6 @@ DEF(keys, "keys")
 DEF(size, "size")
 DEF(length, "length")
 DEF(message, "message")
-DEF(fileName, "fileName")
-DEF(lineNumber, "lineNumber")
-DEF(columnNumber, "columnNumber")
 DEF(cause, "cause")
 DEF(errors, "errors")
 DEF(error, "error")
@@ -260,6 +257,12 @@ DEF(CallSite, "CallSite")
 DEF(DisposableStack, "DisposableStack")
 DEF(AsyncDisposableStack, "AsyncDisposableStack")
 DEF(SuppressedError, "SuppressedError")
+/* Raccoon: added at the end of the plain atoms, so the indices that the
+   precompiled builtin bytecode (builtin-*.h) stores for the upstream atoms
+   stay the same. */
+DEF(fileName, "fileName")
+DEF(lineNumber, "lineNumber")
+DEF(columnNumber, "columnNumber")
 /* private symbols */
 DEF(Private_brand, "<brand>")
 /* symbols */

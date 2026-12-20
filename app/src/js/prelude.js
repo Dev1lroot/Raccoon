@@ -718,7 +718,42 @@
     getOwnPropertyDescriptor(_, k) { const v = el.getAttribute("data-" + camelToKebab(String(k))); return v === null ? undefined : { value: v, enumerable: true, configurable: true, writable: true }; },
   });
 
-  class Attr { constructor(el, name, value) { this.ownerElement = el; this.name = name; this.localName = name; this.__rc_value = value; } get value() { return this.__rc_value; } set value(v) { this.ownerElement.setAttribute(this.name, v); this.__rc_value = v; } get nodeValue() { return this.__rc_value; } }
+  // Attributes as nodes. Firefox's Attr is a Node, so the shaping below
+  // makes Node.prototype its parent: every Node member an Attr can be
+  // asked for is answered here, without a node id.
+  class Attr {
+    constructor(el, name, value) { this.__rc_el = el; this.__rc_name = name; this.__rc_value = value; }
+    get name() { return this.__rc_name; }
+    get localName() { return this.__rc_name; }
+    get nodeName() { return this.__rc_name; }
+    get nodeType() { return 2; }
+    get value() { return this.__rc_value; }
+    set value(v) { v = String(v); if (this.__rc_el) this.__rc_el.setAttribute(this.__rc_name, v); this.__rc_value = v; }
+    get nodeValue() { return this.__rc_value; }
+    set nodeValue(v) { this.value = v; }
+    get textContent() { return this.__rc_value; }
+    set textContent(v) { this.value = v; }
+    get ownerElement() { return this.__rc_el; }
+    get ownerDocument() { return G.document; }
+    get namespaceURI() { return null; }
+    get prefix() { return null; }
+    get specified() { return true; }
+    get parentNode() { return null; }
+    get parentElement() { return null; }
+    get childNodes() { return []; }
+    get firstChild() { return null; }
+    get lastChild() { return null; }
+    get nextSibling() { return null; }
+    get previousSibling() { return null; }
+    get isConnected() { return !!(this.__rc_el && this.__rc_el.isConnected); }
+    get baseURI() { return G.document.baseURI; }
+    hasChildNodes() { return false; }
+    cloneNode() { return new Attr(null, this.__rc_name, this.__rc_value); }
+    isEqualNode(o) { return !!o && o.nodeType === 2 && o.name === this.name && o.value === this.value; }
+    isSameNode(o) { return o === this; }
+    getRootNode() { return this; }
+    contains(o) { return o === this; }
+  }
   class NamedNodeMap extends Array { getNamedItem(n) { return this.find(a => a.name === n) || null; } item(i) { return this[i] || null; } }
 
   const STYLES = new WeakMap(), CLASSLISTS = new WeakMap(), DATASETS = new WeakMap();
@@ -2009,15 +2044,291 @@
     createDocumentType(name) { return { name, publicId: "", systemId: "" }; },
     hasFeature() { return true; },
   };
+  // XML documents from DOMParser ("text/xml", "application/xml"): a small
+  // DOM kept in script, with names in their original case, for data such
+  // as DASH manifests, RSS and API responses. It is never rendered.
+  class XmlNode {
+    constructor(type, doc) { this.nodeType = type; this.ownerDocument = doc; this.parentNode = null; this.childNodes = xmlList([]); }
+    get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+    get nextSibling() { const p = this.parentNode; if (!p) return null; const l = p.childNodes; return l[l.indexOf(this) + 1] || null; }
+    get previousSibling() { const p = this.parentNode; if (!p) return null; const l = p.childNodes; const i = l.indexOf(this); return i > 0 ? l[i - 1] : null; }
+    get nodeValue() { return this.nodeType === 3 || this.nodeType === 4 || this.nodeType === 8 || this.nodeType === 7 ? this.data : null; }
+    set nodeValue(v) { if (this.data !== undefined) this.data = String(v); }
+    get textContent() {
+      if (this.nodeType === 9) return null;
+      if (this.data !== undefined) return this.data;
+      let out = "";
+      const walk = n => { for (const c of n.childNodes) { if (c.nodeType === 3 || c.nodeType === 4) out += c.data; else if (c.nodeType === 1) walk(c); } };
+      walk(this);
+      return out;
+    }
+    set textContent(v) {
+      if (this.data !== undefined) { this.data = String(v); return; }
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes.length = 0;
+      if (String(v) !== "") this.appendChild(this.ownerDocument.createTextNode(String(v)));
+    }
+    get baseURI() { return G.document.baseURI; }
+    get isConnected() { return false; }
+    hasChildNodes() { return this.childNodes.length > 0; }
+    getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; }
+    contains(o) { for (let n = o; n; n = n.parentNode) if (n === this) return true; return false; }
+    isSameNode(o) { return o === this; }
+    appendChild(c) { return this.insertBefore(c, null); }
+    insertBefore(c, ref) {
+      if (!(c instanceof XmlNode)) throw new DOMException("Node cannot be inserted into an XML document here", "HierarchyRequestError");
+      if (c.nodeType === 11) { for (const k of [...c.childNodes]) this.insertBefore(k, ref); return c; }
+      if (c.parentNode) c.parentNode.removeChild(c);
+      const l = this.childNodes, i = ref ? l.indexOf(ref) : -1;
+      if (ref && i < 0) throw new DOMException("The reference node is not a child", "NotFoundError");
+      if (i < 0) l.push(c); else l.splice(i, 0, c);
+      c.parentNode = this;
+      return c;
+    }
+    removeChild(c) {
+      const l = this.childNodes, i = l.indexOf(c);
+      if (i < 0) throw new DOMException("The node is not a child", "NotFoundError");
+      l.splice(i, 1); c.parentNode = null;
+      return c;
+    }
+    replaceChild(n, old) { this.insertBefore(n, old); return this.removeChild(old); }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    cloneNode(deep) {
+      let c;
+      if (this.nodeType === 1) { c = new XmlElement(this.ownerDocument, this.tagName); c.__rc_attrs = this.__rc_attrs.map(([k, v]) => [k, v]); }
+      else if (this.nodeType === 9) c = new XmlDocument();
+      else if (this.nodeType === 11) c = new XmlNode(11, this.ownerDocument);
+      else { c = new XmlNode(this.nodeType, this.ownerDocument); c.data = this.data; if (this.target) c.target = this.target; }
+      if (deep) for (const k of this.childNodes) c.appendChild(k.cloneNode(true));
+      return c;
+    }
+    get nodeName() {
+      switch (this.nodeType) {
+        case 1: return this.tagName; case 3: return "#text"; case 4: return "#cdata-section"; case 7: return this.target;
+        case 8: return "#comment"; case 9: return "#document"; case 11: return "#document-fragment"; default: return "";
+      }
+    }
+    normalize() {}
+    // Elements below a node, in document order.
+    __rc_elements(out = []) { for (const c of this.childNodes) if (c.nodeType === 1) { out.push(c); c.__rc_elements(out); } return out; }
+    getElementsByTagName(t) { t = String(t); return xmlList(this.__rc_elements().filter(e => t === "*" || e.tagName === t || e.localName === t)); }
+    getElementsByTagNameNS(ns, t) { t = String(t); return xmlList(this.__rc_elements().filter(e => (t === "*" || e.localName === t) && (ns === "*" || ns == null || e.namespaceURI === ns))); }
+    querySelectorAll(sel) { const m = xmlSelector(sel); return xmlList(this.__rc_elements().filter(e => m(e, this))); }
+    querySelector(sel) { const m = xmlSelector(sel); return this.__rc_elements().find(e => m(e, this)) || null; }
+    get children() { return xmlList(this.childNodes.filter(c => c.nodeType === 1)); }
+    get childElementCount() { return this.children.length; }
+    get firstElementChild() { return this.childNodes.find(c => c.nodeType === 1) || null; }
+    get lastElementChild() { const l = this.children; return l[l.length - 1] || null; }
+    addEventListener() {} removeEventListener() {} dispatchEvent() { return true; }
+  }
+  const xmlList = a => { a.item = i => a[i] || null; return a; };
+  class XmlElement extends XmlNode {
+    constructor(doc, name) { super(1, doc); this.tagName = name; this.__rc_attrs = []; }
+    get localName() { const i = this.tagName.indexOf(":"); return i < 0 ? this.tagName : this.tagName.slice(i + 1); }
+    get prefix() { const i = this.tagName.indexOf(":"); return i < 0 ? null : this.tagName.slice(0, i); }
+    get namespaceURI() {
+      const p = this.prefix, key = p ? "xmlns:" + p : "xmlns";
+      for (let n = this; n && n.nodeType === 1; n = n.parentNode) { const v = n.getAttribute(key); if (v !== null) return v; }
+      return null;
+    }
+    get id() { return this.getAttribute("id") || ""; }
+    get attributes() { const m = new NamedNodeMap(); for (const [k, v] of this.__rc_attrs) m.push(new Attr(this, k, v)); return m; }
+    getAttribute(n) { const a = this.__rc_attrs.find(a => a[0] === String(n)); return a ? a[1] : null; }
+    getAttributeNS(ns, n) { n = String(n); const a = this.__rc_attrs.find(a => a[0] === n || a[0].endsWith(":" + n)); return a ? a[1] : null; }
+    getAttributeNames() { return this.__rc_attrs.map(a => a[0]); }
+    getAttributeNode(n) { const v = this.getAttribute(n); return v === null ? null : new Attr(this, String(n), v); }
+    hasAttribute(n) { return this.getAttribute(n) !== null; }
+    hasAttributeNS(ns, n) { return this.getAttributeNS(ns, n) !== null; }
+    hasAttributes() { return this.__rc_attrs.length > 0; }
+    setAttribute(n, v) { n = String(n); v = String(v); const a = this.__rc_attrs.find(a => a[0] === n); if (a) a[1] = v; else this.__rc_attrs.push([n, v]); }
+    setAttributeNS(ns, n, v) { this.setAttribute(n, v); }
+    removeAttribute(n) { this.__rc_attrs = this.__rc_attrs.filter(a => a[0] !== String(n)); }
+    get innerHTML() { return this.childNodes.map(xmlSerialize).join(""); }
+    get outerHTML() { return xmlSerialize(this); }
+    get nextElementSibling() { let n = this.nextSibling; while (n && n.nodeType !== 1) n = n.nextSibling; return n; }
+    get previousElementSibling() { let n = this.previousSibling; while (n && n.nodeType !== 1) n = n.previousSibling; return n; }
+    matches(sel) { return xmlSelector(sel)(this, null); }
+    closest(sel) { const m = xmlSelector(sel); for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (m(n, null)) return n; return null; }
+  }
+  class XmlDocument extends XmlNode {
+    constructor() { super(9, null); this.ownerDocument = null; }
+    get documentElement() { return this.childNodes.find(c => c.nodeType === 1) || null; }
+    get contentType() { return "application/xml"; }
+    get characterSet() { return "UTF-8"; }
+    get doctype() { return null; }
+    createElement(n) { return new XmlElement(this, String(n)); }
+    createElementNS(ns, n) { const e = new XmlElement(this, String(n)); if (ns) e.setAttribute(e.prefix ? "xmlns:" + e.prefix : "xmlns", ns); return e; }
+    createTextNode(t) { const n = new XmlNode(3, this); n.data = String(t); return n; }
+    createComment(t) { const n = new XmlNode(8, this); n.data = String(t); return n; }
+    createCDATASection(t) { const n = new XmlNode(4, this); n.data = String(t); return n; }
+    createProcessingInstruction(target, t) { const n = new XmlNode(7, this); n.target = String(target); n.data = String(t); return n; }
+    createDocumentFragment() { return new XmlNode(11, this); }
+    importNode(n, deep) { const c = n.cloneNode(deep); const own = x => { x.ownerDocument = this; x.childNodes.forEach(own); }; own(c); return c; }
+    adoptNode(n) { n.remove(); const own = x => { x.ownerDocument = this; x.childNodes.forEach(own); }; own(n); return n; }
+    getElementById(id) { return this.__rc_elements().find(e => e.getAttribute("id") === String(id)) || null; }
+    evaluate() { throw new DOMException("XPath is not supported", "NotSupportedError"); }
+  }
+  // Selectors for XML documents: type, #id, .class, [attr], [attr=v] (and
+  // ^= $= *= ~=), *, compounds, and descendant / child combinators.
+  function xmlSelector(sel) {
+    const groups = String(sel).split(",").map(g => g.trim()).filter(Boolean);
+    const parseCompound = c => {
+      const parts = [];
+      const re = /([#.]?[\w:-]+|\*|\[\s*([\w:-]+)\s*(?:([~^$*|]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]*)))?\s*\])/g;
+      let m;
+      while ((m = re.exec(c))) parts.push(m);
+      return e => parts.every(m => {
+        const t = m[1];
+        if (t === "*") return true;
+        if (t[0] === "#") return e.getAttribute("id") === t.slice(1);
+        if (t[0] === ".") return (e.getAttribute("class") || "").split(/\s+/).includes(t.slice(1));
+        if (t[0] === "[") {
+          const v = e.getAttribute(m[2]);
+          if (v === null) return false;
+          if (!m[3]) return true;
+          const w = m[4] ?? m[5] ?? m[6] ?? "";
+          switch (m[3]) {
+            case "=": return v === w; case "^=": return v.startsWith(w); case "$=": return v.endsWith(w);
+            case "*=": return v.includes(w); case "~=": return v.split(/\s+/).includes(w); case "|=": return v === w || v.startsWith(w + "-");
+          }
+          return false;
+        }
+        return e.tagName === t || e.localName === t;
+      });
+    };
+    const matchers = groups.map(g => {
+      const toks = g.replace(/\s*>\s*/g, " > ").split(/\s+/);
+      const steps = [];
+      let comb = " ";
+      for (const t of toks) { if (t === ">") { comb = ">"; continue; } steps.push([comb, parseCompound(t)]); comb = " "; }
+      return (e, scope) => {
+        const match = (el, i) => {
+          if (!steps[i][1](el)) return false;
+          if (i === 0) return true;
+          const c = steps[i][0];
+          for (let p = el.parentNode; p && p.nodeType === 1 && p !== scope; p = p.parentNode) {
+            if (match(p, i - 1)) return true;
+            if (c === ">") return false;
+          }
+          return false;
+        };
+        return match(e, steps.length - 1);
+      };
+    });
+    return (e, scope) => matchers.some(m => m(e, scope));
+  }
+  const xmlEsc = (s, attr) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(attr ? /"/g : /$^/, "&quot;");
+  function xmlSerialize(n) {
+    switch (n.nodeType) {
+      case 1: {
+        const a = n.__rc_attrs.map(([k, v]) => " " + k + '="' + xmlEsc(v, true) + '"').join("");
+        return n.childNodes.length ? "<" + n.tagName + a + ">" + n.childNodes.map(xmlSerialize).join("") + "</" + n.tagName + ">" : "<" + n.tagName + a + "/>";
+      }
+      case 3: return xmlEsc(n.data, false);
+      case 4: return "<![CDATA[" + n.data + "]]>";
+      case 7: return "<?" + n.target + " " + n.data + "?>";
+      case 8: return "<!--" + n.data + "-->";
+      case 9: case 11: return n.childNodes.map(xmlSerialize).join("");
+    }
+    return "";
+  }
+  const XML_ENTITIES = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
+  const xmlUnescape = s => s.indexOf("&") < 0 ? s : s.replace(/&(#x[0-9a-fA-F]+|#\d+|\w+);/g, (m, e) =>
+    e[0] === "#" ? String.fromCodePoint(e[1] === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)) : (XML_ENTITIES[e] ?? m));
+  function parseXml(src) {
+    const doc = new XmlDocument();
+    const fail = msg => {
+      const d = new XmlDocument();
+      const e = d.createElementNS("http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror");
+      e.appendChild(d.createTextNode("XML Parsing Error: " + msg));
+      d.appendChild(e);
+      return d;
+    };
+    src = String(src);
+    let i = 0, cur = doc;
+    const n = src.length;
+    while (i < n) {
+      const lt = src.indexOf("<", i);
+      const end = lt < 0 ? n : lt;
+      if (end > i) {
+        const text = src.slice(i, end);
+        if (cur !== doc) cur.appendChild(doc.createTextNode(xmlUnescape(text)));
+        else if (text.trim()) return fail("junk after document element");
+      }
+      if (lt < 0) break;
+      if (src.startsWith("<!--", lt)) {
+        const e = src.indexOf("-->", lt + 4);
+        if (e < 0) return fail("unclosed comment");
+        cur.appendChild(doc.createComment(src.slice(lt + 4, e)));
+        i = e + 3;
+      } else if (src.startsWith("<![CDATA[", lt)) {
+        const e = src.indexOf("]]>", lt + 9);
+        if (e < 0) return fail("unclosed CDATA section");
+        cur.appendChild(doc.createCDATASection(src.slice(lt + 9, e)));
+        i = e + 3;
+      } else if (src.startsWith("<?", lt)) {
+        const e = src.indexOf("?>", lt + 2);
+        if (e < 0) return fail("unclosed processing instruction");
+        const body = src.slice(lt + 2, e), sp = body.search(/\s/);
+        const target = sp < 0 ? body : body.slice(0, sp);
+        if (target.toLowerCase() !== "xml") cur.appendChild(doc.createProcessingInstruction(target, sp < 0 ? "" : body.slice(sp + 1).trim()));
+        i = e + 2;
+      } else if (src.startsWith("<!", lt)) {
+        // DOCTYPE (with an optional internal subset): skipped.
+        let depth = 0, j = lt + 2;
+        for (; j < n; j++) { const ch = src[j]; if (ch === "[") depth++; else if (ch === "]") depth--; else if (ch === ">" && depth <= 0) break; }
+        i = j + 1;
+      } else if (src[lt + 1] === "/") {
+        const e = src.indexOf(">", lt);
+        if (e < 0) return fail("unclosed end tag");
+        const name = src.slice(lt + 2, e).trim();
+        if (cur === doc || cur.tagName !== name) return fail("mismatched tag: expected </" + (cur.tagName || "") + ">, found </" + name + ">");
+        cur = cur.parentNode;
+        i = e + 1;
+      } else {
+        const m = /^<([^\s/>]+)/.exec(src.slice(lt, lt + 256));
+        if (!m) return fail("not well-formed");
+        const el = new XmlElement(doc, m[1]);
+        let j = lt + m[0].length;
+        const attrRe = /\s*([^\s=/>]+)\s*=\s*("([^"]*)"|'([^']*)')|\s*(\/?>)/y;
+        let closed = false, selfClose = false;
+        while (j < n) {
+          attrRe.lastIndex = j;
+          const a = attrRe.exec(src);
+          if (!a) return fail("not well-formed (in <" + m[1] + ">)");
+          j = attrRe.lastIndex;
+          if (a[5]) { closed = true; selfClose = a[5] === "/>"; break; }
+          el.__rc_attrs.push([a[1], xmlUnescape(a[3] ?? a[4] ?? "")]);
+        }
+        if (!closed) return fail("unclosed tag <" + m[1] + ">");
+        if (cur === doc && doc.documentElement) return fail("junk after document element");
+        cur.appendChild(el);
+        if (!selfClose) cur = el;
+        i = j;
+      }
+    }
+    if (cur !== doc) return fail("no element found: <" + cur.tagName + "> not closed");
+    if (!doc.documentElement) return fail("no root element found");
+    return doc;
+  }
   class DOMParser {
     parseFromString(str, type) {
-      type = String(type || "text/html");
-      if (type === "text/html") return inertDocument(str);
-      // XML is parsed as HTML; good enough for simple SVG/XML snippets.
+      type = String(type === undefined ? "text/html" : type);
+      if (type === "text/xml" || type === "application/xml") return parseXml(str);
+      if (!["text/html", "image/svg+xml", "application/xhtml+xml"].includes(type)) throw new TypeError("DOMParser.parseFromString: '" + type + "' (value of argument 2) is not a valid value for enumeration SupportedType.");
+      // HTML, and SVG/XHTML parsed as HTML (so they can be inserted into the page).
       return inertDocument(str);
     }
   }
-  class XMLSerializer { serializeToString(n) { return n.outerHTML !== undefined ? n.outerHTML : n.textContent; } }
+  class XMLSerializer {
+    serializeToString(n) {
+      if (n instanceof XmlNode) return xmlSerialize(n);
+      if (n && n.nodeType === 9) return n.documentElement ? n.documentElement.outerHTML : "";
+      return n.outerHTML !== undefined ? n.outerHTML : n.textContent;
+    }
+  }
 
   const FONTS = { ready: Promise.resolve(), status: "loaded", add() {}, delete() {}, check() { return true; }, load() { return Promise.resolve([]); }, addEventListener() {}, forEach() {}, [Symbol.iterator]: function* () {} };
 
@@ -3442,7 +3753,9 @@
   Object.defineProperty(G, "indexedDB", { get() { return loadIdb().factory; }, configurable: true, enumerable: true });
   Object.defineProperty(G, "crossOriginIsolated", { get: () => false, configurable: true, enumerable: true });
   Object.defineProperty(G, "isSecureContext", { get: () => /^https:|^about:|^file:|^wss:|^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(H.url()), configurable: true, enumerable: true });
-  for (const k of ["MediaSource", "SourceBuffer", "SourceBufferList", "TimeRanges", "MediaError"]) {
+  // <track> elements get their members with the media layer.
+  if (G.HTMLTrackElement) lazyMembers(G.HTMLTrackElement, ["track", "readyState", "kind", "src", "srclang", "label", "default"], []);
+  for (const k of ["MediaSource", "SourceBuffer", "SourceBufferList", "TimeRanges", "MediaError", "TextTrack", "TextTrackList", "TextTrackCue", "TextTrackCueList", "VTTCue"]) {
     Object.defineProperty(G, k, {
       get() { return loadMedia()[k]; },
       set(v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: false }); },

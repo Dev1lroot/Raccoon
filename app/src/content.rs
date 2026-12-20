@@ -4413,6 +4413,11 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         mlog!("player {id}: destroyed");
         d.media.destroy(id)
     });
+    def!("mediaCaptions", |d, node: i64, text: String| -> () {
+        let Some(n) = d.valid(node) else { return };
+        let text: String = text.chars().take(2000).collect();
+        d.page.set_captions(n, &text);
+    });
     def!("mediaAddSource", |d, id: u32, ty: String| -> i64 {
         let Some(p) = d.media.get(id) else { return -1 };
         if p.sources.len() >= 4 {

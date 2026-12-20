@@ -1229,6 +1229,36 @@ impl<'a> Builder<'a> {
             if word.is_empty() {
                 return;
             }
+            // break-all, or a long word that may wrap anywhere: one atom per
+            // character, each a break opportunity. (Long runs only, so
+            // ordinary words keep their kerning; that also matches where
+            // overflow-wrap actually breaks in practice: URLs, hashes,
+            // minified text.)
+            let split = ws.wraps() && word.chars().nth(1).is_some() && (style.break_all || (style.wrap_anywhere && word.chars().nth(24).is_some()));
+            if split {
+                let w = std::mem::take(word);
+                let chars: Vec<char> = w.chars().collect();
+                // Very long runs (minified files) break every few characters,
+                // which keeps the atom count, and memory, down.
+                let step = if chars.len() > 4096 { 8 } else { 1 };
+                let mut first = true;
+                for part in chars.chunks(step) {
+                    let s: String = part.iter().collect();
+                    let mut g = Vec::new();
+                    let mut cw = this.fonts.shape(face, size, &s, &mut g);
+                    if style.letter_spacing != 0.0 {
+                        for (i, gl) in g.iter_mut().enumerate() {
+                            gl.x += style.letter_spacing * i as f32;
+                        }
+                        cw += style.letter_spacing * g.len() as f32;
+                    }
+                    let bidi = crate::font::bidi_class(&s);
+                    ifc.atoms.push(Atom::Word { glyphs: g, width: cw, ts, node, break_before: if first { *break_before } else { true }, bidi, text: Arc::from(s.as_str()) });
+                    first = false;
+                }
+                *break_before = false;
+                return;
+            }
             // UBA W5/N1: terminators (+, %, …) next to Arabic-Indic numbers
             // take the RTL embedding direction, so they move to the far side.
             if style.rtl && word.chars().any(|c| matches!(c as u32, 0x660..=0x669 | 0x6F0..=0x6F9)) && crate::font::bidi_class(word) == crate::font::BidiClass::Neutral {

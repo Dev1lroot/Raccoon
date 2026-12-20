@@ -35,6 +35,8 @@ sha2 = "0.10"
 zeroize = "1"
 url = "2"
 libloading = "0.8"
+# Markdown viewer (MIT).
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

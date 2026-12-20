@@ -1422,6 +1422,17 @@ impl Content {
                 "<!DOCTYPE html><title>{0}</title><body style='margin:0;background:#222;display:flex;justify-content:center;align-items:center;min-height:100vh'><img src=\"{0}\" style='max-width:100%'></body>",
                 r.url.as_str().replace('"', "%22")
             ),
+            // JSON and Markdown get a viewer (with a Raw tab).
+            Ok(r) if r.status < 400 && crate::viewer::kind_for(&r.mime(), r.url.path()).is_some() => {
+                let text = r.text();
+                let title = crate::viewer::title_for(&r.url);
+                match crate::viewer::kind_for(&r.mime(), r.url.path()) {
+                    Some(crate::viewer::Kind::Json) => crate::viewer::json_page(&text, &title).unwrap_or_else(|| {
+                        format!("<!DOCTYPE html><body style='margin:8px'><pre style='white-space:pre-wrap'>{}</pre>", text.replace('&', "&amp;").replace('<', "&lt;"))
+                    }),
+                    _ => crate::viewer::markdown_page(&text, &title),
+                }
+            }
             Ok(r) if r.is_html() => r.text(),
             Ok(r) if r.mime().starts_with("text/") || r.mime().ends_with("json") || r.mime().ends_with("javascript") || r.mime().ends_with("xml") => format!(
                 "<!DOCTYPE html><body style='margin:8px'><pre style='white-space:pre-wrap'>{}</pre>",
@@ -2586,6 +2597,22 @@ impl Content {
                             }
                             return;
                         }
+                    }
+                    // Scripts off: a <summary> opens and closes its <details>.
+                    "summary" if self.js.is_none() && button == 0 => {
+                        let Some(p) = d.page.doc.node(n).parent.filter(|&p| d.page.doc.tag_name(p) == Some("details")) else { return };
+                        let open = d.page.doc.element(p).map_or(false, |e| e.attr("open").is_some());
+                        drop(d);
+                        let mut d = doc.borrow_mut();
+                        if open {
+                            d.page.doc.remove_attr(p, "open");
+                        } else {
+                            d.page.doc.set_attr(p, "open", "");
+                        }
+                        d.changed_attr(p, "open");
+                        drop(d);
+                        self.need_frame = true;
+                        return;
                     }
                     // Scripts off: checkboxes, radios and labels (with scripts
                     // the page's dispatch does this).

@@ -312,6 +312,11 @@ pub struct ComputedStyle {
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub white_space: WhiteSpace,
+    /// `word-break: break-all`: a line may break between any two characters.
+    pub break_all: bool,
+    /// `overflow-wrap: anywhere | break-word` (and `word-break: break-word`):
+    /// a word too long for its line may be broken.
+    pub wrap_anywhere: bool,
     pub vertical_align: VerticalAlign,
     pub list_style: ListStyle,
     pub list_style_inside: bool,
@@ -445,6 +450,8 @@ impl Default for ComputedStyle {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             white_space: WhiteSpace::Normal,
+            break_all: false,
+            wrap_anywhere: false,
             vertical_align: VerticalAlign::Baseline,
             list_style: ListStyle::Disc,
             list_style_inside: false,
@@ -559,6 +566,8 @@ impl ComputedStyle {
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             white_space: parent.white_space,
+            break_all: parent.break_all,
+            wrap_anywhere: parent.wrap_anywhere,
             list_style: parent.list_style,
             list_style_inside: parent.list_style_inside,
             list_style_image: parent.list_style_image.clone(),
@@ -2594,6 +2603,11 @@ impl<'a> Applier<'a> {
                     _ => return,
                 }
             }
+            "word-break" => {
+                s.break_all = id == "break-all";
+                s.wrap_anywhere = id == "break-word" || (s.wrap_anywhere && id != "normal" && id != "keep-all");
+            }
+            "overflow-wrap" | "word-wrap" => s.wrap_anywhere = matches!(id, "anywhere" | "break-word"),
             "text-wrap" | "text-wrap-mode" => {
                 if id == "nowrap" {
                     s.white_space = WhiteSpace::NoWrap;
@@ -2872,6 +2886,7 @@ fn is_inherited(name: &str) -> bool {
         name,
         "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "line-height" | "text-align" | "direction"
             | "text-indent" | "text-transform" | "letter-spacing" | "word-spacing" | "white-space"
+            | "word-break" | "overflow-wrap" | "word-wrap"
             | "list-style-type" | "list-style-position" | "list-style-image" | "visibility" | "pointer-events"
             | "border-spacing" | "border-collapse" | "cursor" | "text-decoration-line"
             | "user-select" | "-webkit-user-select" | "-moz-user-select" | "accent-color"
@@ -2960,6 +2975,11 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "direction" => s.rtl = src.rtl,
         "text-decoration-line" => s.text_decoration = src.text_decoration,
         "white-space" => s.white_space = src.white_space,
+        "word-break" => {
+            s.break_all = src.break_all;
+            s.wrap_anywhere = src.wrap_anywhere;
+        }
+        "overflow-wrap" | "word-wrap" => s.wrap_anywhere = src.wrap_anywhere,
         "list-style-type" => s.list_style = src.list_style,
         "visibility" => s.visibility_hidden = src.visibility_hidden,
         "pointer-events" => s.pointer_events_none = src.pointer_events_none,

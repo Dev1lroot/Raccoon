@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Container detection: WebM/Matroska or MP4, picked from the first bytes.
+
+use super::mp4;
+use super::webm::{self, Event, TrackInfo};
+
+pub enum Demux {
+    /// Not enough bytes yet to tell.
+    Unknown(Vec<u8>),
+    Webm(webm::Demuxer),
+    Mp4(mp4::Demuxer),
+}
+
+impl Default for Demux {
+    fn default() -> Self {
+        Demux::Unknown(Vec::new())
+    }
+}
+
+const MP4_BOXES: [&[u8; 4]; 10] = [b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"free", b"skip", b"sidx", b"wide", b"emsg"];
+
+impl Demux {
+    pub fn new() -> Demux {
+        Demux::default()
+    }
+
+    pub fn push(&mut self, data: &[u8], out: &mut Vec<Event>) -> Result<(), String> {
+        if let Demux::Unknown(head) = self {
+            head.extend_from_slice(data);
+            if head.len() < 8 {
+                return Ok(());
+            }
+            let bytes = std::mem::take(head);
+            *self = if bytes[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+                Demux::Webm(webm::Demuxer::new())
+            } else if MP4_BOXES.iter().any(|b| &bytes[4..8] == *b) {
+                Demux::Mp4(mp4::Demuxer::new())
+            } else {
+                return Err("unsupported container".into());
+            };
+            return self.push(&bytes, out);
+        }
+        match self {
+            Demux::Webm(d) => d.push(data, out),
+            Demux::Mp4(d) => d.push(data, out),
+            Demux::Unknown(_) => unreachable!(),
+        }
+    }
+
+    pub fn reset_parser(&mut self) {
+        match self {
+            Demux::Webm(d) => d.reset_parser(),
+            Demux::Mp4(d) => d.reset_parser(),
+            Demux::Unknown(h) => h.clear(),
+        }
+    }
+
+    pub fn tracks(&self) -> &[TrackInfo] {
+        match self {
+            Demux::Webm(d) => d.tracks(),
+            Demux::Mp4(d) => d.tracks(),
+            Demux::Unknown(_) => &[],
+        }
+    }
+
+    /// Progressive download: where to continue from to play at `t_us`
+    /// (only for containers with an index).
+    pub fn seek(&mut self, t_us: i64) -> Option<u64> {
+        match self {
+            Demux::Mp4(d) => d.seek(t_us),
+            _ => None,
+        }
+    }
+
+    /// The data now comes from file offset `off`.
+    pub fn jumped(&mut self, off: u64) {
+        if let Demux::Mp4(d) = self {
+            d.jumped(off);
+        }
+    }
+}

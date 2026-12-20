@@ -66,6 +66,8 @@ pub struct Frame {
     pub track: u64,
     /// Presentation time in microseconds.
     pub ts: i64,
+    /// Decode time in microseconds (equal to `ts` without B-frames).
+    pub dts: i64,
     /// Microseconds, 0 if unknown.
     pub dur: i64,
     pub key: bool,
@@ -80,6 +82,8 @@ pub enum Event {
         duration: Option<f64>,
     },
     Frame(Frame),
+    /// Progressive download: continue from this file offset.
+    Jump(u64),
 }
 
 #[derive(Default)]
@@ -427,6 +431,7 @@ impl Demuxer {
             out.push(Event::Frame(Frame {
                 track,
                 ts: t,
+                dts: t,
                 dur: d,
                 key: key || audio,
                 data: f.to_vec(),

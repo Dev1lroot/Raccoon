@@ -222,7 +222,7 @@ function loadElement(el) {
     if (o instanceof MediaSource) ms = o;
     else if (o instanceof Blob) blob = o;
     else { try { url = new URL(src.url, G.document.baseURI).href; } catch (e) { url = null; } }
-    s.currentSrc = src.url;
+    s.currentSrc = url || src.url;
   }
   if (ms) {
     if (ms.__rc_state !== "closed") { mediaFailed(el, 4, "MediaSource already attached"); return; }

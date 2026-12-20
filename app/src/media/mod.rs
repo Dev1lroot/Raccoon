@@ -6,7 +6,10 @@
 //! come from the system libraries (see [`libs`]) and are loaded only when a
 //! page plays media.
 
+pub mod avdec;
+pub mod demux;
 pub mod libs;
+pub mod mp4;
 pub mod player;
 pub mod webm;
 
@@ -84,12 +87,18 @@ impl MediaHost {
 pub fn supports(ty: &str, limits: &Limits, mse: bool) -> &'static str {
     let mut parts = ty.split(';');
     let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    let (video, audio) = match mime.as_str() {
-        "video/webm" => (true, true),
-        "audio/webm" => (false, true),
+    let (video, audio, mp4) = match mime.as_str() {
+        "video/webm" => (true, true, false),
+        "audio/webm" => (false, true, false),
+        "video/mp4" | "video/x-m4v" | "video/quicktime" => (true, true, true),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => (false, true, true),
         _ => return "",
     };
     let have = libs::available();
+    // libavcodec is only probed for MP4 or for codecs that need it.
+    let av = || libs::av_caps();
+    // AV1 decodes slowly in software: only at the highest render level.
+    let av1_ok = limits.max_height >= 2160;
     let mut codecs: Option<String> = None;
     let (mut width, mut height, mut fps) = (0f64, 0f64, 0f64);
     // Parameters are validated (as players such as YouTube's expect), so
@@ -159,6 +168,10 @@ pub fn supports(ty: &str, limits: &Limits, mse: bool) -> &'static str {
         return "";
     }
     let Some(codecs) = codecs else {
+        if mp4 {
+            let c = av();
+            return if (video && c.h264) || c.aac { "maybe" } else { "" };
+        }
         if mse {
             return if have.vpx || have.opus { "maybe" } else { "" };
         }
@@ -166,14 +179,33 @@ pub fn supports(ty: &str, limits: &Limits, mse: bool) -> &'static str {
     };
     for c in codecs.split(',').map(str::trim).filter(|c| !c.is_empty()) {
         let ok = match c {
-            "opus" => audio && have.opus,
-            "vp8" | "vp8.0" => video && have.vpx,
+            "opus" | "Opus" => audio && have.opus,
+            "vp8" | "vp8.0" => video && have.vpx && !mp4,
             "vp9" | "vp9.0" => video && have.vpx,
             c if c.starts_with("vp09.") => {
                 // vp09.PP.LL.DD: profile 0 (4:2:0), 8-bit only.
                 let f: Vec<&str> = c.split('.').collect();
                 video && have.vpx && f.get(1).map_or(true, |p| *p == "00") && f.get(3).map_or(true, |d| *d == "08")
             }
+            c if c.starts_with("av01") => {
+                // av01.P.LLT.DD: main profile, 8-bit.
+                let f: Vec<&str> = c.split('.').collect();
+                video && av1_ok && av().av1 && f.get(1).map_or(true, |p| *p == "0") && f.get(3).map_or(true, |d| *d == "08")
+            }
+            c if c.starts_with("avc1") || c.starts_with("avc3") => {
+                // avc1.PPCCLL: Baseline, Main, Extended and High (8-bit 4:2:0).
+                let prof = c.get(5..7).map(|p| p.to_ascii_lowercase());
+                video && mp4 && av().h264 && prof.as_deref().map_or(true, |p| matches!(p, "42" | "4d" | "58" | "64"))
+            }
+            c if c.starts_with("hvc1") || c.starts_with("hev1") => {
+                // Main profile (8-bit) only.
+                let f: Vec<&str> = c.split('.').collect();
+                video && mp4 && av().hevc && f.get(1).map_or(true, |p| *p == "1" || *p == "A1")
+            }
+            "mp4a.40.2" | "mp4a.40.5" | "mp4a.40.29" | "mp4a.40" | "mp4a.67" | "aac" => audio && mp4 && av().aac,
+            "mp4a.69" | "mp4a.6b" | "mp4a.6B" | "mp3" => audio && mp4 && av().mp3,
+            "flac" | "fLaC" => audio && mp4 && av().flac,
+            "vorbis" => audio && !mp4 && av().vorbis,
             _ => false,
         };
         if !ok {
@@ -192,12 +224,13 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
         .spawn(move || {
             let mut src = Source {
                 feed: Feed::Both,
-                demux: webm::Demuxer::new(),
+                demux: demux::Demux::new(),
                 offset: 0.0,
                 got_init: false,
             };
             let mut offset = 0u64;
             let mut done = false;
+            let mut seen_seek = 0u64;
             loop {
                 {
                     let mut s = shared.lock();
@@ -205,12 +238,28 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
                         if s.shutdown {
                             return;
                         }
+                        // A seek outside what is buffered: continue the
+                        // download from there (files with an index only).
+                        if s.seek_gen != seen_seek {
+                            seen_seek = s.seek_gen;
+                            let t = s.seek_target;
+                            let have = s.buffered().iter().any(|r| t >= r.0 && t < r.1 - 0.5);
+                            if !have {
+                                if let Some(off) = src.demux.seek((t * 1e6) as i64) {
+                                    s.restart_download = false;
+                                    offset = off;
+                                    done = false;
+                                    s.eos = false;
+                                    break;
+                                }
+                            }
+                        }
                         if s.restart_download {
                             s.restart_download = false;
                             offset = 0;
                             done = false;
                             s.eos = false;
-                            src.demux = webm::Demuxer::new();
+                            src.demux = demux::Demux::new();
                             break;
                         }
                         if done {
@@ -258,8 +307,16 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
                 } else {
                     resp.body
                 };
-                if let Err(e) = player::feed(&shared, &limits, &mut src, &body) {
-                    if e != "quota" {
+                match player::feed(&shared, &limits, &mut src, &body) {
+                    Ok(Some(jump)) => {
+                        // The container asks for another part of the file
+                        // (an index at the end, then back to the data).
+                        offset = jump;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) if e == "quota" => {}
+                    Err(e) => {
                         shared.lock().error = Some((4, e));
                         return;
                     }

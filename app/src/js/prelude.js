@@ -1425,9 +1425,18 @@
       getLineDash: () => [], isPointInPath: () => false, isPointInStroke: () => false,
       getContextAttributes: () => ({ alpha: true }),
     };
+    // Drawing methods are accepted and ignored; other properties are
+    // plain values (so the context does not look like an array or a
+    // jQuery object to feature tests).
+    for (const m of ["fillRect", "strokeRect", "clearRect", "beginPath", "closePath", "moveTo", "lineTo", "bezierCurveTo", "quadraticCurveTo",
+      "arc", "arcTo", "ellipse", "rect", "roundRect", "fill", "stroke", "clip", "fillText", "strokeText", "drawImage", "putImageData", "save",
+      "restore", "scale", "rotate", "translate", "transform", "setTransform", "resetTransform", "setLineDash", "drawFocusIfNeeded",
+      "scrollPathIntoView", "reset"]) base[m] = function () {};
+    base.isContextLost = () => false;
+    try { if (G.CanvasRenderingContext2D) Object.setPrototypeOf(base, G.CanvasRenderingContext2D.prototype); } catch (e) {}
     return new Proxy(base, {
-      get(t, k) { if (k in t) return t[k]; if (k in state) return state[k]; return typeof k === "string" ? () => {} : undefined; },
-      set(t, k, v) { state[k] = v; return true; },
+      get(t, k) { if (k in state) return state[k]; return t[k]; },
+      set(t, k, v) { if (k in base) return true; state[k] = v; return true; },
     });
   }
   const CTX2D = new WeakMap();
@@ -2185,6 +2194,16 @@
       PERF_TIMES.domInteractive = PERF_TIMES.domContentLoadedEventStart = H.now();
       const r = t.dispatchEvent(ev);
       PERF_TIMES.domContentLoadedEventEnd = H.now();
+      // Media elements from the markup start loading (their <source>
+      // children are parsed by now) even if no script touches them.
+      setTimeout(() => {
+        for (const el of G.document.querySelectorAll("video, audio")) {
+          try {
+            if ((el.getAttribute("preload") || "").toLowerCase() === "none" && !el.hasAttribute("autoplay")) continue;
+            if (el.networkState === 0) el.load();
+          } catch (e) { reportError(e); }
+        }
+      }, 0);
       return r;
     }
     if (type === "load" && target === -1) {

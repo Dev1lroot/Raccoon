@@ -4420,7 +4420,17 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         }
         let t = ty.trim().to_ascii_lowercase();
         mlog!("player {id}: addSourceBuffer {ty:?}");
-        let feed = if t.starts_with("video/") { crate::media::Feed::Video } else if t.starts_with("audio/") { crate::media::Feed::Audio } else { crate::media::Feed::Both };
+        // A video type whose codecs include an audio codec carries both.
+        let has_audio = ["mp4a", "opus", "vorbis", "mp3", "flac", "ac-3", "ec-3"].iter().any(|c| t.contains(c));
+        let feed = if t.starts_with("video/") && has_audio {
+            crate::media::Feed::Muxed
+        } else if t.starts_with("video/") {
+            crate::media::Feed::Video
+        } else if t.starts_with("audio/") {
+            crate::media::Feed::Audio
+        } else {
+            crate::media::Feed::Both
+        };
         p.add_source(feed) as i64
     });
     def!("mediaAppend", |d, id: u32, idx: u32, data: rquickjs::TypedArray<'js, u8>| -> String {

@@ -129,7 +129,10 @@ fn mime_support_follows_limits() {
     assert_eq!(media::supports("video/webm; codecs=\"vp09.00.51.08\"", &LIMITS, true), "probably");
     assert_eq!(media::supports("video/webm; codecs=\"vp09.02.51.10\"", &LIMITS, true), "");
     assert_eq!(media::supports("audio/webm; codecs=\"opus\"", &LIMITS, true), "probably");
-    assert_eq!(media::supports("video/mp4; codecs=\"avc1.42E01E\"", &LIMITS, true), "");
+    // H.264 comes from the system's libavcodec when there is one.
+    let h264 = if media::libs::av_caps().h264 { "probably" } else { "" };
+    assert_eq!(media::supports("video/mp4; codecs=\"avc1.42E01E\"", &LIMITS, true), h264);
+    assert_eq!(media::supports("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"", &LIMITS, true), h264);
     assert_eq!(media::supports("video/webm; codecs=\"av01.0.05M.08\"", &LIMITS, true), "");
     assert_eq!(media::supports("video/webm; codecs=\"vp9\"; width=1920; height=1080", &LIMITS, true), "");
     assert_eq!(

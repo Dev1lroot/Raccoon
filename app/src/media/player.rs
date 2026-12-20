@@ -3,12 +3,13 @@
 //! decoding threads.
 //!
 //! The content thread owns a [`Player`] and feeds it data (MSE appends or a
-//! download). Two threads run while the player exists: video (libvpx →
-//! RGBA frames sent straight to the UI) and audio (libopus → ALSA). The
+//! download). Two threads run while the player exists: video (libvpx or
+//! libavcodec → RGBA frames sent straight to the UI) and audio (libopus or
+//! libavcodec → ALSA). The
 //! audio device paces the clock when there is one; otherwise the system
 //! clock does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_int, c_long, c_void};
 use std::ops::Bound;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -16,8 +17,10 @@ use std::time::{Duration, Instant};
 
 use raccoon_gfx::RgbaImage;
 
+use super::avdec::{self, AvDecoder};
+use super::demux::Demux;
 use super::libs::{self, Libs};
-use super::webm::{self, Event, Kind};
+use super::webm::{Event, Kind};
 
 /// Limits from the render quality setting.
 #[derive(Debug, Clone, Copy)]
@@ -40,15 +43,26 @@ pub enum Codec {
     Vp8,
     Vp9,
     Opus,
+    /// Decoded by libavcodec: "h264", "hevc", "av1", "aac", "mp3",
+    /// "vorbis" or "flac".
+    Av(&'static str),
     Unsupported,
 }
 
 impl Codec {
-    pub fn from_webm(id: &str) -> Codec {
+    /// From a Matroska codec ID or an MP4 sample entry name.
+    pub fn from_name(id: &str) -> Codec {
         match id {
-            "V_VP8" => Codec::Vp8,
-            "V_VP9" => Codec::Vp9,
-            "A_OPUS" => Codec::Opus,
+            "V_VP8" | "vp08" | "vp8" => Codec::Vp8,
+            "V_VP9" | "vp09" | "vp9" => Codec::Vp9,
+            "A_OPUS" | "opus" => Codec::Opus,
+            "avc1" | "avc3" | "V_MPEG4/ISO/AVC" => Codec::Av("h264"),
+            "hvc1" | "hev1" | "V_MPEGH/ISO/HEVC" => Codec::Av("hevc"),
+            "av01" | "V_AV1" => Codec::Av("av1"),
+            "mp3" | "A_MPEG/L3" => Codec::Av("mp3"),
+            "A_VORBIS" => Codec::Av("vorbis"),
+            "flac" | "A_FLAC" => Codec::Av("flac"),
+            c if c.starts_with("mp4a.40.") || c.starts_with("A_AAC") => Codec::Av("aac"),
             _ => Codec::Unsupported,
         }
     }
@@ -56,6 +70,8 @@ impl Codec {
 
 pub struct Packet {
     pub key: bool,
+    /// Presentation time (µs); packets are keyed by decode time.
+    pub pts: i64,
     /// Microseconds (estimated when the container has none).
     pub dur: i64,
     pub data: Arc<[u8]>,
@@ -64,6 +80,8 @@ pub struct Packet {
 pub struct Track {
     pub codec: Codec,
     pub codec_name: String,
+    /// Codec configuration (avcC, hvcC, AudioSpecificConfig, ...).
+    pub extradata: Vec<u8>,
     pub channels: u32,
     pub rate: u32,
     /// Opus samples to drop at the start (OpusHead pre-skip).
@@ -83,6 +101,7 @@ impl Track {
         Track {
             codec: Codec::Unsupported,
             codec_name: String::new(),
+            extradata: Vec::new(),
             channels: 2,
             rate: 48000,
             pre_skip: 0,
@@ -254,11 +273,13 @@ pub enum Feed {
     Audio,
     /// A whole file (progressive download): every track.
     Both,
+    /// A MediaSource buffer carrying audio and video together.
+    Muxed,
 }
 
 pub struct Source {
     pub feed: Feed,
-    pub demux: webm::Demuxer,
+    pub demux: Demux,
     pub offset: f64,
     pub got_init: bool,
 }
@@ -389,11 +410,15 @@ impl Player {
                 s.audio.get_or_insert_with(Track::new);
             }
             Feed::Both => self.progressive = true,
+            Feed::Muxed => {
+                s.video.get_or_insert_with(Track::new);
+                s.audio.get_or_insert_with(Track::new);
+            }
         }
         drop(s);
         self.sources.push(Source {
             feed,
-            demux: webm::Demuxer::new(),
+            demux: Demux::new(),
             offset: 0.0,
             got_init: false,
         });
@@ -405,7 +430,7 @@ impl Player {
         let Some(src) = self.sources.get_mut(idx) else {
             return Err("no such source".into());
         };
-        feed(&self.shared, &self.limits, src, data)
+        feed(&self.shared, &self.limits, src, data).map(|_| ())
     }
 
     pub fn abort(&mut self, idx: usize) {
@@ -427,6 +452,12 @@ impl Player {
         match src.feed {
             Feed::Video => s.video.as_mut().map(|t| t.remove_range(a, b)),
             Feed::Audio => s.audio.as_mut().map(|t| t.remove_range(a, b)),
+            Feed::Muxed => {
+                if let Some(t) = s.video.as_mut() {
+                    t.remove_range(a, b);
+                }
+                s.audio.as_mut().map(|t| t.remove_range(a, b))
+            }
             Feed::Both => None,
         };
     }
@@ -437,7 +468,7 @@ impl Player {
         let t = match src.feed {
             Feed::Video => s.video.as_ref(),
             Feed::Audio => s.audio.as_ref(),
-            Feed::Both => return s.buffered(),
+            Feed::Both | Feed::Muxed => return s.buffered(),
         };
         t.map(|t| t.ranges().into_iter().map(|(a, b)| (a as f64 / 1e6, b as f64 / 1e6)).collect())
             .unwrap_or_default()
@@ -808,7 +839,7 @@ fn to_rgba(img: &libs::VpxImage, w: u32, h: u32) -> Option<Vec<u8>> {
 }
 
 /// Next packet to decode after `last` (or the keyframe to start from).
-fn next_packet(t: &Track, last: Option<i64>, start_us: i64) -> Option<(i64, bool, Arc<[u8]>)> {
+fn next_packet(t: &Track, last: Option<i64>, start_us: i64) -> Option<(i64, i64, bool, Arc<[u8]>)> {
     let found = match last {
         Some(l) => t.packets.range((Bound::Excluded(l), Bound::Unbounded)).next(),
         None => t
@@ -818,17 +849,64 @@ fn next_packet(t: &Track, last: Option<i64>, start_us: i64) -> Option<(i64, bool
             .find(|(_, p)| p.key)
             .or_else(|| t.packets.range(start_us..).find(|(_, p)| p.key)),
     };
-    found.map(|(k, p)| (*k, p.key, p.data.clone()))
+    found.map(|(k, p)| (*k, p.pts, p.key, p.data.clone()))
+}
+
+enum VideoDec {
+    Vpx(VpxDecoder),
+    Av(AvDecoder),
+}
+
+/// Convert an 8-bit libavcodec picture to RGBA, scaled (nearest) to `w`×`h`.
+fn picture_to_rgba(pic: &avdec::Picture, w: u32, h: u32) -> Vec<u8> {
+    let (iw, ih) = (pic.width, pic.height);
+    let bt709 = ih >= 720;
+    let full = pic.full_range;
+    let (kr, kb) = if bt709 { (0.2126f32, 0.0722f32) } else { (0.299, 0.114) };
+    let kg = 1.0 - kr - kb;
+    let (ys_scale, c_scale) = if full { (1.0f32, 1.0f32) } else { (255.0 / 219.0, 255.0 / 224.0) };
+    let k = |v: f32| (v * 256.0) as i32;
+    let cy = k(ys_scale);
+    let crv = k(2.0 * (1.0 - kr) * c_scale);
+    let cbu = k(2.0 * (1.0 - kb) * c_scale);
+    let cgu = k(2.0 * (1.0 - kb) * kb / kg * c_scale);
+    let cgv = k(2.0 * (1.0 - kr) * kr / kg * c_scale);
+    let y_off = if full { 0 } else { 16 };
+    let (w, h) = (w as usize, h as usize);
+    let mut out = vec![255u8; w * h * 4];
+    let [yp, up, vp] = pic.planes;
+    let [ys_, us_, vs_] = pic.strides;
+    let (xs, ys) = (pic.xs, pic.ys);
+    let xmap: Vec<usize> = (0..w).map(|x| ((x * 2 + 1) * iw / (w * 2)).min(iw - 1)).collect();
+    for y in 0..h {
+        let sy = ((y * 2 + 1) * ih / (h * 2)).min(ih - 1);
+        let (yrow, urow, vrow) = (&yp[sy * ys_..], &up[(sy >> ys) * us_..], &vp[(sy >> ys) * vs_..]);
+        let row = &mut out[y * w * 4..(y + 1) * w * 4];
+        for (x, &sx) in xmap.iter().enumerate() {
+            let yy = (yrow[sx] as i32 - y_off) * cy;
+            let u = urow[sx >> xs] as i32 - 128;
+            let v = vrow[sx >> xs] as i32 - 128;
+            let o = x * 4;
+            row[o] = ((yy + crv * v) >> 8).clamp(0, 255) as u8;
+            row[o + 1] = ((yy - cgu * u - cgv * v) >> 8).clamp(0, 255) as u8;
+            row[o + 2] = ((yy + cbu * u) >> 8).clamp(0, 255) as u8;
+        }
+    }
+    out
 }
 
 fn video_thread(shared: Arc<Shared>, libs: Arc<Libs>, key: Arc<str>, frames: FrameSink, limits: Limits) {
-    let mut dec: Option<VpxDecoder> = None;
+    let mut dec: Option<VideoDec> = None;
     let mut dec_gen = 0u64;
     let mut last: Option<i64> = None;
     let mut seen_seek = u64::MAX;
     let mut need_key = true;
+    // Presentation times of packets sent to the decoder and not yet output
+    // (decoders output in presentation order, B-frames included).
+    let mut pending: BTreeSet<i64> = BTreeSet::new();
     let mut last_present = Instant::now() - Duration::from_secs(1);
     let min_gap = Duration::from_millis(1000 / limits.display_fps.max(1) as u64);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) as u32;
     let mut s = shared.lock();
     loop {
         if s.shutdown {
@@ -838,6 +916,10 @@ fn video_thread(shared: Arc<Shared>, libs: Arc<Libs>, key: Arc<str>, frames: Fra
             seen_seek = s.seek_gen;
             last = None;
             need_key = true;
+            pending.clear();
+            if let Some(VideoDec::Av(d)) = dec.as_mut() {
+                d.flush();
+            }
         }
         let Some(track) = s.video.as_ref() else {
             s = shared.cv.wait_timeout(s, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
@@ -848,12 +930,18 @@ fn video_thread(shared: Arc<Shared>, libs: Arc<Libs>, key: Arc<str>, frames: Fra
             continue;
         }
         if dec.is_none() || dec_gen != track.codec_gen {
-            match VpxDecoder::new(&libs, track.codec) {
+            let made = match track.codec {
+                Codec::Vp8 | Codec::Vp9 => VpxDecoder::new(&libs, track.codec).map(VideoDec::Vpx),
+                Codec::Av(name) => AvDecoder::new(name, &track.extradata, false, threads).map(VideoDec::Av),
+                _ => Err(format!("{} is not a video codec", track.codec_name)),
+            };
+            match made {
                 Ok(d) => {
                     dec = Some(d);
                     dec_gen = track.codec_gen;
                     need_key = true;
-                    last = last.and(None);
+                    last = None;
+                    pending.clear();
                 }
                 Err(e) => {
                     s.error = Some((4, e));
@@ -863,7 +951,7 @@ fn video_thread(shared: Arc<Shared>, libs: Arc<Libs>, key: Arc<str>, frames: Fra
             }
         }
         let target_us = (s.seek_target * 1e6) as i64;
-        let Some((ts, is_key, data)) = next_packet(track, last, target_us) else {
+        let Some((ts, pkt_pts, is_key, data)) = next_packet(track, last, target_us) else {
             s = shared.cv.wait_timeout(s, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
             continue;
         };
@@ -874,61 +962,99 @@ fn video_thread(shared: Arc<Shared>, libs: Arc<Libs>, key: Arc<str>, frames: Fra
         need_key = false;
         last = Some(ts);
         let gen = s.seek_gen;
-        let catching_up = !s.seek_frame_shown && ts + 1000 < target_us;
+        let pkt_catching_up = !s.seek_frame_shown && pkt_pts + 1000 < target_us;
         let (tw, th) = s.target;
         let visible = s.visible;
+        let lateness = s.now() - pkt_pts as f64 / 1e6;
         drop(s);
 
         // Decode outside the lock.
-        let mut decoded: Option<(Vec<u8>, u32, u32, (u32, u32))> = None;
-        let mut fail = None;
-        let lateness = {
-            let st = shared.lock();
-            st.now() - ts as f64 / 1e6
+        let skip_convert = pkt_catching_up || !visible || (lateness > 0.1 && last_present.elapsed() < Duration::from_millis(500));
+        pending.insert(pkt_pts);
+        while pending.len() > 32 {
+            pending.pop_first();
+        }
+        let edge = limits.frame_edge.min(raccoon_gfx::quality::atlas_size() / 2);
+        let fit = |iw: u32, ih: u32| -> (u32, u32) {
+            let k = (tw as f32 / iw as f32).min(th as f32 / ih as f32).min(edge as f32 / iw.max(ih) as f32).min(1.0);
+            (((iw as f32 * k) as u32).max(2), ((ih as f32 * k) as u32).max(2))
         };
-        let skip_convert = catching_up || !visible || (lateness > 0.1 && last_present.elapsed() < Duration::from_millis(500));
-        if let Some(d) = dec.as_mut() {
-            if let Err(e) = d.decode(&data, |img| {
-                if skip_convert {
-                    decoded = Some((Vec::new(), 0, 0, (img.d_w, img.d_h)));
-                    return;
+        // (pts, pixels, w, h, natural size); empty pixels: not converted.
+        let mut decoded: Option<(i64, Vec<u8>, u32, u32, (u32, u32))> = None;
+        let mut fail: Option<String> = None;
+        match dec.as_mut() {
+            Some(VideoDec::Vpx(d)) => {
+                if let Err(e) = d.decode(&data, |img| {
+                    let pts = pending.pop_first().unwrap_or(pkt_pts);
+                    let nat = (img.d_w, img.d_h);
+                    if skip_convert {
+                        decoded = Some((pts, Vec::new(), 0, 0, nat));
+                        return;
+                    }
+                    let (w, h) = fit(img.d_w.max(1), img.d_h.max(1));
+                    if let Some(px) = to_rgba(img, w, h) {
+                        decoded = Some((pts, px, w, h, nat));
+                    }
+                }) {
+                    fail = Some(e);
                 }
-                let (iw, ih) = (img.d_w.max(1), img.d_h.max(1));
-                let edge = limits.frame_edge.min(raccoon_gfx::quality::atlas_size() / 2);
-                let k = (tw as f32 / iw as f32).min(th as f32 / ih as f32).min(edge as f32 / iw.max(ih) as f32).min(1.0);
-                let (w, h) = (((iw as f32 * k) as u32).max(2), ((ih as f32 * k) as u32).max(2));
-                if let Some(px) = to_rgba(img, w, h) {
-                    decoded = Some((px, w, h, (img.d_w, img.d_h)));
-                }
-            }) {
-                fail = Some(e);
             }
+            Some(VideoDec::Av(d)) => {
+                for _ in 0..3 {
+                    let sent = match d.send(&data) {
+                        Ok(sent) => sent,
+                        Err(e) => {
+                            fail = Some(e);
+                            break;
+                        }
+                    };
+                    while d.receive() {
+                        let pts = pending.pop_first().unwrap_or(pkt_pts);
+                        let Some(pic) = d.picture() else {
+                            fail = Some("unsupported picture format (10-bit?)".into());
+                            continue;
+                        };
+                        let nat = (pic.width as u32, pic.height as u32);
+                        if skip_convert {
+                            decoded = Some((pts, Vec::new(), 0, 0, nat));
+                            continue;
+                        }
+                        let (w, h) = fit(nat.0.max(1), nat.1.max(1));
+                        decoded = Some((pts, picture_to_rgba(&pic, w, h), w, h, nat));
+                    }
+                    if sent {
+                        break;
+                    }
+                }
+            }
+            None => {}
         }
         s = shared.lock();
         if let Some(e) = fail {
             eprintln!("raccoon: video decode error: {e}");
             s.frames_dropped += 1;
             need_key = true;
+            pending.clear();
             continue;
         }
+        let Some((pts_us, px, w, h, natural)) = decoded else { continue };
         s.frames_decoded += 1;
-        let Some((px, w, h, natural)) = decoded else { continue };
         if natural.0 > 0 {
             s.natural = natural;
         }
-        if catching_up {
-            continue;
+        if !s.seek_frame_shown && pts_us + 1000 < target_us {
+            continue; // catching up to a seek target
         }
         if px.is_empty() {
             s.frames_dropped += 1;
-            if !s.seek_frame_shown && s.seek_gen == gen {
+            if !s.seek_frame_shown && s.seek_gen == gen && !visible {
                 // Hidden: count the seek frame as shown.
                 s.seek_frame_shown = true;
             }
             continue;
         }
         // Wait for the frame's time (the first frame after a seek shows at once).
-        let pts = ts as f64 / 1e6;
+        let pts = pts_us as f64 / 1e6;
         let first = !s.seek_frame_shown;
         if !first {
             loop {
@@ -1028,12 +1154,13 @@ struct Pcm {
     h: *mut c_void,
     libs: Arc<Libs>,
     channels: usize,
+    rate: u32,
 }
 
 unsafe impl Send for Pcm {}
 
 impl Pcm {
-    fn open(libs: &Arc<Libs>, channels: usize) -> Option<Pcm> {
+    fn open(libs: &Arc<Libs>, channels: usize, rate: u32) -> Option<Pcm> {
         let alsa = libs.alsa.as_ref()?;
         let dev = std::env::var("RACCOON_AUDIO_DEVICE").unwrap_or_else(|_| "default".into());
         let dev = std::ffi::CString::new(dev).ok()?;
@@ -1048,7 +1175,7 @@ impl Pcm {
                 libs::SND_PCM_FORMAT_S16_LE,
                 libs::SND_PCM_ACCESS_RW_INTERLEAVED,
                 channels as u32,
-                48000,
+                rate,
                 1,
                 150_000,
             ) < 0
@@ -1061,6 +1188,7 @@ impl Pcm {
             h,
             libs: libs.clone(),
             channels,
+            rate,
         })
     }
 
@@ -1115,8 +1243,43 @@ impl Drop for Pcm {
     }
 }
 
+enum AudioDec {
+    Opus(OpusDecoder),
+    Av(AvDecoder),
+}
+
+impl AudioDec {
+    /// Decode a packet to interleaved float at `out_ch` channels (into
+    /// `out`, replacing it). Returns (samples per channel, sample rate).
+    fn decode(&mut self, data: &[u8], in_ch: usize, out_ch: usize, out: &mut Vec<f32>) -> (usize, u32) {
+        match self {
+            AudioDec::Opus(d) => (d.decode(data, out), 48000),
+            AudioDec::Av(d) => {
+                out.clear();
+                let mut n = 0;
+                for _ in 0..3 {
+                    let sent = match d.send(data) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("raccoon: audio decode error: {e}");
+                            break;
+                        }
+                    };
+                    while d.receive() {
+                        n += d.audio(in_ch, out_ch, out);
+                    }
+                    if sent {
+                        break;
+                    }
+                }
+                (n, d.sample_rate())
+            }
+        }
+    }
+}
+
 fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
-    let mut dec: Option<OpusDecoder> = None;
+    let mut dec: Option<AudioDec> = None;
     let mut pcm: Option<Pcm> = None;
     let mut pcm_failed = false;
     let mut dec_gen = 0u64;
@@ -1127,6 +1290,8 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
     let mut buf: Vec<f32> = Vec::new();
     let mut pcm16: Vec<i16> = Vec::new();
     let mut last_sync = Instant::now();
+    // Output rate of the current decoder (known after its first packet).
+    let mut rate = 48000u32;
     let mut s = shared.lock();
     loop {
         if s.shutdown {
@@ -1140,6 +1305,9 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
             if let Some(p) = pcm.as_mut() {
                 p.flush();
             }
+            if let Some(AudioDec::Av(d)) = dec.as_mut() {
+                d.flush();
+            }
         }
         if !running {
             if was_running {
@@ -1152,16 +1320,30 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
             continue;
         }
         was_running = true;
-        let Some((track_channels, track_gen)) = s.audio.as_ref().filter(|t| t.codec == Codec::Opus).map(|t| (t.channels, t.codec_gen)) else {
+        let Some((codec, track_channels, track_rate, track_gen)) = s
+            .audio
+            .as_ref()
+            .filter(|t| matches!(t.codec, Codec::Opus | Codec::Av(_)))
+            .map(|t| (t.codec, t.channels, t.rate, t.codec_gen))
+        else {
             s = shared.cv.wait_timeout(s, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
             continue;
         };
         let channels = track_channels.clamp(1, 2) as usize;
         if dec.is_none() || dec_gen != track_gen {
-            match OpusDecoder::new(&libs, track_channels) {
+            let made = match codec {
+                Codec::Opus => OpusDecoder::new(&libs, track_channels).map(AudioDec::Opus),
+                Codec::Av(name) => {
+                    let extra = s.audio.as_ref().map(|t| t.extradata.clone()).unwrap_or_default();
+                    AvDecoder::new(name, &extra, true, 1).map(AudioDec::Av)
+                }
+                _ => unreachable!(),
+            };
+            match made {
                 Ok(d) => {
                     dec = Some(d);
                     dec_gen = track_gen;
+                    rate = if codec == Codec::Opus || track_rate == 0 { 48000 } else { track_rate };
                 }
                 Err(e) => {
                     s.error = Some((4, e));
@@ -1170,9 +1352,9 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
                 }
             }
         }
-        if pcm.as_ref().map_or(true, |p| p.channels != channels) && !pcm_failed {
+        if pcm.as_ref().map_or(true, |p| p.channels != channels || p.rate != rate) && !pcm_failed {
             drop(pcm.take());
-            pcm = Pcm::open(&libs, channels);
+            pcm = Pcm::open(&libs, channels, rate);
             pcm_failed = pcm.is_none();
             s.audio_out = pcm.is_some();
             if pcm_failed {
@@ -1203,19 +1385,31 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
         }
         let data = p.data.clone();
         let restart = last.is_none();
-        if restart {
-            // Drop the part of the first packet before the clock.
-            skip_samples = (((now_us - ts).max(0) as i128 * 48000 / 1_000_000) as usize) * channels;
-            if ts == 0 {
-                skip_samples = skip_samples.max(track.pre_skip as usize * channels);
-            }
-        }
+        let pre_skip = track.pre_skip as usize;
         last = Some(ts);
         let gain = if s.muted { 0.0 } else { s.volume * s.volume };
         let gen = s.seek_gen;
         drop(s);
 
-        let n = dec.as_mut().unwrap().decode(&data, &mut buf);
+        let (n, out_rate) = dec.as_mut().unwrap().decode(&data, track_channels as usize, channels, &mut buf);
+        if out_rate > 0 && out_rate != rate {
+            // The real rate (e.g. HE-AAC doubles it): reopen the device.
+            rate = out_rate;
+            drop(pcm.take());
+            pcm = Pcm::open(&libs, channels, rate);
+            if pcm.is_none() {
+                pcm_failed = true;
+                s = shared.lock();
+                continue;
+            }
+        }
+        if restart {
+            // Drop the part of the first packet before the clock.
+            skip_samples = (((now_us - ts).max(0) as i128 * rate as i128 / 1_000_000) as usize) * channels;
+            if ts == 0 && codec == Codec::Opus {
+                skip_samples = skip_samples.max(pre_skip * channels);
+            }
+        }
         let samples = &buf[skip_samples.min(buf.len())..];
         skip_samples = 0;
         pcm16.clear();
@@ -1228,8 +1422,8 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
         if s.seek_gen == gen && !s.paused && !s.stalled && n > 0 && delay > 0 && last_sync.elapsed() >= Duration::from_millis(500) {
             last_sync = Instant::now();
             // Slave the clock to what the speaker is playing.
-            let end = ts as f64 / 1e6 + n as f64 / 48000.0;
-            let heard = end - delay as f64 / 48000.0;
+            let end = ts as f64 / 1e6 + n as f64 / rate as f64;
+            let heard = end - delay as f64 / rate as f64;
             let drift = heard - s.now();
             if drift.abs() > 0.04 && drift.abs() < 0.25 {
                 // Nudge, don't jump: half the difference at a time.
@@ -1240,8 +1434,10 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
     }
 }
 
-/// Demux `data` into the shared buffers. `Err("quota")` when memory is full.
-pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> Result<(), String> {
+/// Demux `data` into the shared buffers. `Err("quota")` when memory is
+/// full; `Ok(Some(offset))` when a progressive download must continue from
+/// another file offset.
+pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> Result<Option<u64>, String> {
     {
         let mut s = shared.lock();
         let now = (s.now() * 1e6) as i64;
@@ -1249,7 +1445,7 @@ pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> 
         let fits = match src.feed {
             Feed::Video => s.video.as_mut().map_or(true, |t| t.evict(now, vq, data.len())),
             Feed::Audio => s.audio.as_mut().map_or(true, |t| t.evict(now, aq, data.len())),
-            Feed::Both => {
+            Feed::Both | Feed::Muxed => {
                 let a = s.video.as_mut().map_or(true, |t| t.evict(now, vq, data.len()));
                 let b = s.audio.as_mut().map_or(true, |t| t.evict(now, aq, 0));
                 a && b
@@ -1264,8 +1460,10 @@ pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> 
     let offset_us = (src.offset * 1e6) as i64;
     let mut s = shared.lock();
     s.received += data.len() as u64;
+    let mut jump = None;
     for ev in events {
         match ev {
+            Event::Jump(off) => jump = Some(off),
             Event::Header { tracks, duration } => {
                 if !src.got_init {
                     src.got_init = true;
@@ -1278,8 +1476,8 @@ pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> 
                 }
                 for t in tracks {
                     let want = match (t.kind, src.feed) {
-                        (Kind::Video, Feed::Video | Feed::Both) => true,
-                        (Kind::Audio, Feed::Audio | Feed::Both) => true,
+                        (Kind::Video, Feed::Video | Feed::Both | Feed::Muxed) => true,
+                        (Kind::Audio, Feed::Audio | Feed::Both | Feed::Muxed) => true,
                         _ => false,
                     };
                     if !want {
@@ -1287,12 +1485,16 @@ pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> 
                     }
                     let slot = if t.kind == Kind::Video { &mut s.video } else { &mut s.audio };
                     let tr = slot.get_or_insert_with(Track::new);
-                    let codec = if t.encoded { Codec::Unsupported } else { Codec::from_webm(&t.codec) };
+                    let codec = if t.encoded { Codec::Unsupported } else { Codec::from_name(&t.codec) };
                     if codec != tr.codec {
                         tr.codec = codec;
                         tr.codec_gen += 1;
                     }
                     tr.codec_name = t.codec.clone();
+                    if tr.extradata != t.private {
+                        tr.extradata = t.private.clone();
+                        tr.codec_gen += 1;
+                    }
                     if t.kind == Kind::Video {
                         tr.width = t.width;
                         tr.height = t.height;
@@ -1311,15 +1513,16 @@ pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> 
             Event::Frame(f) => {
                 let kind = src.demux.tracks().iter().find(|t| t.number == f.track).map(|t| t.kind);
                 let slot = match (kind, src.feed) {
-                    (Some(Kind::Video), Feed::Video | Feed::Both) => &mut s.video,
-                    (Some(Kind::Audio), Feed::Audio | Feed::Both) => &mut s.audio,
+                    (Some(Kind::Video), Feed::Video | Feed::Both | Feed::Muxed) => &mut s.video,
+                    (Some(Kind::Audio), Feed::Audio | Feed::Both | Feed::Muxed) => &mut s.audio,
                     _ => continue,
                 };
                 if let Some(tr) = slot.as_mut() {
                     tr.insert(
-                        f.ts + offset_us,
+                        f.dts + offset_us,
                         Packet {
                             key: f.key,
+                            pts: f.ts + offset_us,
                             dur: f.dur,
                             data: f.data.into(),
                         },
@@ -1333,5 +1536,5 @@ pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> 
     }
     drop(s);
     shared.cv.notify_all();
-    r
+    r.map(|_| jump)
 }

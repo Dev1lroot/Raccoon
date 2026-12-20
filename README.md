@@ -115,17 +115,28 @@ trust the new version.
 
 ## Video and audio
 
-`<video>`, `<audio>` and Media Source Extensions play **WebM with VP8/VP9 video
-and Opus audio**: the royalty-free formats YouTube and most sites serve to
-browsers without H.264. MP4/H.264/AAC and AV1 are reported as unsupported so
-sites fall back to WebM.
+`<video>`, `<audio>` and Media Source Extensions play **WebM** (VP8/VP9 video,
+Opus audio) and **MP4** (H.264, HEVC and AAC, plus AV1 at the Ultra render
+level): plain files with the index at either end, fragmented MP4, and MSE
+buffers carrying audio and video separately or together. VP9 and Opus come
+from libvpx and libopus; the MP4 codecs from the system's libavcodec
+(FFmpeg, LGPL) when it is installed, and are reported as unsupported
+otherwise, so sites fall back to WebM.
+
+Captions work as in other browsers: `<track>` elements with WebVTT files,
+`addTextTrack()`/`VTTCue`, `cuechange` events, and tracks in "showing" mode
+drawn over the video. Players that need WebSockets (live chat, P2P loaders)
+get real ones (`ws:`/`wss:`). Tested players: YouTube, Vimeo (videos without
+DRM; Widevine is proprietary and not supported), hls.js, dash.js 3 and 4,
+Plyr and plain `<video>` pages.
 
 Raccoon links no codec at build time. The system's libvpx (BSD), libopus
-(BSD) and libasound (ALSA, LGPL-2.1, also provided by PulseAudio and
-PipeWire) are opened with `dlopen` when a page first plays or asks about
-media, shared by all players, and closed again when the last player goes
-away. A browser that is not playing anything carries none of them. Install
-them with `apt install libvpx9 libopus0 libasound2` (any recent soname works).
+(BSD), libavcodec (LGPL) and libasound (ALSA, LGPL-2.1, also provided by
+PulseAudio and PipeWire) are opened with `dlopen` when a page first plays or
+asks about media, shared by all players, and closed again when the last
+player goes away. A browser that is not playing anything carries none of
+them. Install them with `apt install libvpx9 libopus0 libavcodec61
+libasound2` (any recent soname works).
 
 Each player decodes on its own two threads: video (libvpx, frames converted
 to RGBA at the size they are shown and updated in place in the atlas) and

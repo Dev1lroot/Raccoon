@@ -184,6 +184,8 @@ pub enum Cmd {
     Plugins(Arc<Vec<crate::plugins::ActivePlugin>>),
     /// A loader result for this tab.
     Load(LoadEvent),
+    /// Something happened on a page's WebSocket.
+    Ws { nav: u64, id: u32, ev: raccoon_net::ws::WsEvent },
     Viewport { w: f32, h: f32 },
     Scroll(f32),
     /// Scroll a scroll container in the page by (dx, dy) (mouse wheel).
@@ -303,6 +305,7 @@ pub struct ContentHandle {
 impl ContentHandle {
     pub fn spawn(tab: u64, loader: Arc<Loader>, settings: Settings, sink: UpdateSink, visible: bool, frozen: bool) -> ContentHandle {
         let (tx, rx) = channel();
+        let inbox = tx.clone();
         let frozen_flag = Arc::new(AtomicBool::new(frozen));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (f2, s2) = (frozen_flag.clone(), shutdown.clone());
@@ -310,7 +313,7 @@ impl ContentHandle {
             .name(format!("raccoon-tab-{tab}"))
             .stack_size(32 << 20)
             .spawn(move || {
-                let mut c = Content::new(tab, loader, settings, sink, f2, s2, visible);
+                let mut c = Content::new(tab, loader, settings, sink, f2, s2, visible, inbox);
                 c.run(rx);
             })
             .expect("spawn content thread");
@@ -364,6 +367,7 @@ struct ScriptJob {
 enum Task {
     Script(ScriptJob),
     FetchDone { id: u32, result: Result<raccoon_net::Response, String> },
+    Ws { id: u32, ev: raccoon_net::ws::WsEvent },
     Event { target: i64, kind: String, init: String },
     MouseDown { x: f32, y: f32, button: u8, mods: Mods, count: u32 },
     ContextMenu { x: f32, y: f32 },
@@ -419,6 +423,9 @@ struct Doc {
     pending_sheets: usize,
     pending_scripts: usize,
     pending_fetches: HashSet<u32>,
+    /// Open WebSockets (dropping one closes it).
+    sockets: HashMap<u32, raccoon_net::ws::WsHandle>,
+    inbox: Sender<Cmd>,
     /// Images fetched for `<img>` elements outside the document, by URL.
     detached_images: HashMap<String, Vec<NodeId>>,
     media: crate::media::MediaHost,
@@ -713,6 +720,8 @@ fn describe_error(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 // ----------------------------------------------------------------------
 
 struct Content {
+    /// This tab's own command channel (WebSocket threads report here).
+    inbox: Sender<Cmd>,
     tab: u64,
     nav: u64,
     loader: Arc<Loader>,
@@ -781,9 +790,11 @@ impl Content {
         frozen: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
         visible: bool,
+        inbox: Sender<Cmd>,
     ) -> Content {
         let now = Instant::now();
         Content {
+            inbox,
             tab,
             nav: 0,
             loader,
@@ -1103,6 +1114,11 @@ impl Content {
             Cmd::Autofill { site, logins, fields } => self.autofill(&site, &logins, &fields),
             Cmd::Plugins(p) => self.plugins = p,
             Cmd::Load(ev) => self.on_load(ev),
+            Cmd::Ws { nav, id, ev } => {
+                if nav == self.nav {
+                    self.tasks.push_back(Task::Ws { id, ev });
+                }
+            }
             Cmd::Viewport { w, h } => {
                 if (w, h) != self.viewport {
                     self.viewport = (w, h);
@@ -1477,6 +1493,8 @@ impl Content {
             pending_sheets: 0,
             pending_scripts: 0,
             pending_fetches: HashSet::new(),
+            sockets: HashMap::new(),
+            inbox: self.inbox.clone(),
             detached_images: HashMap::new(),
             media: self.media_host(),
         };
@@ -1920,6 +1938,31 @@ impl Content {
                             FetchBody::Bytes(b) => rquickjs::ArrayBuffer::new(ctx.clone(), b)?.into_value(),
                         };
                         f.call::<_, ()>((id, status, url, ct, body, err))?;
+                        Ok(())
+                    });
+                }
+                Task::Ws { id, ev } => {
+                    use raccoon_net::ws::WsEvent;
+                    if let (Some(d), WsEvent::Close { .. }) = (&self.doc, &ev) {
+                        d.borrow_mut().sockets.remove(&id);
+                    }
+                    if js_log_enabled() {
+                        let what = match &ev {
+                            WsEvent::Text(t) => format!("text {}", t.chars().take(200).collect::<String>()),
+                            WsEvent::Binary(b) => format!("binary {} bytes", b.len()),
+                            e => format!("{e:?}"),
+                        };
+                        eprintln!("raccoon[js tab {}]: websocket {id}: {what}", self.tab);
+                    }
+                    self.call_js(move |ctx| {
+                        let f: Function = hook(&ctx, "hookWs")?;
+                        match ev {
+                            WsEvent::Open { protocol, extensions } => f.call::<_, ()>((id, "open", protocol, extensions))?,
+                            WsEvent::Text(t) => f.call::<_, ()>((id, "text", t))?,
+                            WsEvent::Binary(b) => f.call::<_, ()>((id, "binary", rquickjs::ArrayBuffer::new(ctx.clone(), b)?))?,
+                            WsEvent::Error(e) => f.call::<_, ()>((id, "error", e))?,
+                            WsEvent::Close { code, reason, clean } => f.call::<_, ()>((id, "close", code, reason, clean))?,
+                        }
                         Ok(())
                     });
                 }
@@ -4666,6 +4709,38 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("idleRequest", |d| -> () { d.idle = true });
 
     // --- network ---------------------------------------------------------
+    def!("wsOpen", |d, url: String, protocols: Vec<String>| -> i64 {
+        let Ok(u) = d.page.base.join(&url) else { return -1 };
+        if !matches!(u.scheme(), "ws" | "wss") || d.sockets.len() >= 64 {
+            return -1;
+        }
+        let id = d.next_id;
+        d.next_id = d.next_id.wrapping_add(1).max(1);
+        if js_log_enabled() {
+            eprintln!("raccoon[js tab {}]: websocket {id} open {u} {protocols:?}", d.tab);
+        }
+        let (tx, nav) = (d.inbox.clone(), d.nav);
+        let h = raccoon_net::ws::connect(u, protocols, d.page.url.clone(), Box::new(move |ev| {
+            let _ = tx.send(Cmd::Ws { nav, id, ev });
+        }));
+        d.sockets.insert(id, h);
+        id as i64
+    });
+    def!("wsSendText", |d, id: u32, text: String| -> () {
+        if let Some(h) = d.sockets.get(&id) {
+            h.send(raccoon_net::ws::WsCommand::Text(text));
+        }
+    });
+    def!("wsSendBytes", |d, id: u32, data: Vec<u8>| -> () {
+        if let Some(h) = d.sockets.get(&id) {
+            h.send(raccoon_net::ws::WsCommand::Binary(data));
+        }
+    });
+    def!("wsClose", |d, id: u32, code: u16, reason: String| -> () {
+        if let Some(h) = d.sockets.get(&id) {
+            h.send(raccoon_net::ws::WsCommand::Close(code, reason));
+        }
+    });
     def!("fetchStart", |d, url: String, method: String, headers: Vec<Vec<String>>, body: Option<Vec<u8>>| -> i64 {
         let Ok(u) = d.page.base.join(&url) else { return -1 };
         if !matches!(u.scheme(), "http" | "https" | "data") {

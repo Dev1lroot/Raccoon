@@ -633,7 +633,9 @@ const MEMBERS = {
   set playbackRate(v) {
     v = Number(v);
     if (!isFinite(v)) throw new TypeError("The provided double value is non-finite.");
-    if (v < 0.0625 || v > 16) throw new DOMException("The playback rate is not supported.", "NotSupportedError");
+    // As in Firefox: 0 stops the clock (players do this while buffering);
+    // only negative rates (reverse playback) are refused.
+    if (v < 0) throw new DOMException("The playback rate is not supported.", "NotSupportedError");
     const s = st(this);
     if (s.rate === v) return;
     s.rate = v;

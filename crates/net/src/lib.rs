@@ -15,6 +15,7 @@ use std::time::Duration;
 pub use url::Url;
 
 pub mod privacy;
+pub mod ws;
 
 /// The User-Agent sent right now (depends on the privacy level).
 pub fn user_agent() -> &'static str {

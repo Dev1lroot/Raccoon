@@ -2621,6 +2621,86 @@
       });
     });
   }
+  // WebSocket: the connection runs natively on its own thread; events
+  // arrive through hookWs.
+  const SOCKETS = new Map();
+  const WS_STATES = { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 };
+  class WebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      if (arguments.length < 1) throw new TypeError("WebSocket constructor: At least 1 argument required, but only 0 passed");
+      let u;
+      try { u = new URL(String(url), G.document.baseURI); } catch (e) { throw new DOMException("The URL '" + url + "' is invalid.", "SyntaxError"); }
+      if (u.protocol === "http:") u.protocol = "ws:"; else if (u.protocol === "https:") u.protocol = "wss:";
+      if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new DOMException("The URL's scheme must be either 'ws' or 'wss'.", "SyntaxError");
+      if (u.hash) throw new DOMException("The URL contains a fragment identifier ('" + u.hash + "').", "SyntaxError");
+      const list = protocols === undefined ? [] : (typeof protocols === "string" ? [protocols] : Array.from(protocols, String));
+      if (new Set(list).size !== list.length || list.some(p => !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p))) throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
+      this.__rc_url = u.href; this.__rc_state = 0; this.__rc_protocol = ""; this.__rc_ext = ""; this.__rc_buffered = 0;
+      this.__rc_binaryType = "blob";
+      this.onopen = this.onmessage = this.onerror = this.onclose = null;
+      this.__rc_id = H.wsOpen(u.href, list);
+      if (this.__rc_id < 0) {
+        this.__rc_state = 3;
+        setTimeout(() => { this.dispatchEvent(new Event("error")); this.dispatchEvent(makeEvent("CloseEvent", "close", { code: 1006, reason: "", wasClean: false })); }, 0);
+      } else SOCKETS.set(this.__rc_id, this);
+    }
+    get url() { return this.__rc_url; }
+    get readyState() { return this.__rc_state; }
+    get protocol() { return this.__rc_protocol; }
+    get extensions() { return this.__rc_ext; }
+    get bufferedAmount() { return this.__rc_buffered; }
+    get binaryType() { return this.__rc_binaryType; }
+    set binaryType(v) { if (v === "blob" || v === "arraybuffer") this.__rc_binaryType = v; }
+    send(data) {
+      if (this.__rc_state === 0) throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
+      if (arguments.length < 1) throw new TypeError("WebSocket.send: At least 1 argument required, but only 0 passed");
+      let n;
+      if (typeof data === "string") n = utf8Encode(data).length;
+      else n = toBytes(data).length;
+      if (this.__rc_state !== 1) { this.__rc_buffered += n; return; }
+      if (typeof data === "string") H.wsSendText(this.__rc_id, data);
+      else H.wsSendBytes(this.__rc_id, Array.from(toBytes(data)));
+    }
+    close(code, reason) {
+      if (code !== undefined) { code = code | 0; if (code !== 1000 && (code < 3000 || code > 4999)) throw new DOMException("The code must be either 1000, or between 3000 and 4999. " + code + " is neither.", "InvalidAccessError"); }
+      reason = reason === undefined ? "" : String(reason);
+      if (utf8Encode(reason).length > 123) throw new DOMException("The close reason must not be greater than 123 UTF-8 bytes.", "SyntaxError");
+      if (this.__rc_state >= 2) return;
+      this.__rc_state = 2;
+      if (this.__rc_id >= 0) H.wsClose(this.__rc_id, code === undefined ? 1000 : code, reason);
+    }
+  }
+  for (const [k, v] of Object.entries(WS_STATES)) { Object.defineProperty(WebSocket, k, { value: v, enumerable: true }); Object.defineProperty(WebSocket.prototype, k, { value: v, enumerable: true }); }
+  H.hookWs = function (id, kind, a, b, c) {
+    const ws = SOCKETS.get(id);
+    if (!ws) return;
+    switch (kind) {
+      case "open":
+        if (ws.__rc_state !== 0) return;
+        ws.__rc_state = 1; ws.__rc_protocol = a || ""; ws.__rc_ext = b || "";
+        ws.dispatchEvent(new Event("open"));
+        break;
+      case "text":
+        if (ws.__rc_state !== 1) return;
+        ws.dispatchEvent(new MessageEvent("message", { data: a, origin: new URL(ws.__rc_url).origin }));
+        break;
+      case "binary": {
+        if (ws.__rc_state !== 1) return;
+        const data = ws.__rc_binaryType === "arraybuffer" ? a : new Blob([a]);
+        ws.dispatchEvent(new MessageEvent("message", { data, origin: new URL(ws.__rc_url).origin }));
+        break;
+      }
+      case "error":
+        ws.dispatchEvent(new Event("error"));
+        break;
+      case "close":
+        SOCKETS.delete(id);
+        ws.__rc_state = 3;
+        ws.dispatchEvent(makeEvent("CloseEvent", "close", { code: a, reason: b || "", wasClean: !!c }));
+        break;
+    }
+  };
   class XMLHttpRequest extends EventTarget {
     constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ""; this.responseText = ""; this.response = ""; this.responseType = ""; this.responseURL = ""; this.timeout = 0; this.withCredentials = false; this.__rc_h = {}; this.upload = new EventTarget(); }
     open(method, url) { this.__rc_m = String(method).toUpperCase(); this.__rc_u = new URL(url, G.document.baseURI).href; this.readyState = 1; this.__rc_fire("readystatechange"); }
@@ -3731,7 +3811,7 @@
     MutationObserver, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, PerformanceObserver,
     setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame,
     requestIdleCallback, cancelIdleCallback, IdleDeadline, queueMicrotask,
-    fetch, Headers, Request, Response, XMLHttpRequest, AbortController, AbortSignal, FormData, Blob, File,
+    fetch, Headers, Request, Response, XMLHttpRequest, WebSocket, AbortController, AbortSignal, FormData, Blob, File,
     URL, URLSearchParams, TextEncoder, TextDecoder, btoa, atob, Storage,
     DOMParser, XMLSerializer, DOMImplementation: Object,
     matchMedia, getComputedStyle, getSelection, Selection, Range, StaticRange, AbstractRange, Worker, SharedWorker: Worker, BroadcastChannel, MessageChannel, MessagePort,

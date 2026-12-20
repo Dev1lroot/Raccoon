@@ -556,7 +556,8 @@ impl Player {
     pub fn set_rate(&mut self, rate: f64) {
         let mut s = self.shared.lock();
         let t = s.now();
-        s.rate = rate.clamp(0.0625, 16.0);
+        // 0 freezes the clock (players set it while they buffer).
+        s.rate = if rate <= 0.0 { 0.0 } else { rate.clamp(0.0625, 16.0) };
         s.set_clock(t);
     }
 
@@ -1419,7 +1420,7 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
         let delay = p.delay();
         s = shared.lock();
         // Only a device that queues (reports a delay) can pace the clock.
-        if s.seek_gen == gen && !s.paused && !s.stalled && n > 0 && delay > 0 && last_sync.elapsed() >= Duration::from_millis(500) {
+        if s.seek_gen == gen && !s.paused && !s.stalled && s.rate > 0.0 && n > 0 && delay > 0 && last_sync.elapsed() >= Duration::from_millis(500) {
             last_sync = Instant::now();
             // Slave the clock to what the speaker is playing.
             let end = ts as f64 / 1e6 + n as f64 / rate as f64;

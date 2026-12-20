@@ -97,6 +97,8 @@ mod theme {
     pub const ACCENT: Color = Color::rgb(0x6b, 0x5b, 0x95);
     pub const SELECTION: Color = Color::rgba(0x6b, 0x5b, 0x95, 0x55);
     pub const HOVER: Color = Color::rgba(0x1f, 0x23, 0x30, 0x14);
+    /// HOVER composited over TOOLBAR (opaque, for cut-outs).
+    pub const HOVER_ON_TOOLBAR: Color = Color::rgb(0xee, 0xee, 0xef);
     pub const SCROLL_THUMB: Color = Color::rgba(0x1f, 0x23, 0x30, 0x60);
     pub const STATUS_BG: Color = Color::rgba(0xf7, 0xf6, 0xfa, 0xf0);
     pub const PAGE_BG: Color = Color::rgb(0xf6, 0xf5, 0xf9);
@@ -222,6 +224,7 @@ enum Hit {
     Back,
     Forward,
     Reload,
+    Settings,
     Address,
     Scrollbar,
     Content,
@@ -461,7 +464,36 @@ impl Browser {
     fn address_rect(&self) -> Rect {
         let x = self.s(8.0 + 3.0 * 36.0 + 6.0);
         let h = self.s(32.0);
-        Rect::new(x, self.s(TAB_H) + (self.s(TOOLBAR_H) - h) / 2.0, (self.size.0 as f32 - x - self.s(10.0)).max(10.0), h)
+        Rect::new(x, self.s(TAB_H) + (self.s(TOOLBAR_H) - h) / 2.0, (self.settings_rect().x - x - self.s(6.0)).max(10.0), h)
+    }
+
+    /// The settings cog at the right end of the toolbar, mirroring the
+    /// navigation buttons on the left.
+    fn settings_rect(&self) -> Rect {
+        let sz = self.s(32.0);
+        Rect::new(self.size.0 as f32 - self.s(8.0) - sz, self.s(TAB_H) + (self.s(TOOLBAR_H) - sz) / 2.0, sz, sz)
+    }
+
+    /// Open about:settings, switching to an existing settings tab if any.
+    fn open_settings_tab(&mut self) {
+        if let Some(i) = self.tabs.iter().position(|t| t.url().map_or(false, |u| u.as_str() == SETTINGS_URL)) {
+            self.activate(i);
+        } else {
+            self.open_tab(Url::parse(SETTINGS_URL).unwrap(), true);
+        }
+    }
+
+    /// A cog drawn from shapes, so no symbol font has to be loaded.
+    fn draw_cog(&mut self, r: Rect, color: Color, bg: Color) {
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let outer = self.s(7.0);
+        let tooth = Rect::new(cx - self.s(2.0), cy - outer - self.s(2.5), self.s(4.0), (outer + self.s(2.5)) * 2.0);
+        for i in 0..4 {
+            self.scene.rect_rotated(tooth, color, self.s(1.0), i as f32 * 45.0, cx, cy);
+        }
+        self.scene.rect(Rect::new(cx - outer, cy - outer, outer * 2.0, outer * 2.0), color, outer);
+        let hole = self.s(3.0);
+        self.scene.rect(Rect::new(cx - hole, cy - hole, hole * 2.0, hole * 2.0), bg, hole);
     }
 
     fn scrollbar(&self) -> Option<(Rect, Rect)> {
@@ -501,6 +533,9 @@ impl Browser {
                 if self.button_rect(i).contains(x, y) {
                     return h;
                 }
+            }
+            if self.settings_rect().contains(x, y) {
+                return Hit::Settings;
             }
             if self.address_rect().contains(x, y) {
                 return Hit::Address;
@@ -2229,6 +2264,13 @@ impl Browser {
             self.icon(r, glyph, if enabled { theme::TEXT } else { theme::DISABLED }, self.s(18.0));
         }
 
+        let sr = self.settings_rect();
+        let settings_open = self.tabs.get(self.active).and_then(|t| t.url()).map_or(false, |u| u.as_str() == SETTINGS_URL);
+        if self.hover == Hit::Settings || settings_open {
+            self.scene.rect(sr, theme::HOVER, self.s(16.0));
+        }
+        self.draw_cog(sr, theme::TEXT, if self.hover == Hit::Settings || settings_open { theme::HOVER_ON_TOOLBAR } else { theme::TOOLBAR });
+
         // Address field.
         let ar = self.address_rect();
         let focused = self.address.focused;
@@ -2424,7 +2466,7 @@ impl Browser {
             Some(_) if hit == Hit::Content => (None, self.settings_hits.iter().any(|(r, _)| r.contains(self.mouse.0, self.mouse.1))),
             _ => (None, false),
         };
-        let cursor = if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload) {
+        let cursor = if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload | Hit::Settings) {
             CursorIcon::Pointer
         } else if hit == Hit::Address {
             CursorIcon::Text
@@ -2473,6 +2515,7 @@ impl Browser {
                 self.open_tab(Url::parse("about:home").unwrap(), true);
                 self.focus_address();
             }
+            (Hit::Settings, _) => self.open_settings_tab(),
             (Hit::Back, _) => self.go(self.active, -1),
             (Hit::Forward, _) => self.go(self.active, 1),
             (Hit::Reload, _) => {

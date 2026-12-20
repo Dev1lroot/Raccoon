@@ -618,6 +618,15 @@ impl SceneBuilder {
         });
     }
 
+    /// Solid rectangle rotated by `deg` around (cx, cy), device pixels.
+    pub fn rect_rotated(&mut self, r: Rect, c: Color, radius: f32, deg: f32, cx: f32, cy: f32) {
+        let saved = self.rot;
+        let a = deg.to_radians();
+        self.rot = Some([a.sin(), a.cos() - 1.0, cx, cy]);
+        self.rect(r, c, radius);
+        self.rot = saved;
+    }
+
     /// Draw a display list.
     pub fn draw_list(&mut self, items: &[DisplayItem], p: Placement, fonts: &FontContext, images: &dyn ImageSource) {
         self.scale = p.scale;

@@ -205,5 +205,7 @@ for j in "${JOBS[@]}"; do
 done
 
 log "Done"
+# The packages of this run, one per line (read by ./build.sh).
+for f in "${BUILT[@]}"; do echo "${f#$ROOT/}"; done > "$WORK/last-build.txt"
 for f in "${BUILT[@]}"; do printf '  %8s  %s\n' "$(du -h "$f" | cut -f1)" "${f#$ROOT/}"; done
 for s in "${SKIPPED[@]}"; do printf '  skipped  %s\n' "$s"; done

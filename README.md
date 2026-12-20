@@ -155,7 +155,10 @@ middle-click or `Ctrl+click` opens a link in a new tab, and
 
 ### Packages for every platform
 
-`scripts/build-packages.sh` cross-compiles from Linux and puts the packages
+Run `./build.sh`: it asks for a platform and an architecture ("All" builds
+every one), builds, lists the packages, and offers to run one or open its
+folder. It calls `scripts/build-packages.sh`, which you can also run
+directly (no questions). Both cross-compile from Linux and put the packages
 in `builds/` (not tracked by git):
 
 ```

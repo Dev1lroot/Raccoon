@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod anim;
 pub mod build;
 pub mod css;
 pub mod dom;

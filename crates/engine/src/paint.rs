@@ -493,7 +493,13 @@ fn apply_filters(items: &mut Vec<DisplayItem>, start: usize, filters: &[Filter])
                     }
                 }
             }
-            Filter::Matrix(m) => {
+            Filter::Matrix(_) | Filter::Hue(_) => {
+                let m = &match f {
+                    Filter::Matrix(m) => *m,
+                    // Images are filtered once per matrix: whole degrees do.
+                    Filter::Hue(d) => crate::style::hue_matrix(d.round()),
+                    _ => unreachable!(),
+                };
                 for it in &mut items[start..] {
                     map_colors(it, &|c| matrix_color(c, m));
                     if let DisplayItem::Image { url, .. } = it {

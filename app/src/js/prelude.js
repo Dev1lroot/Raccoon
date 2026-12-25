@@ -882,8 +882,8 @@
       return w;
     }
     get shadowRoot() { const r = H.shadowRoot(this.__rc_id); return r >= 0 && H.shadowMode(r) === "open" ? wrap(r) : null; }
-    animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, finish() {}, addEventListener() {}, onfinish: null }; }
-    getAnimations() { return []; }
+    animate(keyframes, options) { return startAnimation(this, keyframes, options); }
+    getAnimations() { return [...ANIMATIONS.values()].filter(a => a.effect.target === this); }
     requestFullscreen() {
       if (!this.isConnected) return Promise.reject(new TypeError("Fullscreen request denied"));
       if (FS_EL === this) return Promise.resolve();
@@ -2993,6 +2993,183 @@
     const now = H.now();
     for (const cb of cbs) { try { cb(now); } catch (e) { reportError(e); } }
   };
+  // element.animate(): the engine runs the animation, this is its handle.
+  const ANIMATIONS = new Map();
+  const TIMELINE = { get currentTime() { return H.now(); }, get duration() { return null; } };
+  function keyframeCss(kf) {
+    // An array of keyframes, or an object of value lists.
+    let list = [];
+    const special = ["offset", "easing", "composite", "computedOffset"];
+    if (kf == null) return "";
+    if (typeof kf[Symbol.iterator] === "function") list = Array.from(kf, f => Object.assign({}, f));
+    else {
+      const at = new Map();
+      const put = (o, k, v) => { let f = at.get(o); if (!f) at.set(o, f = { offset: o }); f[k] = v; };
+      const offs = kf.offset == null ? [] : [].concat(kf.offset);
+      for (const k of Object.keys(kf)) {
+        if (special.includes(k)) continue;
+        const v = [].concat(kf[k]);
+        v.forEach((x, i) => put(offs[i] != null ? offs[i] : v.length === 1 ? 1 : i / (v.length - 1), k, x));
+      }
+      list = [...at.values()].sort((a, b) => a.offset - b.offset);
+      const es = kf.easing == null ? [] : [].concat(kf.easing);
+      if (es.length) list.forEach((f, i) => { f.easing = es[i % es.length]; });
+    }
+    // Missing offsets: the ends, and evenly in between.
+    const n = list.length;
+    if (!n) return "";
+    if (list[n - 1].offset == null) list[n - 1].offset = 1;
+    if (list[0].offset == null) list[0].offset = 0;
+    for (let i = 1; i < n; i++) {
+      if (list[i].offset != null) continue;
+      let j = i; while (list[j].offset == null) j++;
+      const a = list[i - 1].offset, b = list[j].offset;
+      for (let k = i; k < j; k++) list[k].offset = a + (b - a) * (k - i + 1) / (j - i + 1);
+    }
+    const name = k => k === "cssFloat" ? "float" : k === "cssOffset" ? "offset" : k.startsWith("--") ? k : camelToKebab(k);
+    return list.map(f => {
+      if (!(f.offset >= 0 && f.offset <= 1)) throw new TypeError("Element.animate: Offset must be between 0 and 1.");
+      const d = Object.keys(f).filter(k => !special.includes(k)).map(k => name(k) + ":" + String(f[k]).replace(/[{};]/g, "") + ";").join("");
+      return f.offset * 100 + "%{" + d + (f.easing ? "animation-timing-function:" + String(f.easing).replace(/[{};]/g, "") + ";" : "") + "}";
+    }).join("");
+  }
+  class Animation extends EventTarget {
+    constructor(effect, timeline) {
+      super();
+      const t = effect && effect.__rc_timing || {};
+      Object.defineProperty(this, "__rc_a", { value: { id: 0, state: "idle", time: null }, enumerable: false });
+      this.effect = effect || null; this.timeline = timeline === undefined ? TIMELINE : timeline; this.id = String(t.id || ""); this.playbackRate = 1; this.pending = false; this.replaceState = "active";
+      this.onfinish = null; this.oncancel = null; this.onremove = null;
+      this.ready = Promise.resolve(this);
+      this.__rc_reset();
+    }
+    __rc_reset() {
+      const a = this.__rc_a;
+      this.finished = new Promise((res, rej) => { a.res = res; a.rej = rej; });
+      this.finished.catch(() => {});
+      a.settled = false;
+    }
+    __rc_start() {
+      const e = this.effect, a = this.__rc_a;
+      if (!e || !e.target) return;
+      const t = e.__rc_timing;
+      a.id = H.animStart(e.target.__rc_id, e.__rc_pseudo, e.__rc_css, [t.duration, t.delay, t.iterations], t.easing, t.direction, t.fill === "auto" ? "none" : t.fill);
+      a.state = "running";
+      ANIMATIONS.set(a.id, this);
+    }
+    get playState() { return this.__rc_a.state; }
+    get startTime() { const c = this.currentTime; return c === null || this.__rc_a.state === "paused" ? null : H.now() - c; }
+    set startTime(v) { if (v !== null) this.currentTime = H.now() - v; }
+    get currentTime() {
+      const a = this.__rc_a;
+      if (a.state === "idle") return null;
+      if (a.state === "finished") return a.time;
+      const t = H.animTime(a.id);
+      return t < 0 ? null : t;
+    }
+    set currentTime(v) {
+      const a = this.__rc_a;
+      if (v === null) return;
+      if (a.state === "idle" || a.state === "finished") { const was = a.state; if (a.id) H.animControl(a.id, "cancel", 0); this.__rc_start(); if (was === "finished") this.__rc_reset(); }
+      H.animControl(a.id, "seek", +v);
+    }
+    play() {
+      const a = this.__rc_a;
+      if (a.state === "running") return;
+      if (a.state === "paused") { a.state = "running"; H.animControl(a.id, "play", 0); return; }
+      if (a.state === "finished") { H.animControl(a.id, "cancel", 0); this.__rc_reset(); }
+      this.__rc_start();
+    }
+    pause() { const a = this.__rc_a; if (a.state === "idle") this.__rc_start(); if (a.state === "running") { a.state = "paused"; H.animControl(a.id, "pause", 0); } }
+    finish() {
+      const a = this.__rc_a;
+      if (a.state === "finished") return;
+      if (this.effect && this.effect.getComputedTiming().endTime === Infinity) throw new DOMException("Can't finish an animation that never ends", "InvalidStateError");
+      if (a.state === "idle") this.__rc_start();
+      H.animControl(a.id, "finish", 0);
+      this.__rc_done();
+    }
+    cancel() {
+      const a = this.__rc_a;
+      if (a.state === "idle") return;
+      H.animControl(a.id, "cancel", 0); ANIMATIONS.delete(a.id);
+      a.state = "idle";
+      if (!a.settled) { a.settled = true; a.rej(new DOMException("The operation was aborted.", "AbortError")); this.__rc_reset(); }
+      setTimeout(() => this.__rc_fire("cancel", null), 0);
+    }
+    reverse() {
+      const e = this.effect; if (!e) return;
+      const t = e.__rc_timing, at = this.currentTime, end = t.delay + t.duration * t.iterations;
+      t.direction = { normal: "reverse", reverse: "normal", alternate: "alternate-reverse", "alternate-reverse": "alternate" }[t.direction];
+      const a = this.__rc_a;
+      if (a.id) { H.animControl(a.id, "cancel", 0); ANIMATIONS.delete(a.id); }
+      if (a.settled) this.__rc_reset();
+      this.__rc_start();
+      if (at !== null && isFinite(end)) H.animControl(a.id, "seek", Math.max(0, end - at));
+    }
+    updatePlaybackRate(r) { this.playbackRate = +r; }
+    persist() {}
+    commitStyles() {
+      const e = this.effect, cs = G.getComputedStyle(e.target);
+      for (const k of e.__rc_props) e.target.style.setProperty(k, cs.getPropertyValue(k));
+    }
+    __rc_done() {
+      const a = this.__rc_a;
+      if (a.state === "finished" || a.settled) return;
+      a.time = this.effect ? this.effect.getComputedTiming().endTime : 0;
+      a.state = "finished";
+      if (this.effect && !/^(forwards|both)$/.test(this.effect.__rc_timing.fill)) ANIMATIONS.delete(a.id);
+      a.settled = true; a.res(this);
+      queueMicrotask(() => this.__rc_fire("finish", a.time));
+    }
+    __rc_fire(type, currentTime) {
+      const ev = new G.AnimationPlaybackEvent(type, { currentTime, timelineTime: H.now() });
+      ev.__rc_trusted = true;
+      this.dispatchEvent(ev);
+    }
+  }
+  class AnimationEffect {}
+  class KeyframeEffect extends AnimationEffect {
+    constructor(target, keyframes, options) {
+      super();
+      const o = typeof options === "number" ? { duration: options } : options || {};
+      const n = (v, d) => { v = v === undefined || v === "auto" ? d : +v; if (Number.isNaN(v)) throw new TypeError("Element.animate: Invalid timing value"); return v; };
+      const t = { duration: n(o.duration, 0), delay: n(o.delay, 0), endDelay: n(o.endDelay, 0), iterations: n(o.iterations, 1), iterationStart: n(o.iterationStart, 0),
+        easing: String(o.easing || "linear"), direction: String(o.direction || "normal"), fill: String(o.fill || "auto"), id: o.id };
+      if (t.duration < 0 || t.iterations < 0) throw new TypeError("Element.animate: Timing values must not be negative");
+      const css = keyframeCss(keyframes), hide = (k, value) => Object.defineProperty(this, k, { value, enumerable: false });
+      hide("__rc_timing", t); hide("__rc_css", css); hide("__rc_pseudo", { "::before": 1, "::after": 2 }[o.pseudoElement] || 0);
+      hide("__rc_props", [...new Set((css.match(/[{;][-\w]+(?=:)/g) || []).map(x => x.slice(1)))].filter(x => x !== "animation-timing-function"));
+      hide("__rc_kf", keyframes);
+      this.target = target; this.pseudoElement = o.pseudoElement || null; this.composite = o.composite || "replace"; this.iterationComposite = "replace";
+    }
+    getTiming() { const { id, ...t } = this.__rc_timing; return t; }
+    getComputedTiming() {
+      const t = this.getTiming(), active = t.duration ? t.duration * t.iterations : 0;
+      if (t.fill === "auto") t.fill = "none";
+      return Object.assign(t, { activeDuration: active, endTime: Math.max(0, t.delay + active + t.endDelay), localTime: null, progress: null, currentIteration: null });
+    }
+    updateTiming(o) { Object.assign(this.__rc_timing, o); }
+    getKeyframes() { const k = this.__rc_kf; return k && typeof k[Symbol.iterator] === "function" ? Array.from(k, f => Object.assign({}, f)) : []; }
+  }
+  function startAnimation(el, keyframes, options) {
+    const a = new Animation(new KeyframeEffect(el, keyframes, options));
+    if (options && typeof options === "object" && options.id) a.id = String(options.id);
+    a.play();
+    return a;
+  }
+  H.hookAnimation = function (target, pseudo, kind, name, elapsed, id) {
+    if (kind === "finish") { const a = ANIMATIONS.get(id); if (a && a.playState === "running") a.__rc_done(); return; }
+    const t = wrap(target);
+    if (!t) return;
+    const init = { bubbles: true, cancelable: false, elapsedTime: elapsed, pseudoElement: ["", "::before", "::after"][pseudo] };
+    if (kind.startsWith("animation")) init.animationName = name; else init.propertyName = name;
+    for (const type of kind.startsWith("animation") ? [kind, "webkit" + kind[0].toUpperCase() + kind.slice(1).replace(/(start|end|iteration)$/, m => m[0].toUpperCase() + m.slice(1))] : kind === "transitionend" ? [kind, "webkitTransitionEnd"] : [kind]) {
+      const ev = new (kind.startsWith("animation") ? G.AnimationEvent : G.TransitionEvent)(type, init);
+      ev.__rc_trusted = true;
+      t.dispatchEvent(ev);
+    }
+  };
   H.hookFetchDone = function (id, status, url, headers, body, error, type) {
     const p = FETCHES.get(id);
     if (!p) return;
@@ -4400,8 +4577,7 @@
     "SVGAnimatedString", "SVGRectElement", "SVGCircleElement", "MathMLElement", "FileReader", "FileList", "Clipboard", "ClipboardItem",
     "DataTransfer", "Gamepad", "Geolocation", "PushManager", "ServiceWorkerContainer", "Cache", "CacheStorage", "Lock", "LockManager",
     "Permissions", "PermissionStatus", "VisualViewport", "BarProp", "External", "Plugin", "PluginArray", "MimeType", "MimeTypeArray",
-    "TextTrack", "VideoTrack", "AudioTrack", "AudioContext", "OfflineAudioContext", "AnimationEffect",
-    "KeyframeEffect", "Animation", "AnimationTimeline", "DocumentTimeline", "ScrollTimeline", "Highlight", "Sanitizer", "TrustedHTML",
+    "TextTrack", "VideoTrack", "AudioTrack", "AudioContext", "OfflineAudioContext", "AnimationTimeline", "DocumentTimeline", "ScrollTimeline", "Highlight", "Sanitizer", "TrustedHTML",
     "TrustedScript", "TrustedScriptURL", "TrustedTypePolicy", "TrustedTypePolicyFactory", "ReportingObserver", "Report",
     // Further interfaces Firefox exposes on window (stubs unless implemented above).
     "SVGAElement", "SVGAngle", "SVGAnimateElement", "SVGAnimateMotionElement", "SVGAnimateTransformElement", "SVGAnimatedAngle",
@@ -4556,7 +4732,7 @@
     fetch, Headers, Request, Response, XMLHttpRequest, WebSocket, AbortController, AbortSignal, FormData, Blob, File,
     URL, URLSearchParams, TextEncoder, TextDecoder, btoa, atob, Storage,
     DOMParser, XMLSerializer, DOMImplementation: Object,
-    matchMedia, getComputedStyle, getSelection, Selection, Range, StaticRange, AbstractRange, Worker, SharedWorker: Worker, BroadcastChannel, MessageChannel, MessagePort,
+    Animation, AnimationEffect, KeyframeEffect, matchMedia, getComputedStyle, getSelection, Selection, Range, StaticRange, AbstractRange, Worker, SharedWorker: Worker, BroadcastChannel, MessageChannel, MessagePort,
     structuredClone: v => structuredClone(v), FileReader,
     reportError, alert() {}, confirm() { return false; }, prompt() { return null; }, print() {}, open() { return null; }, close() {}, stop() {}, focus() {}, blur() {},
     postMessage(data) { setTimeout(() => G.dispatchEvent(new MessageEvent("message", { data, origin: location.origin, source: G })), 0); },
@@ -4650,7 +4826,7 @@
   const notAllowed = () => Promise.reject(new DOMException("The request is not allowed by the user agent or the platform in the current context.", "NotAllowedError"));
   const notSupported = () => Promise.reject(new DOMException("Operation is not supported", "NotSupportedError"));
   const METHOD_RESULTS = {
-    getAnimations: () => [], checkVisibility: () => true, getClientRects: () => [], hasPointerCapture: () => false,
+    getAnimations: () => [...ANIMATIONS.values()], checkVisibility: () => true, getClientRects: () => [], hasPointerCapture: () => false,
     checkValidity: () => true, reportValidity: () => true, canPlayType: () => "", isDefaultNamespace: () => false,
     lookupNamespaceURI: () => null, lookupPrefix: () => null,
     getBoxQuads: () => [], toJSON() { const o = {}; for (const k in this) if (typeof this[k] !== "function") o[k] = this[k]; return o; },

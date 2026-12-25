@@ -281,6 +281,118 @@ pub enum Filter {
     /// A colour matrix: 3 rows of (r, g, b, offset).
     Matrix([f32; 12]),
     Opacity(f32),
+    /// `hue-rotate()` in degrees (kept as such so that it can turn).
+    Hue(f32),
+}
+
+/// The colour matrix of `hue-rotate(deg)`.
+pub fn hue_matrix(deg: f32) -> [f32; 12] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [
+        0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0,
+        0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0,
+        0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0,
+    ]
+}
+
+/// One function of `transform`, angles in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransformFn {
+    Translate(Len, Len),
+    Rotate(f32),
+    /// Turned about an axis in the plane: seen edge-on.
+    RotateX(f32),
+    RotateY(f32),
+    Scale(f32, f32),
+    Skew(f32, f32),
+    Matrix([f32; 6]),
+}
+
+/// A transform as translation * rotation * skew * scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformParts {
+    pub translate: (Len, Len),
+    pub moved: bool,
+    pub rotate: f32,
+    pub scale: (f32, f32),
+    pub skew: (f32, f32),
+}
+
+impl TransformFn {
+    /// The function of the same kind that does nothing.
+    pub fn identity(self) -> TransformFn {
+        match self {
+            TransformFn::Translate(..) => TransformFn::Translate(Len::ZERO, Len::ZERO),
+            TransformFn::Rotate(_) => TransformFn::Rotate(0.0),
+            TransformFn::RotateX(_) => TransformFn::RotateX(0.0),
+            TransformFn::RotateY(_) => TransformFn::RotateY(0.0),
+            TransformFn::Scale(..) => TransformFn::Scale(1.0, 1.0),
+            TransformFn::Skew(..) => TransformFn::Skew(0.0, 0.0),
+            TransformFn::Matrix(_) => TransformFn::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        }
+    }
+
+    /// The product of `fns`, left to right.
+    pub fn parts(fns: &[TransformFn]) -> TransformParts {
+        let mut m = [1.0f32, 0.0, 0.0, 1.0]; // a b c d
+        let (mut tx, mut ty) = (Len::ZERO, Len::ZERO);
+        let mut moved = false;
+        let (mut rot, mut scale, mut skew) = (0.0f32, (1.0f32, 1.0f32), (0.0f32, 0.0f32));
+        let mut general = false;
+        for f in fns {
+            let mut by = (Len::ZERO, Len::ZERO);
+            let mut n = [1.0f32, 0.0, 0.0, 1.0];
+            match *f {
+                TransformFn::Translate(x, y) => by = (x, y),
+                TransformFn::Rotate(a) => {
+                    rot += a;
+                    let (sn, cs) = a.to_radians().sin_cos();
+                    n = [cs, sn, -sn, cs];
+                }
+                TransformFn::RotateX(a) => n[3] = a.to_radians().cos(),
+                TransformFn::RotateY(a) => n[0] = a.to_radians().cos(),
+                TransformFn::Scale(x, y) => n = [x, 0.0, 0.0, y],
+                TransformFn::Skew(x, y) => {
+                    n = [1.0, y.to_radians().tan(), x.to_radians().tan(), 1.0];
+                    general |= x != 0.0 || y != 0.0;
+                }
+                TransformFn::Matrix(p) => {
+                    n = [p[0], p[1], p[2], p[3]];
+                    by = (Len::px(p[4]), Len::px(p[5]));
+                    general = true;
+                }
+            }
+            if by != (Len::ZERO, Len::ZERO) {
+                // Percentages keep their own axis (exact unless a
+                // rotated box is not square).
+                let add = |t: Len, k0: f32, k1: f32| Len { px: t.px + k0 * by.0.px + k1 * by.1.px, pct: t.pct + k0 * by.0.pct + k1 * by.1.pct };
+                tx = add(tx, m[0], m[2]);
+                ty = add(ty, m[1], m[3]);
+                moved = true;
+            }
+            if !matches!(f, TransformFn::Rotate(_)) {
+                if (n[0] - n[3]).abs() > 1e-6 && m[1].abs().max(m[2].abs()) > 1e-6 {
+                    general = true;
+                }
+                scale = (scale.0 * n[0], scale.1 * n[3]);
+            } else if (scale.0 - scale.1).abs() > 1e-6 && n[1].abs() > 1e-6 {
+                // Rotated inside an uneven scale: a skew.
+                general = true;
+            }
+            m = [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3]];
+        }
+        if general {
+            // M = R(rot) * skewX * scale.
+            let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
+            let det = m[0] * m[3] - m[1] * m[2];
+            rot = if sx > 1e-6 { m[1].atan2(m[0]).to_degrees() } else { 0.0 };
+            let sy = if sx > 1e-6 { det / sx } else { 0.0 };
+            let sh = if sy.abs() > 1e-6 { (m[0] * m[2] + m[1] * m[3]) / sx / sy } else { 0.0 };
+            scale = (sx, sy);
+            skew = (sh.atan().to_degrees(), 0.0);
+        }
+        TransformParts { translate: (tx, ty), moved, rotate: rot, scale, skew }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +609,10 @@ pub struct ComputedStyle {
     pub mask_ring: bool,
     pub mask_clip: Vec<BgBox>,
     pub mask_exclude: bool,
+    /// The functions of `transform`, from which its parts above come.
+    pub transform_fns: Option<Arc<Vec<TransformFn>>>,
+    /// `animation-*` and `transition-*` (None: all initial).
+    pub anim: Option<Arc<crate::anim::AnimProps>>,
 }
 
 impl Default for ComputedStyle {
@@ -628,6 +744,8 @@ impl Default for ComputedStyle {
             mask_ring: false,
             mask_clip: vec![BgBox::Border],
             mask_exclude: false,
+            transform_fns: None,
+            anim: None,
         }
     }
 }
@@ -726,6 +844,58 @@ impl ComputedStyle {
             LineHeight::Number(n) => n * self.font_size,
             LineHeight::Px(p) => p,
         }
+    }
+
+    /// Set `transform` to the product of `fns`.
+    pub fn set_transform(&mut self, fns: Vec<TransformFn>) {
+        let p = TransformFn::parts(&fns);
+        self.transform_rotate = p.rotate;
+        self.transform_scale = p.scale;
+        self.transform_skew = p.skew;
+        // Even a transform that does nothing makes a stacking context.
+        self.transform_translate = (p.moved || !fns.is_empty()).then_some(p.translate);
+        self.transform_fns = (!fns.is_empty()).then(|| Arc::new(fns));
+    }
+
+    /// Combine the individual transform properties, which apply outside
+    /// `transform`, with it into `translate`.
+    pub fn finish_transform(&mut self) {
+        self.translate = match (self.translate_prop, self.transform_translate) {
+            (None, None) => None,
+            (Some(a), None) => Some(a),
+            (a, Some((x, y))) => {
+                let (sn, cs) = self.rotate_prop.to_radians().sin_cos();
+                let mix = |k0: f32, k1: f32, o: Len| Len { px: o.px + k0 * x.px + k1 * y.px, pct: o.pct + k0 * x.pct + k1 * y.pct };
+                let o = a.unwrap_or((Len::ZERO, Len::ZERO));
+                Some((mix(cs * self.scale_prop.0, -sn * self.scale_prop.1, o.0), mix(sn * self.scale_prop.0, cs * self.scale_prop.1, o.1)))
+            }
+        };
+    }
+
+    /// Take over from `src` everything that only matters when painting: a
+    /// style that differs in nothing else needs no new layout.
+    pub fn copy_paint(&mut self, src: &ComputedStyle) {
+        macro_rules! take {
+            ($($f:ident),* $(,)?) => { $(if self.$f != src.$f { self.$f = src.$f.clone(); })* };
+        }
+        take!(
+            opacity, translate, transform_rotate, rotate_prop, transform_scale, scale_prop, transform_origin, transform_skew, transform_translate, translate_prop, transform_fns,
+            filter, clip_path, box_shadow, z_index, isolate, border_color, border_radius, border_radius_y, outline_width, outline_style, outline_auto, outline_color, outline_offset,
+            background_color, background_image, background_repeat, background_size, background_position, background_clip, background_origin,
+            masked, mask_image, mask_gradient, mask_size, mask_position, mask_repeat, mask_ring, mask_clip, mask_exclude, object_position,
+            color, text_shadow, text_fill, text_decoration, text_decoration_color, visibility_hidden, pointer_events_none, cursor_pointer, user_select_none, accent_color,
+            anim, custom,
+        );
+    }
+
+    /// Like [`ComputedStyle::copy_paint`] for the inherited properties, but
+    /// only where `self` still has the value of `old`: brings a style made
+    /// from an ancestor's (an anonymous box's, a marker's) up to date.
+    pub fn follow_paint(&mut self, old: &ComputedStyle, new: &ComputedStyle) {
+        macro_rules! follow {
+            ($($f:ident),* $(,)?) => { $(if self.$f == old.$f && old.$f != new.$f { self.$f = new.$f.clone(); })* };
+        }
+        follow!(color, text_shadow, text_fill, text_decoration, text_decoration_color, visibility_hidden, pointer_events_none, cursor_pointer, user_select_none, accent_color);
     }
 
     pub fn is_positioned(&self) -> bool {
@@ -836,6 +1006,10 @@ pub struct Cascade {
     pub has_sibling_rules: bool,
     /// Registered custom properties (`@property`).
     properties: Vec<css::PropertyRule>,
+    keyframes: HashMap<String, crate::anim::Keyframes>,
+    /// An author rule says `inherit` for a property that normally does not
+    /// (a parent's change then matters to children in any case).
+    has_inherit: bool,
 }
 
 /// Dynamic element state used for :hover and friends.
@@ -875,6 +1049,8 @@ impl Cascade {
             has_has_rules: false,
             has_sibling_rules: false,
             properties: Vec::new(),
+            keyframes: HashMap::new(),
+            has_inherit: false,
         };
         let mut order = 0u32;
         for (use_, layers) in sheets.iter().zip(&layers) {
@@ -886,10 +1062,14 @@ impl Cascade {
                 c.properties.retain(|q| q.name != p.name);
                 c.properties.push(p.clone());
             }
+            for k in use_.sheet.keyframes.iter().filter(|k| k.media.iter().all(|m| m.matches(env))) {
+                c.keyframes.insert(k.name.clone(), k.frames.clone());
+            }
             for rule in &use_.sheet.rules {
                 if !rule.media.iter().all(|m| m.matches(env)) {
                     continue;
                 }
+                c.has_inherit |= rule.declarations.iter().any(|d| !is_inherited(&d.name) && d.value.iter().any(|v| v.ident().is_some_and(|i| i.eq_ignore_ascii_case("inherit"))));
                 let layer = rule.layer.map_or(*layers.last().unwrap(), |l| layers[l as usize]);
                 let block = c.decl_blocks.len();
                 c.decl_blocks.push(Arc::new(rule.declarations.clone()));
@@ -2089,6 +2269,8 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
             }
         }
         "text-decoration" => out.push(("text-decoration-line".into(), v.to_vec())),
+        "animation" | "transition" if !is_global => crate::anim::expand_shorthand(name, v, out),
+        "animation" | "transition" => out.push((name.to_owned(), v.to_vec())),
         "white-space-collapse" => out.push(("white-space".into(), v.to_vec())),
         "-webkit-box-flex" => out.push(("flex-grow".into(), v.to_vec())),
         _ => out.push((name.to_owned(), v.to_vec())),
@@ -2493,14 +2675,7 @@ fn parse_filters(v: &[Cv], lctx: &LenCtx, current: Color) -> Vec<Filter> {
                     0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k, 0.0,
                 ])
             }
-            "hue-rotate" => {
-                let (s, c) = w.first().and_then(|c| angle_deg(c)).unwrap_or(0.0).to_radians().sin_cos();
-                Filter::Matrix([
-                    0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0,
-                    0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0,
-                    0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0,
-                ])
-            }
+            "hue-rotate" => Filter::Hue(w.first().and_then(|c| angle_deg(c)).unwrap_or(0.0)),
             _ => continue,
         });
     }
@@ -2679,90 +2854,47 @@ impl<'a> Applier<'a> {
                 s.translate_prop = if id == "none" { None } else { l.first().map(|x| (*x, l.get(1).copied().unwrap_or(Len::ZERO))) };
             }
             "transform" | "-webkit-transform" => {
-                // The functions multiply left to right; the product is kept
-                // as translation, rotation, scale and skew.
-                let mut m = [1.0f32, 0.0, 0.0, 1.0]; // a b c d
-                let (mut tx, mut ty) = (Len::ZERO, Len::ZERO);
-                let mut moved = false;
-                let (mut rot, mut scale, mut skew) = (0.0f32, (1.0f32, 1.0f32), (0.0f32, 0.0f32));
-                let mut general = false;
+                let mut fns = Vec::new();
                 for c in v {
                     let Cv::Func(f, args) = c else { continue };
                     let aw: Vec<&Cv> = args.iter().filter(|c| !c.is_ws() && !matches!(c, Cv::T(Token::Comma))).collect();
                     let num = |k: usize| aw.get(k).and_then(|c| scale_factor(c).or_else(|| parse_number(c, &lctx)));
                     let ang = |k: usize| aw.get(k).and_then(|c| angle_deg(c)).unwrap_or(0.0);
                     let lens = |k: usize| aw.get(k).and_then(|c| len(c)).unwrap_or(Len::ZERO);
-                    let f = f.to_ascii_lowercase();
-                    let mut by = (Len::ZERO, Len::ZERO);
-                    let mut n = [1.0f32, 0.0, 0.0, 1.0];
-                    match f.as_str() {
-                        "translate" | "translate3d" => by = (lens(0), lens(1)),
-                        "translatex" => by.0 = lens(0),
-                        "translatey" => by.1 = lens(0),
-                        "rotate" | "rotatez" => {
-                            rot += ang(0);
-                            let (sn, cs) = ang(0).to_radians().sin_cos();
-                            n = [cs, sn, -sn, cs];
-                        }
-                        // Turned about an axis in the plane: seen edge-on.
-                        "rotatex" => n[3] = ang(0).to_radians().cos(),
-                        "rotatey" => n[0] = ang(0).to_radians().cos(),
-                        "scale" | "scale3d" => {
-                            let x = num(0).unwrap_or(1.0);
-                            n = [x, 0.0, 0.0, num(1).unwrap_or(if f == "scale" { x } else { 1.0 })];
-                        }
-                        "scalex" => n[0] = num(0).unwrap_or(1.0),
-                        "scaley" => n[3] = num(0).unwrap_or(1.0),
-                        "skew" => n = [1.0, ang(1).to_radians().tan(), ang(0).to_radians().tan(), 1.0],
-                        "skewx" => n[2] = ang(0).to_radians().tan(),
-                        "skewy" => n[1] = ang(0).to_radians().tan(),
-                        "matrix" => {
-                            let p: Vec<f32> = (0..6).filter_map(num).collect();
-                            if p.len() == 6 {
-                                n = [p[0], p[1], p[2], p[3]];
-                                by = (Len::px(p[4]), Len::px(p[5]));
-                                general = true;
-                            }
-                        }
-                        "matrix3d" => {
-                            let p: Vec<f32> = (0..16).filter_map(num).collect();
-                            if p.len() == 16 {
-                                n = [p[0], p[1], p[4], p[5]];
-                                by = (Len::px(p[12]), Len::px(p[13]));
-                                general = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if by != (Len::ZERO, Len::ZERO) {
-                        // Percentages keep their own axis (exact unless a
-                        // rotated box is not square).
-                        let add = |t: Len, k0: f32, k1: f32| Len { px: t.px + k0 * by.0.px + k1 * by.1.px, pct: t.pct + k0 * by.0.pct + k1 * by.1.pct };
-                        tx = add(tx, m[0], m[2]);
-                        ty = add(ty, m[1], m[3]);
-                        moved = true;
-                    }
-                    if matches!(f.as_str(), "skew" | "skewx" | "skewy") || ((n[0] - n[3]).abs() > 1e-6 && m[1].abs().max(m[2].abs()) > 1e-6) {
-                        general = true;
-                    } else if !f.starts_with("rotate") || f == "rotatex" || f == "rotatey" {
-                        scale = (scale.0 * n[0], scale.1 * n[3]);
-                    }
-                    m = [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3]];
+                    let one = |k: usize| num(k).unwrap_or(1.0);
+                    let all = |n: usize| -> Option<Vec<f32>> { (0..n).map(num).collect() };
+                    fns.push(match f.to_ascii_lowercase().as_str() {
+                        "translate" | "translate3d" => TransformFn::Translate(lens(0), lens(1)),
+                        "translatex" => TransformFn::Translate(lens(0), Len::ZERO),
+                        "translatey" => TransformFn::Translate(Len::ZERO, lens(0)),
+                        "translatez" => TransformFn::Translate(Len::ZERO, Len::ZERO),
+                        "rotate" | "rotatez" => TransformFn::Rotate(ang(0)),
+                        "rotatex" => TransformFn::RotateX(ang(0)),
+                        "rotatey" => TransformFn::RotateY(ang(0)),
+                        "rotate3d" => match (num(0).unwrap_or(0.0), num(1).unwrap_or(0.0), num(2).unwrap_or(0.0)) {
+                            (x, y, z) if z.abs() >= x.abs().max(y.abs()) => TransformFn::Rotate(ang(3) * z.signum()),
+                            (x, y, _) if x.abs() > y.abs() => TransformFn::RotateX(ang(3)),
+                            _ => TransformFn::RotateY(ang(3)),
+                        },
+                        "scale" => TransformFn::Scale(one(0), num(1).unwrap_or(one(0))),
+                        "scale3d" => TransformFn::Scale(one(0), one(1)),
+                        "scalex" => TransformFn::Scale(one(0), 1.0),
+                        "scaley" => TransformFn::Scale(1.0, one(0)),
+                        "skew" => TransformFn::Skew(ang(0), ang(1)),
+                        "skewx" => TransformFn::Skew(ang(0), 0.0),
+                        "skewy" => TransformFn::Skew(0.0, ang(0)),
+                        "matrix" => match all(6) {
+                            Some(p) => TransformFn::Matrix([p[0], p[1], p[2], p[3], p[4], p[5]]),
+                            None => continue,
+                        },
+                        "matrix3d" => match all(16) {
+                            Some(p) => TransformFn::Matrix([p[0], p[1], p[4], p[5], p[12], p[13]]),
+                            None => continue,
+                        },
+                        _ => continue,
+                    });
                 }
-                if general {
-                    // M = R(rot) * skewX * scale.
-                    let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
-                    let det = m[0] * m[3] - m[1] * m[2];
-                    rot = if sx > 1e-6 { m[1].atan2(m[0]).to_degrees() } else { 0.0 };
-                    let sy = if sx > 1e-6 { det / sx } else { 0.0 };
-                    let sh = if sy.abs() > 1e-6 { (m[0] * m[2] + m[1] * m[3]) / sx / sy } else { 0.0 };
-                    scale = (sx, sy);
-                    skew = (sh.atan().to_degrees(), 0.0);
-                }
-                s.transform_rotate = rot;
-                s.transform_scale = scale;
-                s.transform_skew = skew;
-                s.transform_translate = moved.then_some((tx, ty));
+                s.set_transform(fns);
             }
             "z-index" => {
                 s.z_index = match first {
@@ -2969,6 +3101,12 @@ impl<'a> Applier<'a> {
             }
             "mask-composite" | "-webkit-mask-composite" => s.mask_exclude = matches!(id, "exclude" | "xor"),
             "clip-path" | "-webkit-clip-path" => s.clip_path = w.iter().find_map(|c| parse_clip_path(c, &lctx)).map(Arc::new),
+            n if n.starts_with("animation-") || n.starts_with("transition-") => {
+                let mut a = s.anim.as_deref().cloned().unwrap_or_default();
+                if a.set(n, v) {
+                    s.anim = (a != Default::default()).then(|| Arc::new(a));
+                }
+            }
             _ if svg_prop(name).is_some() => {
                 let prop = svg_prop(name).unwrap();
                 if matches!(id, "inherit" | "unset" | "currentcolor") && prop != "fill" && prop != "stroke" {
@@ -3482,7 +3620,7 @@ fn svg_prop(name: &str) -> Option<&'static str> {
     PROPS.iter().find(|p| **p == name).copied()
 }
 
-fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
+pub(crate) fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
     let side = |n: &str| -> usize {
         if n.contains("top") { 0 } else if n.contains("right") { 1 } else if n.contains("bottom") { 2 } else { 3 }
     };
@@ -3594,6 +3732,7 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
             s.transform_rotate = src.transform_rotate;
             s.transform_scale = src.transform_scale;
             s.transform_skew = src.transform_skew;
+            s.transform_fns = src.transform_fns.clone();
         }
         "background-clip" | "-webkit-background-clip" => s.background_clip = src.background_clip.clone(),
         "background-origin" | "-webkit-background-origin" => s.background_origin = src.background_origin.clone(),
@@ -3657,6 +3796,9 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "appearance" | "-webkit-appearance" | "-moz-appearance" => s.appearance_none = src.appearance_none,
         "user-select" | "-webkit-user-select" | "-moz-user-select" => s.user_select_none = src.user_select_none,
         "accent-color" => s.accent_color = src.accent_color,
+        "text-decoration-color" => s.text_decoration_color = src.text_decoration_color,
+        "background-position-x" | "background-position-y" => s.background_position = src.background_position.clone(),
+        n if n.starts_with("animation") || n.starts_with("transition") => s.anim = src.anim.clone(),
         _ => {}
     }
 }
@@ -3682,11 +3824,96 @@ pub struct StyleEngine<'a> {
     pub ctx: StyleContext,
     /// Scripting enabled: `<noscript>` is not rendered.
     pub scripting: bool,
+    /// What runs on elements: animations and transitions.
+    pub anims: crate::anim::Animator,
+}
+
+/// What the animator needs to know about the element being styled.
+struct Resolve<'e, 'a> {
+    engine: &'e StyleEngine<'a>,
+    parent: &'e ComputedStyle,
+    is_root: bool,
+    scope: Option<NodeId>,
+    host: NodeId,
+}
+
+impl crate::anim::Resolver for Resolve<'_, '_> {
+    fn keyframes(&self, name: &str) -> Option<crate::anim::Keyframes> {
+        let own = self.engine.doc.shadow_root(self.host);
+        let in_shadow = [self.scope, own].into_iter().flatten().filter_map(|r| self.engine.shadow.get(&r)).find_map(|c| c.keyframes.get(name));
+        in_shadow.or_else(|| self.engine.cascade.keyframes.get(name)).cloned()
+    }
+
+    fn apply(&self, base: &ComputedStyle, decls: &[Declaration]) -> (ComputedStyle, Vec<String>, Vec<(String, Vec<Cv>)>) {
+        let mut s = base.clone();
+        let mut custom = Vec::new();
+        let mut long = Vec::new();
+        for d in decls {
+            let value = if contains_var(&d.value) {
+                match substitute_vars(&d.value, &base.custom, 0) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                d.value.clone()
+            };
+            if d.name.starts_with("--") {
+                custom.push((d.name.clone(), value));
+            } else {
+                expand(&d.name, &value, &mut long);
+            }
+        }
+        let applier = Applier { parent: self.parent, ctx: &self.engine.ctx, is_root: self.is_root };
+        for (n, v) in &long {
+            if n == "font-size" {
+                applier.font_size(&mut s, v, self.parent.font_size, 1.0);
+            } else if n == "color" {
+                applier.apply(&mut s, n, v);
+            }
+        }
+        for (n, v) in &long {
+            if n != "font-size" && n != "color" {
+                applier.apply(&mut s, n, v);
+            }
+        }
+        for i in 0..4 {
+            if s.border_color[i].is_none() {
+                s.border_color[i] = Some(s.color);
+            }
+        }
+        (s, long.into_iter().map(|l| l.0).collect(), custom)
+    }
+
+    fn env(&self) -> (f32, f32, f32) {
+        (self.engine.ctx.viewport.0, self.engine.ctx.viewport.1, self.engine.ctx.root_font_size)
+    }
+}
+
+fn has_pseudo(s: &Styles, id: NodeId) -> bool {
+    s.before.contains_key(&id) || s.after.contains_key(&id) || s.marker.contains_key(&id) || s.placeholder.contains_key(&id)
+}
+
+fn is_flex_or_grid(d: Display) -> bool {
+    matches!(d, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+}
+
+/// How a parent's new style matters to its children.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ParentChange {
+    None,
+    /// Only for children that say `inherit`.
+    Own,
+    Inherited,
 }
 
 impl<'a> StyleEngine<'a> {
-    pub fn compute_all(&mut self) -> Styles {
-        self.compute_from(None)
+    /// Style everything. `old`: the styles shown before, if transitions may
+    /// start from them.
+    pub fn compute_all(&mut self, old: Option<&Styles>) -> Styles {
+        self.anims.begin_pass();
+        let s = self.compute_from(None, old);
+        self.anims.end_pass();
+        s
     }
 
     /// Restyle only what changed since `old`. `marks[node]` is
@@ -3694,10 +3921,96 @@ impl<'a> StyleEngine<'a> {
     /// or [`RESTYLE_SUBTREE`] (so may every descendant's). Elements left
     /// alone keep their old style unless their parent's style changed.
     pub fn compute_incremental(&mut self, old: &Styles, marks: &[u8]) -> Styles {
-        self.compute_from(Some((old, marks)))
+        self.anims.begin_pass();
+        let s = self.compute_from(Some((old, marks)), Some(old));
+        self.anims.end_pass();
+        s
     }
 
-    fn compute_from(&mut self, old: Option<(&Styles, &[u8])>) -> Styles {
+    /// Style an element or pseudo-element, with whatever runs on it.
+    #[allow(clippy::too_many_arguments)]
+    fn styled(
+        &mut self,
+        id: NodeId,
+        el: &ElementData,
+        parent: &ComputedStyle,
+        is_root: bool,
+        pseudo: Option<PseudoElement>,
+        cand: &mut Vec<usize>,
+        scope: Option<NodeId>,
+        prev: Option<&ComputedStyle>,
+    ) -> ComputedStyle {
+        let key = (id, match pseudo {
+            None => 0,
+            Some(PseudoElement::Before) => 1,
+            Some(PseudoElement::After) => 2,
+            // The others do not animate.
+            _ => return self.compute(id, el, parent, is_root, pseudo, cand, scope, &[]),
+        });
+        let over = self.anims.custom_overrides(key);
+        let base = self.compute(id, el, parent, is_root, pseudo, cand, scope, &over);
+        // The insides of inline SVG are drawn as one picture; moving parts
+        // would mean a new picture for every frame.
+        if base.display == Display::None || !self.anims.concerns(key, &base) || self.in_svg(id) {
+            return base;
+        }
+        let plain = if over.is_empty() { base.custom.clone() } else { self.compute(id, el, parent, is_root, pseudo, cand, scope, &[]).custom };
+        let mut anims = std::mem::take(&mut self.anims);
+        let r = Resolve { engine: self, parent, is_root, scope, host: id };
+        let mut s = anims.update(key, base, plain.clone(), prev, &r);
+        let now_over = anims.custom_overrides(key);
+        if now_over != over {
+            // An animation of custom properties began or ended.
+            let base = self.compute(id, el, parent, is_root, pseudo, cand, scope, &now_over);
+            s = anims.update(key, base, plain, None, &r);
+        }
+        self.anims = anims;
+        s
+    }
+
+    /// The styles of an animated element, its `::before` and its `::after`,
+    /// if nothing about them but the time has changed. None: they have to
+    /// be computed.
+    fn resample(&mut self, id: NodeId, prev: &Arc<ComputedStyle>, old: &Styles) -> Option<[Option<Arc<ComputedStyle>>; 3]> {
+        let mut out = [Some(prev), old.before.get(&id), old.after.get(&id)].map(|s| s.cloned());
+        for (k, slot) in out.iter_mut().enumerate() {
+            if !self.anims.has((id, k as u8)) {
+                continue;
+            }
+            let was = slot.clone()?;
+            let mut s = self.anims.resample((id, k as u8))?;
+            s.display = was.display;
+            // The font size of the root or of an element with an animated
+            // pseudo-element reaches further.
+            if s.font_size != was.font_size && (k == 0 && (has_pseudo(old, id) || Some(id) == self.doc.html_element())) {
+                return None;
+            }
+            if s != *was {
+                *slot = Some(Arc::new(s));
+            }
+        }
+        // Pseudo-elements inherit from the element.
+        let own = out[0].as_ref()?;
+        if !Arc::ptr_eq(own, prev) && has_pseudo(old, id) && ComputedStyle::inherit_from(prev) != ComputedStyle::inherit_from(own) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Below an `<svg>` element (which itself is an ordinary box).
+    fn in_svg(&self, id: NodeId) -> bool {
+        let mut n = self.doc.node(id).parent;
+        while let Some(p) = n {
+            match self.doc.tag_name(p) {
+                Some("svg") => return true,
+                Some("foreignobject") => return false,
+                _ => n = self.doc.node(p).parent,
+            }
+        }
+        false
+    }
+
+    fn compute_from(&mut self, old: Option<(&Styles, &[u8])>, shown: Option<&Styles>) -> Styles {
         let mut styles = Styles {
             nodes: vec![None; self.doc.nodes.len()],
             before: HashMap::new(),
@@ -3710,10 +4023,11 @@ impl<'a> StyleEngine<'a> {
         let root_parent = ComputedStyle::default();
         let mut cand = Vec::new();
         // Iterative DFS: (node, parent style, parent's style changed, inside a dirty subtree).
-        let mut stack: Vec<(NodeId, Arc<ComputedStyle>, bool, bool, Option<NodeId>)> = Vec::new();
+        let mut stack: Vec<(NodeId, Arc<ComputedStyle>, ParentChange, bool, Option<NodeId>)> = Vec::new();
+        let has_inherit = self.cascade.has_inherit || self.shadow.values().any(|c| c.has_inherit);
         let html = self.doc.html_element();
         if let Some(html) = html {
-            stack.push((html, Arc::new(root_parent), false, false, None));
+            stack.push((html, Arc::new(root_parent), ParentChange::None, false, None));
         }
         let mut kids: Vec<(NodeId, Option<NodeId>)> = Vec::new();
         while let Some((id, parent_style, parent_changed, in_subtree, scope)) = stack.pop() {
@@ -3723,15 +4037,42 @@ impl<'a> StyleEngine<'a> {
             let subtree = in_subtree || mark == RESTYLE_SUBTREE;
             let prev = old.and_then(|(o, _)| o.nodes.get(id.idx()).cloned().flatten());
             if let (Some(prev), Some((o, _))) = (&prev, old) {
-                if !subtree && mark == 0 && !parent_changed {
+                let parent_matters = match parent_changed {
+                    ParentChange::None => false,
+                    ParentChange::Own => has_inherit || el.attr("style").is_some_and(|s| s.contains("inherit")),
+                    ParentChange::Inherited => true,
+                };
+                // What runs on the element or its pseudo-elements only has
+                // to be sampled again, if that is all.
+                let still = !subtree && mark == 0 && !parent_matters;
+                let sampled = if still && self.anims.has_node(id) { self.resample(id, prev, o) } else { None };
+                if still && (sampled.is_some() || !self.anims.has_node(id)) {
+                    let (now, change) = match sampled {
+                        None => {
+                            if let Some(p) = o.before.get(&id) {
+                                styles.before.insert(id, p.clone());
+                            }
+                            if let Some(p) = o.after.get(&id) {
+                                styles.after.insert(id, p.clone());
+                            }
+                            (prev.clone(), ParentChange::None)
+                        }
+                        Some([own, before, after]) => {
+                            styles.before.extend(before.map(|s| (id, s)));
+                            styles.after.extend(after.map(|s| (id, s)));
+                            let own = own.unwrap_or_else(|| prev.clone());
+                            let change = if Arc::ptr_eq(&own, prev) {
+                                ParentChange::None
+                            } else if ComputedStyle::inherit_from(prev) == ComputedStyle::inherit_from(&own) {
+                                ParentChange::Own
+                            } else {
+                                ParentChange::Inherited
+                            };
+                            (own, change)
+                        }
+                    };
                     if is_root {
                         self.ctx.root_font_size = prev.font_size;
-                    }
-                    if let Some(p) = o.before.get(&id) {
-                        styles.before.insert(id, p.clone());
-                    }
-                    if let Some(p) = o.after.get(&id) {
-                        styles.after.insert(id, p.clone());
                     }
                     if let Some(p) = o.marker.get(&id) {
                         styles.marker.insert(id, p.clone());
@@ -3745,22 +4086,27 @@ impl<'a> StyleEngine<'a> {
                     if let Some(p) = o.backdrop.get(&id) {
                         styles.backdrop.insert(id, p.clone());
                     }
-                    styles.nodes[id.idx()] = Some(prev.clone());
+                    styles.nodes[id.idx()] = Some(now.clone());
                     self.flat_element_children(id, scope, &mut kids);
                     for &(c, sc) in kids.iter().rev() {
-                        stack.push((c, prev.clone(), false, false, sc));
+                        stack.push((c, now.clone(), change, false, sc));
                     }
                     continue;
                 }
             }
-            let mut style = self.compute(id, el, &parent_style, is_root, None, &mut cand, scope);
+            let was = shown.and_then(|o| o.nodes.get(id.idx()).cloned().flatten());
+            let mut style = self.styled(id, el, &parent_style, is_root, None, &mut cand, scope, was.as_deref());
+            if is_flex_or_grid(parent_style.display) {
+                // Flex and grid items are block-level.
+                style.display = style.display.blockify();
+            }
             if self.scripting && el.name == "noscript" {
                 style.display = Display::None;
             }
             if is_root {
                 if prev.as_ref().map_or(false, |p| p.font_size != style.font_size) {
                     // `rem` changed: everything below is stale.
-                    return self.compute_from(None);
+                    return self.compute_from(None, shown);
                 }
                 self.ctx.root_font_size = style.font_size;
             }
@@ -3768,11 +4114,23 @@ impl<'a> StyleEngine<'a> {
                 continue;
             }
             let (style, changed) = match prev {
-                Some(p) if *p == style => (p, false),
-                _ => (Arc::new(style), true),
+                Some(p) if *p == style => (p, ParentChange::None),
+                Some(p) => {
+                    let same = is_flex_or_grid(p.display) == is_flex_or_grid(style.display) && ComputedStyle::inherit_from(&p) == ComputedStyle::inherit_from(&style);
+                    (Arc::new(style), if same { ParentChange::Own } else { ParentChange::Inherited })
+                }
+                _ => (Arc::new(style), ParentChange::Inherited),
             };
             for pe in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
-                let ps = self.compute(id, el, &style, false, Some(pe), &mut cand, scope);
+                let was = shown.and_then(|o| match pe {
+                    PseudoElement::Before => o.before.get(&id),
+                    PseudoElement::After => o.after.get(&id),
+                    _ => None,
+                });
+                let mut ps = self.styled(id, el, &style, false, Some(pe), &mut cand, scope, was.map(|a| &**a));
+                if is_flex_or_grid(style.display) && !ps.is_out_of_flow() && pe != PseudoElement::Marker {
+                    ps.display = ps.display.blockify();
+                }
                 if pe == PseudoElement::Marker {
                     if ps.content.is_some() {
                         styles.marker.insert(id, Arc::new(ps));
@@ -3780,24 +4138,26 @@ impl<'a> StyleEngine<'a> {
                     continue;
                 }
                 if ps.content.as_ref().map_or(false, |c| !c.is_empty()) && ps.display != Display::None {
+                    // Keep what did not change, so that it can be told apart.
+                    let kept = old.and_then(|(o, _)| if pe == PseudoElement::Before { o.before.get(&id) } else { o.after.get(&id) }).filter(|o| ***o == ps).cloned();
                     let map = if pe == PseudoElement::Before { &mut styles.before } else { &mut styles.after };
-                    map.insert(id, Arc::new(ps));
+                    map.insert(id, kept.unwrap_or_else(|| Arc::new(ps)));
                 }
             }
             if !self.state.modal.is_empty() || !self.state.popover_open.is_empty() {
                 if self.state.modal.contains(&id) || self.state.popover_open.contains(&id) {
-                    let ps = self.compute(id, el, &style, false, Some(PseudoElement::Backdrop), &mut cand, scope);
+                    let ps = self.compute(id, el, &style, false, Some(PseudoElement::Backdrop), &mut cand, scope, &[]);
                     if ps.display != Display::None {
                         styles.backdrop.insert(id, Arc::new(ps));
                     }
                 }
             }
             if matches!(el.name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some() {
-                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Placeholder), &mut cand, scope);
+                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Placeholder), &mut cand, scope, &[]);
                 styles.placeholder.insert(id, Arc::new(ps));
             }
             if self.cascade.has_selection_rules {
-                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Selection), &mut cand, scope);
+                let ps = self.compute(id, el, &style, false, Some(PseudoElement::Selection), &mut cand, scope, &[]);
                 if !ps.background_color.is_transparent() || ps.color != style.color {
                     let fg = (ps.color != style.color).then_some(ps.color);
                     styles.selection.insert(id, (ps.background_color, fg));
@@ -3845,6 +4205,8 @@ impl<'a> StyleEngine<'a> {
         pseudo: Option<PseudoElement>,
         cand: &mut Vec<usize>,
         scope: Option<NodeId>,
+        // Values that animations give custom properties.
+        over: &[(String, Vec<Cv>)],
     ) -> ComputedStyle {
         // Cascade ranks: 0 UA, 1 presentational hints, 2 shadow rules
         // reaching out (:host, ::slotted), 3 author, 4 inline; important:
@@ -3999,8 +4361,12 @@ impl<'a> StyleEngine<'a> {
                 };
             }
         }
+        for (n, v) in over {
+            custom.get_or_insert_with(|| (*parent.custom).clone()).insert(n.clone(), v.clone());
+        }
         if let Some(map) = custom {
-            s.custom = Arc::new(map);
+            // The same as the parent's is shared with it.
+            s.custom = if map == *parent.custom { parent.custom.clone() } else { Arc::new(map) };
         }
 
         // Collect longhands in cascade order (later wins).
@@ -4020,9 +4386,10 @@ impl<'a> StyleEngine<'a> {
                     std::borrow::Cow::Borrowed(&d.value)
                 };
                 expanded.clear();
-                let name = d.name.strip_prefix("-webkit-").filter(|n| {
+                let moving = |n: &&str| n.starts_with("animation") || n.starts_with("transition");
+                let name = d.name.strip_prefix("-moz-").filter(moving).or_else(|| d.name.strip_prefix("-webkit-").filter(moving)).or_else(|| d.name.strip_prefix("-webkit-").filter(|n| {
                     matches!(*n, "flex" | "flex-direction" | "flex-wrap" | "flex-grow" | "flex-shrink" | "flex-basis" | "justify-content" | "align-items" | "align-self" | "box-sizing" | "border-radius")
-                }).unwrap_or(&d.name);
+                })).unwrap_or(&d.name);
                 expand(name, &value, &mut expanded);
                 longhands.append(&mut expanded);
             }
@@ -4064,17 +4431,7 @@ impl<'a> StyleEngine<'a> {
         }
 
         // Fix-ups.
-        // The individual transform properties apply outside `transform`.
-        s.translate = match (s.translate_prop, s.transform_translate) {
-            (None, None) => None,
-            (Some(a), None) => Some(a),
-            (a, Some((x, y))) => {
-                let (sn, cs) = s.rotate_prop.to_radians().sin_cos();
-                let mix = |k0: f32, k1: f32, o: Len| Len { px: o.px + k0 * x.px + k1 * y.px, pct: o.pct + k0 * x.pct + k1 * y.pct };
-                let o = a.unwrap_or((Len::ZERO, Len::ZERO));
-                Some((mix(cs * s.scale_prop.0, -sn * s.scale_prop.1, o.0), mix(sn * s.scale_prop.0, cs * s.scale_prop.1, o.1)))
-            }
-        };
+        s.finish_transform();
         s.mask_ring = s.mask_exclude && s.masked && s.mask_clip.len() >= 2 && s.mask_clip[0] != s.mask_clip[1];
         for i in 0..4 {
             if s.border_color[i].is_none() {
@@ -4192,8 +4549,8 @@ mod tests {
         let cascade = Cascade::new(&refs, &env);
         let state = ElementState::default();
         let shadow = HashMap::new();
-        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, shadow: &shadow, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) }, scripting: false };
-        let styles = eng.compute_all();
+        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, shadow: &shadow, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) }, scripting: false, anims: Default::default() };
+        let styles = eng.compute_all(None);
         let n = doc.find_element(tag).unwrap();
         styles.get(n).unwrap().clone()
     }

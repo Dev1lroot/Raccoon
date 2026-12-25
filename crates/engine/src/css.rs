@@ -440,6 +440,7 @@ pub struct Stylesheet {
     pub font_faces: Vec<FontFaceRule>,
     /// `@property` rules.
     pub properties: Vec<PropertyRule>,
+    pub keyframes: Vec<KeyframesRule>,
 }
 
 impl Stylesheet {
@@ -456,6 +457,46 @@ impl Stylesheet {
         });
         i as u32
     }
+}
+
+/// An `@keyframes` rule.
+#[derive(Debug, Clone)]
+pub struct KeyframesRule {
+    pub name: String,
+    pub media: Vec<MediaQueryList>,
+    /// (offset 0 to 1, declarations), by offset.
+    pub frames: crate::anim::Keyframes,
+}
+
+fn parse_keyframes(prelude: &[Cv], block: &[Cv], media: &[MediaQueryList]) -> Option<KeyframesRule> {
+    let name = prelude.iter().find_map(|c| match c {
+        Cv::T(Token::Str(s)) => Some(s.clone()),
+        c => c.ident().map(str::to_owned),
+    })?;
+    let mut frames: Vec<(f32, Vec<Declaration>)> = Vec::new();
+    let mut at: Vec<f32> = Vec::new();
+    for c in block {
+        match c {
+            Cv::T(Token::Percentage(p)) if (0.0..=100.0).contains(p) => at.push(p / 100.0),
+            Cv::Block('{', b) => {
+                // `!important` declarations do not count in keyframes.
+                let decls: Vec<Declaration> = parse_declarations(b).into_iter().filter(|d| !d.important).collect();
+                for o in at.drain(..) {
+                    match frames.iter_mut().find(|f| f.0 == o) {
+                        Some(f) => f.1.extend(decls.iter().cloned()),
+                        None => frames.push((o, decls.clone())),
+                    }
+                }
+            }
+            c => match c.ident().map(str::to_ascii_lowercase).as_deref() {
+                Some("from") => at.push(0.0),
+                Some("to") => at.push(1.0),
+                _ => {}
+            },
+        }
+    }
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(KeyframesRule { name, media: media.to_vec(), frames: std::sync::Arc::new(frames) })
 }
 
 /// An `@property` rule: a custom property with a starting value.
@@ -725,6 +766,11 @@ fn at_rule(name: &str, prelude: &[Cv], block: Option<&[Cv]>, at: &Scope, sheet: 
                     inherits: get("inherits").map_or(false, |v| v.iter().any(|c| c.ident() == Some("true"))),
                     initial: get("initial-value").cloned(),
                 });
+            }
+        }
+        "keyframes" | "-webkit-keyframes" | "-moz-keyframes" => {
+            if let Some(k) = block.and_then(|b| parse_keyframes(prelude, b, media)) {
+                sheet.keyframes.push(k);
             }
         }
         "font-face" => {

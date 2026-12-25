@@ -83,8 +83,18 @@ pub struct Page {
     viewport: (f32, f32),
     pub content_height: f32,
     dirty: bool,
+    /// Something besides styles changed since the last layout, so the
+    /// boxes must be built anew.
+    boxes_dirty: bool,
     /// Every element must be restyled at the next layout.
     full_style: bool,
+    anims: crate::anim::Animator,
+    started: std::time::Instant,
+    /// The page's clock set by hand (tests).
+    clock: Option<f64>,
+    /// An animated box outside the viewport changed: the display list is
+    /// out of date there. Holds the scroll position it is right for.
+    stale_at: Option<f32>,
     /// Per-node restyle marks (`style::RESTYLE_*`) since the last layout.
     style_marks: Vec<u8>,
     /// Inline `<svg>` elements as `data:` image URLs.
@@ -107,6 +117,158 @@ fn resolve(base: &Url, href: &str) -> Option<Url> {
         return None;
     }
     base.join(href).ok()
+}
+
+/// Make the relative URLs of a `style` attribute absolute.
+fn absolutize_style(s: &mut Arc<style::ComputedStyle>, base: &Url) {
+    let relative = |u: &String| Url::parse(u).is_err();
+    let needs = s.background_image.iter().any(|b| matches!(b, BackgroundImage::Url(u) if relative(u))) || s.list_style_image.as_ref().map_or(false, relative);
+    if !needs {
+        return;
+    }
+    let m = Arc::make_mut(s);
+    let urls = m.background_image.iter_mut().filter_map(|b| if let BackgroundImage::Url(u) = b { Some(u) } else { None });
+    for u in urls.chain(m.list_style_image.as_mut()) {
+        if relative(u) {
+            if let Some(a) = resolve(base, u) {
+                *u = a.to_string();
+            }
+        }
+    }
+}
+
+type Style = Arc<style::ComputedStyle>;
+
+/// New styles for existing boxes. A box is recognised by the style it has,
+/// which it shares with the style table.
+#[derive(Default)]
+struct Patch {
+    /// By the address of the old style: (old, new, found in the tree).
+    map: HashMap<usize, (Style, Style, bool)>,
+    /// Something changed position.
+    moved: bool,
+    /// Something changed within the viewport.
+    visible: bool,
+}
+
+impl Patch {
+    fn add(&mut self, old: Style, new: Style) {
+        self.map.insert(Arc::as_ptr(&old) as usize, (old, new, false));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Some box was not found.
+    fn unseen(&self) -> bool {
+        self.map.values().any(|m| !m.2)
+    }
+
+    fn apply(&mut self, root: &mut LayoutBox, port: Rect) {
+        self.walk(root, port, false, None);
+    }
+
+    fn swap(&mut self, s: &mut Style) -> bool {
+        match self.map.get_mut(&(Arc::as_ptr(s) as usize)) {
+            Some(m) => {
+                m.2 = true;
+                *s = m.1.clone();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Note whether the changed box `b` is in view.
+    fn look(&mut self, b: &LayoutBox, port: Rect, fixed: bool) {
+        if !self.visible {
+            let mut r = visual_bounds(b);
+            if fixed {
+                r.y += port.y;
+            }
+            self.visible = r.x < port.x + port.w && r.right() > port.x && r.y < port.y + port.h && r.bottom() > port.y;
+        }
+    }
+
+    /// `above`: the old and new style of the nearest changed ancestor.
+    fn walk(&mut self, b: &mut LayoutBox, port: Rect, fixed: bool, above: Option<(&Style, &Style)>) {
+        let fixed = fixed || b.fixed;
+        let old = b.style.clone();
+        let hit = self.swap(&mut b.style);
+        let new = b.style.clone();
+        let pair = if hit { Some((&old, &new)) } else { above };
+        // Styles made from an ancestor's follow its inherited properties.
+        let follow = |s: &mut Style| {
+            if let Some((o, n)) = pair {
+                let mut t = (**s).clone();
+                t.follow_paint(o, n);
+                if t != **s {
+                    *s = Arc::new(t);
+                }
+            }
+        };
+        if hit {
+            self.look(b, port, fixed);
+            if old.translate != new.translate {
+                let bb = b.border_box();
+                let at = |s: &Style| s.translate.map_or((0.0, 0.0), |(x, y)| (x.resolve(bb.w), y.resolve(bb.h)));
+                let (p, q) = (at(&old), at(&new));
+                b.translate(q.0 - p.0, q.1 - p.1);
+                self.moved = true;
+                self.look(b, port, fixed);
+            }
+        } else if b.node.is_none() {
+            follow(&mut b.style);
+        }
+        let mut in_lines = false;
+        if let Some(ifc) = &mut b.ifc {
+            for s in ifc.spans.iter_mut().map(|s| &mut s.style).chain(ifc.text_styles.iter_mut().map(|t| &mut t.style)) {
+                if self.swap(s) {
+                    in_lines = true;
+                } else {
+                    follow(s);
+                }
+            }
+        }
+        if in_lines {
+            self.look(b, port, fixed);
+        }
+        for c in &mut b.children {
+            self.walk(c, port, fixed, pair);
+        }
+    }
+}
+
+/// Everything a box and its descendants may paint, roughly.
+fn visual_bounds(b: &LayoutBox) -> Rect {
+    fn walk(b: &LayoutBox, r: &mut Rect) {
+        let s = &b.style;
+        let mut m = s.box_shadow.iter().map(|s| s.x.abs().max(s.y.abs()) + s.blur + s.spread.max(0.0)).fold(8.0, f32::max);
+        if let Some(f) = &s.filter {
+            m += f.iter().map(|f| match f {
+                style::Filter::Blur(r) => r * 3.0,
+                style::Filter::DropShadow(_, x, y, r) => x.abs().max(y.abs()) + r * 3.0,
+                _ => 0.0,
+            }).sum::<f32>();
+        }
+        let mut own = b.border_box();
+        if b.style.overflow == style::Overflow::Visible {
+            for c in &b.children {
+                walk(c, &mut own);
+            }
+        }
+        // Turned or enlarged about any origin.
+        let k = s.scale().map_or(1.0, |(x, y)| x.abs().max(y.abs()));
+        if k > 1.0 || s.rotation() != 0.0 || s.transform_skew != (0.0, 0.0) {
+            m += own.w.max(own.h) * k.max(1.0);
+        }
+        *r = r.union(&Rect::new(own.x - m, own.y - m, own.w + 2.0 * m, own.h + 2.0 * m));
+    }
+    let bb = b.border_box();
+    let mut r = Rect::new(bb.x, bb.y, 0.0, 0.0);
+    walk(b, &mut r);
+    r
 }
 
 /// Rewrite relative `url()` references in a stylesheet to absolute URLs.
@@ -136,6 +298,13 @@ fn absolutize(sheet: &mut Stylesheet, base: &Url) {
     for r in &mut sheet.rules {
         for d in &mut r.declarations {
             walk(&mut d.value, base);
+        }
+    }
+    for k in &mut sheet.keyframes {
+        for (_, decls) in Arc::make_mut(&mut k.frames) {
+            for d in decls {
+                walk(&mut d.value, base);
+            }
         }
     }
     for f in &mut sheet.font_faces {
@@ -265,6 +434,11 @@ impl Page {
             content_height: 0.0,
             dirty: true,
             full_style: true,
+            boxes_dirty: true,
+            anims: Default::default(),
+            started: std::time::Instant::now(),
+            clock: None,
+            stale_at: None,
             style_marks: Vec::new(),
             svg_urls: HashMap::new(),
             captions: HashMap::new(),
@@ -623,6 +797,7 @@ impl Page {
 
     /// Run style, box construction and layout for a viewport.
     pub fn layout(&mut self, fonts: &mut FontContext, width: f32, height: f32) {
+        self.update_clock();
         let vp = (width.max(1.0), height.max(1.0));
         if !self.dirty && self.viewport == vp && self.root.is_some() {
             return;
@@ -662,15 +837,17 @@ impl Page {
             state: &self.state,
             ctx: StyleContext { root_font_size: 16.0, viewport: vp },
             scripting: self.scripting,
+            anims: std::mem::take(&mut self.anims),
         };
         let t_style = std::time::Instant::now();
         let full = regen || vp_changed || self.full_style || self.styles.is_none() || shadow_changed;
         let mut styles = match (&self.styles, full) {
             (Some(old), false) => engine.compute_incremental(old, &self.style_marks),
-            _ => engine.compute_all(),
+            // New rules (a stylesheet arrived) apply at once.
+            _ => engine.compute_all(if regen { None } else { self.styles.as_ref() }),
         };
         if !full && std::env::var_os("RACCOON_STYLE_VERIFY").is_some() {
-            let all = engine.compute_all();
+            let all = engine.compute_all(None);
             let mut bad = 0;
             for (i, (a, b)) in all.nodes.iter().zip(styles.nodes.iter()).enumerate() {
                 let same = match (a, b) {
@@ -698,38 +875,21 @@ impl Page {
                 eprintln!("raccoon[style-verify] {bad} mismatches");
             }
         }
+        self.anims = std::mem::take(&mut engine.anims);
         self.full_style = false;
         self.style_marks.clear();
         let d_style = t_style.elapsed();
         // Make style-attribute URLs absolute.
-        let base = self.base.clone();
-        let fix = |s: &mut Arc<style::ComputedStyle>| {
-            let needs = s.background_image.iter().any(|b| matches!(b, BackgroundImage::Url(u) if Url::parse(u).is_err()))
-                || s.list_style_image.as_ref().map_or(false, |u| Url::parse(u).is_err());
-            if needs {
-                let m = Arc::make_mut(s);
-                for bg in &mut m.background_image {
-                    if let BackgroundImage::Url(u) = bg {
-                        if Url::parse(u).is_err() {
-                            if let Some(a) = resolve(&base, u) {
-                                *u = a.to_string();
-                            }
-                        }
-                    }
-                }
-                if let Some(u) = &mut m.list_style_image {
-                    if let Some(a) = resolve(&base, u) {
-                        *u = a.to_string();
-                    }
-                }
-            }
-        };
-        for s in styles.nodes.iter_mut().flatten() {
-            fix(s);
+        for s in styles.nodes.iter_mut().flatten().chain(styles.before.values_mut()).chain(styles.after.values_mut()) {
+            absolutize_style(s, &self.base);
         }
-        for s in styles.before.values_mut().chain(styles.after.values_mut()) {
-            fix(s);
+        if !full && !vp_changed && !self.boxes_dirty && self.patch_styles(&mut styles) {
+            self.styles = Some(styles);
+            self.dirty = false;
+            return;
         }
+        self.boxes_dirty = false;
+        self.stale_at = None;
 
         self.svg_urls = inline_svgs(&self.doc, &styles);
         self.update_font_wants(&styles, &env);
@@ -767,6 +927,190 @@ impl Page {
         self.display_list = None;
         self.geometry = None;
         self.dirty = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Animations
+    // ------------------------------------------------------------------
+
+    fn update_clock(&mut self) {
+        let now = self.clock.unwrap_or_else(|| self.started.elapsed().as_secs_f64() * 1000.0);
+        self.anims.set_now(now);
+    }
+
+    /// Run on a clock set by hand from now on (tests).
+    pub fn set_time(&mut self, ms: f64) {
+        self.clock = Some(ms);
+    }
+
+    /// Milliseconds from now until something animated can look different.
+    pub fn next_animation(&self) -> Option<f64> {
+        let now = self.clock.unwrap_or_else(|| self.started.elapsed().as_secs_f64() * 1000.0);
+        self.anims.next().map(|t| (t - now).max(0.0))
+    }
+
+    /// Bring what is animated up to date. Boxes whose looks alone change
+    /// are updated in place, the rest is left to the next layout. Does
+    /// nothing while a layout is due (which samples animations itself).
+    pub fn animate(&mut self, scroll_y: f32) {
+        self.update_clock();
+        if let Some(y) = self.stale_at {
+            if (y - scroll_y).abs() > 1.0 {
+                self.stale_at = None;
+                self.display_list = None;
+            }
+        }
+        if self.anims.is_empty() {
+            return;
+        }
+        let changed = self.anims.tick();
+        if self.dirty || changed.is_empty() {
+            return;
+        }
+        if changed.iter().any(|c| c.style.is_none()) {
+            if std::env::var_os("RACCOON_LAYOUT_LOG").is_some() {
+                let what: Vec<String> = changed.iter().filter(|c| c.style.is_none()).map(|c| self.describe(c.key)).collect();
+                eprintln!("raccoon[anim] restyle for {}", what.join(", "));
+            }
+            // The rest is only sampled anew.
+            for c in changed.iter().filter(|c| c.cascade) {
+                self.mark(c.key.0, style::RESTYLE_SELF);
+            }
+            self.dirty = true;
+            return;
+        }
+        let (Some(styles), Some(root)) = (self.styles.as_mut(), self.root.as_mut()) else { return };
+        let mut patch = Patch::default();
+        for c in changed {
+            let slot = match c.key.1 {
+                0 => styles.nodes.get_mut(c.key.0.idx()).and_then(|s| s.as_mut()),
+                1 => styles.before.get_mut(&c.key.0),
+                _ => styles.after.get_mut(&c.key.0),
+            };
+            let (Some(slot), Some(mut new)) = (slot, c.style) else { continue };
+            // Decided by the parent, not the cascade.
+            new.display = slot.display;
+            let mut new = Arc::new(new);
+            absolutize_style(&mut new, &self.base);
+            patch.add(std::mem::replace(slot, new.clone()), new);
+        }
+        let port = Rect::new(0.0, scroll_y, self.viewport.0, self.viewport.1);
+        patch.apply(root, port);
+        if patch.unseen() {
+            // Not a box of its own (or a changed copy): build again.
+            if std::env::var_os("RACCOON_LAYOUT_LOG").is_some() {
+                eprintln!("raccoon[anim] {} changed styles have no box", patch.map.values().filter(|m| !m.2).count());
+            }
+            self.boxes_dirty = true;
+            self.dirty = true;
+            return;
+        }
+        if patch.moved {
+            self.geometry = None;
+        }
+        if patch.visible {
+            self.display_list = None;
+        } else if self.display_list.is_some() {
+            self.stale_at.get_or_insert(scroll_y);
+        }
+    }
+
+    /// An element for the log: tag, id, classes and what runs on it.
+    fn describe(&self, key: crate::anim::Key) -> String {
+        let Some(e) = self.doc.element(key.0) else { return "?".into() };
+        format!("<{} id={:?} class={:?}>{} [{}]", e.name, e.id, e.classes, ["", "::before", "::after"][key.1 as usize], self.anims.describe(key))
+    }
+
+    /// Put new styles that differ from the present ones only in how boxes
+    /// are painted into the box tree. False if a layout is needed.
+    fn patch_styles(&mut self, new: &mut Styles) -> bool {
+        let (Some(old), Some(root)) = (self.styles.as_ref(), self.root.as_mut()) else { return false };
+        if old.nodes.len() != new.nodes.len() || old.before.len() != new.before.len() || old.after.len() != new.after.len() || old.selection != new.selection {
+            return false;
+        }
+        if old.marker != new.marker || old.placeholder != new.placeholder || old.backdrop != new.backdrop {
+            return false;
+        }
+        let mut patch = Patch::default();
+        let mut add = |a: &Arc<style::ComputedStyle>, b: &Arc<style::ComputedStyle>| {
+            if Arc::ptr_eq(a, b) {
+                return true;
+            }
+            if **a != **b {
+                let mut t = (**a).clone();
+                t.copy_paint(b);
+                if t != **b {
+                    return false;
+                }
+            }
+            patch.add(a.clone(), b.clone());
+            true
+        };
+        for (i, pair) in old.nodes.iter().zip(&new.nodes).enumerate() {
+            match pair {
+                (Some(a), Some(b)) => {
+                    if !add(a, b) {
+                        return false;
+                    }
+                    // Inline SVG is drawn with the colours of its styles.
+                    if !Arc::ptr_eq(a, b) && a.color != b.color && self.svg_urls.contains_key(&NodeId(i as u32)) {
+                        return false;
+                    }
+                }
+                (None, None) => {}
+                _ => return false,
+            }
+        }
+        for (a, b) in [(&old.before, &new.before), (&old.after, &new.after)] {
+            for (k, v) in b {
+                match a.get(k) {
+                    Some(o) if add(o, v) => {}
+                    _ => return false,
+                }
+            }
+        }
+        if patch.is_empty() {
+            return true;
+        }
+        patch.apply(root, Rect::new(0.0, 0.0, f32::MAX, f32::MAX));
+        if patch.unseen() {
+            return false;
+        }
+        if patch.moved {
+            self.geometry = None;
+        }
+        self.display_list = None;
+        self.stale_at = None;
+        true
+    }
+
+    /// `element.animate()`: start an animation of `node` and return its
+    /// number. `keyframes`: the body of a `@keyframes` rule.
+    pub fn start_animation(&mut self, node: NodeId, pseudo: u8, keyframes: &str, timing: crate::anim::Timing) -> u32 {
+        self.update_clock();
+        let id = self.anims.start((node, pseudo), keyframes, timing);
+        self.mark(node, style::RESTYLE_SELF);
+        self.dirty = true;
+        id
+    }
+
+    /// See [`crate::anim::Animator::control`].
+    pub fn control_animation(&mut self, id: u32, op: &str, value: f32) {
+        self.update_clock();
+        if let Some(n) = self.anims.control(id, op, value) {
+            self.mark(n, style::RESTYLE_SELF);
+            self.dirty = true;
+        }
+    }
+
+    pub fn animation_time(&mut self, id: u32) -> Option<f32> {
+        self.update_clock();
+        self.anims.current_time(id)
+    }
+
+    /// `animationstart`, `transitionend` and so on since the last call.
+    pub fn take_animation_events(&mut self) -> Vec<crate::anim::AnimEvent> {
+        self.anims.take_events()
     }
 
     // ------------------------------------------------------------------
@@ -838,6 +1182,7 @@ impl Page {
 
     /// Something changed that needs a new layout but no restyle.
     pub fn layout_changed(&mut self) {
+        self.boxes_dirty = true;
         self.dirty = true;
         self.display_list = None;
         self.geometry = None;
@@ -877,7 +1222,12 @@ impl Page {
 
     /// An attribute of `n` changed.
     pub fn note_attr(&mut self, n: NodeId, name: &str) {
-        self.layout_changed();
+        // Classes and inline styles reach boxes only through the styles.
+        if matches!(name, "class" | "style") {
+            self.dirty = true;
+        } else {
+            self.layout_changed();
+        }
         // Only `n` itself can match differently on its inline style; other
         // attributes can be in any compound of a selector.
         let kind = if name == "style" { style::RESTYLE_SELF } else { style::RESTYLE_SUBTREE };
@@ -1258,7 +1608,7 @@ impl Page {
             for &n in old.iter().filter(|n| !chain.contains(n)).chain(chain.iter().filter(|n| !old.contains(n))) {
                 self.mark(n, style::RESTYLE_SUBTREE);
             }
-            self.layout_changed();
+            self.dirty = true;
         }
         self.state.hover = chain;
         needs

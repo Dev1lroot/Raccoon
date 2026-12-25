@@ -777,6 +777,9 @@ struct Content {
     last_frame: Instant,
     /// How long the last animation frame's callbacks ran.
     frame_cost: Duration,
+    /// The last look at CSS animations, and what a frame of them costs.
+    last_anim: Instant,
+    anim_cost: Duration,
     refresh: Option<(Instant, Url)>,
     hover_node: Option<NodeId>,
     hover_link: Option<Url>,
@@ -860,6 +863,8 @@ impl Content {
             load_fired: false,
             last_frame: now,
             frame_cost: Duration::ZERO,
+            last_anim: now,
+            anim_cost: Duration::ZERO,
             refresh: None,
             hover_node: None,
             hover_link: None,
@@ -1100,6 +1105,11 @@ impl Content {
         }
         if let Some((t, _)) = &self.refresh {
             at(*t);
+        }
+        if self.visible && self.styles_ready {
+            if let Some(ms) = self.doc.as_ref().and_then(|d| d.borrow().page.next_animation()) {
+                at((self.last_anim + self.anim_interval()).max(Instant::now() + Duration::from_secs_f64(ms.min(1e6) / 1000.0)));
+            }
         }
         if self.pending_move.is_some() {
             at(self.last_move + Duration::from_millis(30));
@@ -1853,6 +1863,32 @@ impl Content {
         self.settings.render.frame_interval().max(self.frame_cost * 3 / 2)
     }
 
+    /// Time between frames of CSS animations: half of the thread's time at
+    /// most goes into them.
+    fn anim_interval(&self) -> Duration {
+        self.settings.render.frame_interval().max(self.anim_cost * 2)
+    }
+
+    /// Advance CSS animations and transitions, and tell the page about it.
+    fn run_animations(&mut self) {
+        let Some(doc) = self.doc.clone() else { return };
+        let events = {
+            let mut d = doc.borrow_mut();
+            d.page.animate(self.scroll_y);
+            d.page.take_animation_events()
+        };
+        if events.is_empty() || self.js.is_none() || self.is_frozen() {
+            return;
+        }
+        self.call_js(move |ctx| {
+            let f: Function = hook(&ctx, "hookAnimation")?;
+            for e in events {
+                f.call::<_, ()>((e.key.0 .0, e.key.1, e.kind, e.name, e.elapsed, e.id.unwrap_or(0)))?;
+            }
+            Ok(())
+        });
+    }
+
     fn tick(&mut self) {
         if self.doc.is_none() {
             return;
@@ -1923,6 +1959,12 @@ impl Content {
         } else if self.js.is_none() && !self.dcl_fired {
             self.dcl_fired = true;
         }
+        let anim_frame = self.visible && self.styles_ready && self.last_anim.elapsed() >= self.anim_interval();
+        let anim_start = Instant::now();
+        if anim_frame {
+            self.last_anim = anim_start;
+            self.run_animations();
+        }
         self.check_load_complete();
         self.flush_out();
         if self.doc.as_ref().map_or(false, |d| {
@@ -1933,6 +1975,10 @@ impl Content {
         }
         if self.need_frame && self.visible && self.styles_ready {
             self.publish();
+        }
+        if anim_frame {
+            // Smoothed: one slow frame should not make the next ones late.
+            self.anim_cost = (self.anim_cost * 3 + anim_start.elapsed()) / 4;
         }
         self.report_stats();
     }
@@ -4056,13 +4102,20 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
         "min-height" => css_len(s.min_height),
         "max-width" => s.max_width.map_or("none".into(), css_len),
         "max-height" => s.max_height.map_or("none".into(), css_len),
-        "transform" => match (s.translate, rect()) {
-            (Some((x, y)), Some(r)) => format!("matrix(1, 0, 0, 1, {}, {})", x.resolve(r.w), y.resolve(r.h)),
+        "transform" => match (&s.transform_fns, rect()) {
+            (Some(f), Some(r)) => {
+                let p = raccoon_engine::style::TransformFn::parts(f);
+                let (sn, cs) = p.rotate.to_radians().sin_cos();
+                let (kx, ky) = (p.skew.0.to_radians().tan(), p.skew.1.to_radians().tan());
+                let m = [(cs - sn * ky) * p.scale.0, (sn + cs * ky) * p.scale.0, (cs * kx - sn) * p.scale.1, (sn * kx + cs) * p.scale.1, p.translate.0.resolve(r.w), p.translate.1.resolve(r.h)];
+                let n: Vec<String> = m.iter().map(|v| ((v * 1e5).round() / 1e5 + 0.0).to_string()).collect();
+                format!("matrix({})", n.join(", "))
+            }
             _ => "none".into(),
         },
-        "animation-name" | "filter" | "clip-path" => "none".into(),
-        "pointer-events" => "auto".into(),
-        "transition-duration" | "animation-duration" => "0s".into(),
+        "filter" | "clip-path" => "none".into(),
+        "pointer-events" => (if s.pointer_events_none { "none" } else { "auto" }).into(),
+        p if p.starts_with("animation-") || p.starts_with("transition-") => s.anim.as_deref().unwrap_or(&Default::default()).serialize(p).unwrap_or_default(),
         "line-height" => "normal".into(),
         "text-align" => kebab(&format!("{:?}", s.text_align)),
         "border-top-width" => format!("{}px", s.border_width[0]),
@@ -4458,6 +4511,18 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         d.ensure_layout();
         element_at(&d, x as f32, y as f32).map_or(-1, |n| n.0 as i64)
     });
+    // element.animate(): the numbers are [duration, delay, iterations] in ms.
+    def!("animStart", |d, id: i64, pseudo: u8, frames: String, n: Vec<f64>, easing: String, direction: String, fill: String| -> u32 {
+        match d.valid(id) {
+            Some(node) if n.len() == 3 => {
+                let t = raccoon_engine::anim::script_timing(n[0] as f32, n[1] as f32, n[2] as f32, &easing, &direction, &fill);
+                d.page.start_animation(node, pseudo, &frames, t)
+            }
+            _ => 0,
+        }
+    });
+    def!("animControl", |d, id: u32, op: String, value: f64| -> () { d.page.control_animation(id, &op, value as f32) });
+    def!("animTime", |d, id: u32| -> f64 { d.page.animation_time(id).map_or(-1.0, |t| t as f64) });
     def!("computed", |d, id: i64, prop: String| -> String {
         match d.valid(id) {
             Some(n) => computed_value(&mut d, n, &prop),

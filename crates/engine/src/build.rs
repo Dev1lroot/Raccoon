@@ -352,9 +352,14 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     flush(self, &mut run, &mut out);
-                    let mut bs = (*style).clone();
-                    bs.display = bs.display.blockify();
-                    let mut x = self.build_box(c, Arc::new(bs));
+                    let bs = if style.display.blockify() == style.display {
+                        style
+                    } else {
+                        let mut bs = (*style).clone();
+                        bs.display = bs.display.blockify();
+                        Arc::new(bs)
+                    };
+                    let mut x = self.build_box(c, bs);
                     x.inline_level = false;
                     out.push(x);
                 }
@@ -447,7 +452,7 @@ impl<'a> Builder<'a> {
     fn pseudo_ex(&mut self, node: NodeId, before: bool, items: &mut Vec<Item>, blockify: bool) {
         let map = if before { &self.styles.before } else { &self.styles.after };
         let Some(mut ps) = map.get(&node).cloned() else { return };
-        if blockify && !ps.is_out_of_flow() && ps.display != Display::None && ps.display != Display::Contents {
+        if blockify && !ps.is_out_of_flow() && ps.display != Display::None && ps.display != Display::Contents && ps.display != ps.display.blockify() {
             let mut s = (*ps).clone();
             s.display = s.display.blockify();
             ps = Arc::new(s);

@@ -1009,7 +1009,7 @@
       WRAP.set(this.__rc_id, this);
       UPGRADED.add(this.__rc_id);
     }
-    attachInternals() { return { setFormValue() {}, setValidity() {}, states: new Set(), form: null, labels: [], checkValidity: () => true, reportValidity: () => true }; }
+    attachInternals() { const SR = () => this.__rc_shadow || this.shadowRoot; return { setFormValue() {}, setValidity() {}, states: new CustomStateSet(this.__rc_id), get shadowRoot() { return SR(); }, form: null, labels: [], checkValidity: () => true, reportValidity: () => true }; }
     get title() { return this.getAttribute("title") || ""; } set title(v) { this.setAttribute("title", v); }
     get lang() { return this.getAttribute("lang") || ""; } set lang(v) { this.setAttribute("lang", v); }
     get dir() { return this.getAttribute("dir") || ""; } set dir(v) { this.setAttribute("dir", v); }
@@ -1979,8 +1979,8 @@
       return e;
     }
     createRange() { return new Range(); }
-    createTreeWalker(root) { const all = [root, ...root.querySelectorAll("*")]; let i = 0; return { currentNode: root, nextNode() { i++; this.currentNode = all[i] || null; return this.currentNode; } }; }
-    createNodeIterator(root) { return this.createTreeWalker(root); }
+    createTreeWalker(root, show, filter) { return new TreeWalker(WALK_KEY, root, show, filter); }
+    createNodeIterator(root, show, filter) { return new NodeIterator(WALK_KEY, root, show, filter); }
     importNode(n, deep) { return n && (n.nodeType === 1 || n.nodeType === 11) ? importInto(n, deep) : n.cloneNode(deep); }
     adoptNode(n) { return n; }
     elementFromPoint(x, y) { return wrap(H.elementAt(x, y)); }
@@ -1998,6 +1998,156 @@
     startViewTransition(cb) { const p = Promise.resolve().then(() => cb && cb()); return { finished: p, ready: p, updateCallbackDone: p, skipTransition() {} }; }
   }
   mixin(Document, parentMixin);
+  // Traversal (DOM §6). A walker's currentNode may be moved anywhere, also
+  // outside its root (lit walks template fragments with one such walker).
+  const WALK_KEY = {};
+  const walkInit = (w, key, root, show, filter) => {
+    if (key !== WALK_KEY) throw new TypeError("Illegal constructor.");
+    if (!root || typeof root.nodeType !== "number") throw new TypeError("Argument 1 is not an object.");
+    w.__rc_root = root;
+    w.__rc_show = show === undefined || show === null ? 0xFFFFFFFF : show >>> 0;
+    w.__rc_filter = filter === undefined ? null : filter;
+    w.__rc_busy = false;
+  };
+  const walkFilter = (w, n) => {
+    if (w.__rc_busy) throw new DOMException("The filter is already running", "InvalidStateError");
+    if (!((w.__rc_show >>> (n.nodeType - 1)) & 1)) return 3;
+    const f = w.__rc_filter;
+    if (!f) return 1;
+    w.__rc_busy = true;
+    try { return Number(typeof f === "function" ? f(n) : f.acceptNode(n)); } finally { w.__rc_busy = false; }
+  };
+  class TreeWalker {
+    constructor(key, root, show, filter) { walkInit(this, key, root, show, filter); this.__rc_cur = root; }
+    get root() { return this.__rc_root; }
+    get whatToShow() { return this.__rc_show; }
+    get filter() { return this.__rc_filter; }
+    get currentNode() { return this.__rc_cur; }
+    set currentNode(n) { if (!n || typeof n.nodeType !== "number") throw new TypeError("Value being assigned is not a Node"); this.__rc_cur = n; }
+    parentNode() {
+      let n = this.__rc_cur;
+      while (n && n !== this.__rc_root) {
+        n = n.parentNode;
+        if (n && walkFilter(this, n) === 1) return this.__rc_cur = n;
+      }
+      return null;
+    }
+    __rc_children(first) {
+      let n = first ? this.__rc_cur.firstChild : this.__rc_cur.lastChild;
+      while (n) {
+        const r = walkFilter(this, n);
+        if (r === 1) return this.__rc_cur = n;
+        if (r === 3) { const c = first ? n.firstChild : n.lastChild; if (c) { n = c; continue; } }
+        while (n) {
+          const s = first ? n.nextSibling : n.previousSibling;
+          if (s) { n = s; break; }
+          const p = n.parentNode;
+          if (!p || p === this.__rc_root || p === this.__rc_cur) return null;
+          n = p;
+        }
+      }
+      return null;
+    }
+    firstChild() { return this.__rc_children(true); }
+    lastChild() { return this.__rc_children(false); }
+    __rc_siblings(next) {
+      let n = this.__rc_cur;
+      if (n === this.__rc_root) return null;
+      for (;;) {
+        let s = next ? n.nextSibling : n.previousSibling;
+        while (s) {
+          n = s;
+          const r = walkFilter(this, n);
+          if (r === 1) return this.__rc_cur = n;
+          s = next ? n.firstChild : n.lastChild;
+          if (r === 2 || !s) s = next ? n.nextSibling : n.previousSibling;
+        }
+        n = n.parentNode;
+        if (!n || n === this.__rc_root || walkFilter(this, n) === 1) return null;
+      }
+    }
+    nextSibling() { return this.__rc_siblings(true); }
+    previousSibling() { return this.__rc_siblings(false); }
+    previousNode() {
+      let n = this.__rc_cur;
+      while (n !== this.__rc_root) {
+        let s = n.previousSibling;
+        while (s) {
+          n = s;
+          let r = walkFilter(this, n), c;
+          while (r !== 2 && (c = n.lastChild)) { n = c; r = walkFilter(this, n); }
+          if (r === 1) return this.__rc_cur = n;
+          s = n.previousSibling;
+        }
+        const p = n.parentNode;
+        if (n === this.__rc_root || !p) return null;
+        n = p;
+        if (walkFilter(this, n) === 1) return this.__rc_cur = n;
+      }
+      return null;
+    }
+    nextNode() {
+      let n = this.__rc_cur, r = 1;
+      for (;;) {
+        let c;
+        while (r !== 2 && (c = n.firstChild)) {
+          n = c;
+          r = walkFilter(this, n);
+          if (r === 1) return this.__rc_cur = n;
+        }
+        let s = null, t = n;
+        while (t) {
+          if (t === this.__rc_root) return null;
+          s = t.nextSibling;
+          if (s) { n = s; break; }
+          t = t.parentNode;
+        }
+        if (!t) return null;
+        r = walkFilter(this, n);
+        if (r === 1) return this.__rc_cur = n;
+      }
+    }
+  }
+  class NodeIterator {
+    constructor(key, root, show, filter) { walkInit(this, key, root, show, filter); this.__rc_ref = root; this.__rc_before = true; }
+    get root() { return this.__rc_root; }
+    get whatToShow() { return this.__rc_show; }
+    get filter() { return this.__rc_filter; }
+    get referenceNode() { return this.__rc_ref; }
+    get pointerBeforeReferenceNode() { return this.__rc_before; }
+    __rc_step(n, fwd) {
+      const root = this.__rc_root;
+      if (fwd) {
+        if (n.firstChild) return n.firstChild;
+        while (n && n !== root) { if (n.nextSibling) return n.nextSibling; n = n.parentNode; }
+        return null;
+      }
+      if (n === root) return null;
+      let s = n.previousSibling;
+      if (!s) return n.parentNode;
+      while (s.lastChild) s = s.lastChild;
+      return s;
+    }
+    __rc_go(fwd) {
+      let n = this.__rc_ref, before = this.__rc_before;
+      for (;;) {
+        if (before === fwd) before = !fwd;
+        else { n = this.__rc_step(n, fwd); if (!n) return null; }
+        if (walkFilter(this, n) === 1) { this.__rc_ref = n; this.__rc_before = before; return n; }
+      }
+    }
+    nextNode() { return this.__rc_go(true); }
+    previousNode() { return this.__rc_go(false); }
+    detach() {}
+  }
+  // Custom states of elements (`:state(x)`), set through ElementInternals.
+  class CustomStateSet extends Set {
+    constructor(id) { super(); this.__rc_id = id; }
+    __rc_sync() { H.setStates(this.__rc_id, [...this]); }
+    add(v) { v = String(v); if (!this.has(v)) { super.add(v); this.__rc_sync(); } return this; }
+    delete(v) { const r = super.delete(String(v)); if (r) this.__rc_sync(); return r; }
+    clear() { if (this.size) { super.clear(); this.__rc_sync(); } }
+  }
   // Documents that are not the page: jQuery and friends parse HTML into
   // them, so they must never alias the real document. Their nodes live in
   // the page's arena but are never attached to it, and scripts in them
@@ -2025,6 +2175,8 @@
     createDocumentFragment() { return G.document.createDocumentFragment(); }
     createEvent(t) { return G.document.createEvent(t); }
     createRange() { return G.document.createRange(); }
+    createTreeWalker(root, show, filter) { return new TreeWalker(WALK_KEY, root, show, filter); }
+    createNodeIterator(root, show, filter) { return new NodeIterator(WALK_KEY, root, show, filter); }
     importNode(n, deep) { return n && (n.nodeType === 1 || n.nodeType === 11) ? importInto(n, deep) : n.cloneNode(deep); }
     adoptNode(n) { return n; }
   }
@@ -3818,6 +3970,7 @@
   Object.assign(extraInterfaces, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming,
     PerformanceTiming, PerformanceNavigation, EventCounts, Performance });
   extraInterfaces.ShadowRoot = ShadowRoot;
+  Object.assign(extraInterfaces, { TreeWalker, NodeIterator, CustomStateSet });
   let TRUSTED_TYPES = null;
   // Trusted Types: policies wrap strings; sinks accept the wrappers through toString.
   {

@@ -904,6 +904,8 @@ pub enum PseudoClass {
     Modal,
     /// `:open`: details/dialog with the open attribute.
     Open,
+    /// `:state(name)`: a custom state of a custom element.
+    State(String),
     Never,
     /// `:host` / `:host(<compound>)`: matches only the shadow host, seen
     /// from inside its shadow tree.
@@ -1206,6 +1208,7 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                             "nth-last-child" => parse_nth(args).map(|(a, b)| PseudoClass::NthLastChild(a, b)).unwrap_or(PseudoClass::Never),
                             "nth-of-type" => parse_nth(args).map(|(a, b)| PseudoClass::NthOfType(a, b)).unwrap_or(PseudoClass::Never),
                             "nth-last-of-type" => parse_nth(args).map(|(a, b)| PseudoClass::NthLastOfType(a, b)).unwrap_or(PseudoClass::Never),
+                            "state" => args.iter().find_map(|a| a.ident()).map_or(PseudoClass::Never, |i| PseudoClass::State(i.to_owned())),
                             "has" => PseudoClass::Has(parse_relative_list(args)),
                             _ => PseudoClass::Never,
                         };

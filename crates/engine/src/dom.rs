@@ -38,11 +38,13 @@ pub struct ElementData {
     /// Cached `class` attribute split on whitespace.
     pub classes: Vec<String>,
     pub id: Option<String>,
+    /// Custom states (ElementInternals.states), matched by `:state()`.
+    pub states: Option<Box<Vec<String>>>,
 }
 
 impl ElementData {
     pub fn new(name: String, attrs: Vec<Attr>) -> Self {
-        let mut e = ElementData { name, attrs, classes: Vec::new(), id: None };
+        let mut e = ElementData { name, attrs, classes: Vec::new(), id: None, states: None };
         e.refresh_cache();
         e
     }

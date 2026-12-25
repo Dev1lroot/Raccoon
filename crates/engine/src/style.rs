@@ -1048,6 +1048,7 @@ impl<'a> Matcher<'a> {
             PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| self.matches(s, id)),
             PseudoClass::Host(_) | PseudoClass::HostContext(_) => false,
             PseudoClass::Never => false,
+            PseudoClass::State(n) => el.states.as_ref().map_or(false, |s| s.iter().any(|x| x == n)),
             PseudoClass::PopoverOpen => self.state.popover_open.contains(&id),
             PseudoClass::Modal => self.state.modal.contains(&id),
             PseudoClass::Open => matches!(el.name.as_str(), "details" | "dialog") && el.attr("open").is_some(),

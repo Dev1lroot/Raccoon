@@ -4279,6 +4279,14 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             }
         }
     });
+    def!("setStates", |d, id: i64, states: Vec<String>| -> () {
+        if let Some(n) = d.valid(id) {
+            if let NodeData::Element(e) = &mut d.page.doc.node_mut(n).data {
+                e.states = if states.is_empty() { None } else { Some(Box::new(states)) };
+            }
+            d.changed_attr(n, "state");
+        }
+    });
     def!("removeAttr", |d, id: i64, name: String| -> () {
         if let Some(n) = d.valid(id) {
             d.page.doc.remove_attr(n, &name);

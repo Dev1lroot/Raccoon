@@ -144,7 +144,9 @@ impl<'a> Tokenizer<'a> {
         if rest.starts_with("<!") || rest.starts_with("<?") {
             // Bogus comment.
             let end = rest.find('>').map(|e| e + 1).unwrap_or(rest.len());
-            let c = rest[2..end.saturating_sub(1).max(2)].to_owned();
+            // `<?x>` keeps its question mark (HTML §13.2.5.6).
+            let from = if rest.starts_with("<?") { 1 } else { 2 };
+            let c = rest[from..end.saturating_sub(1).max(from)].to_owned();
             self.pos += end;
             return Some(Token::Comment(c));
         }

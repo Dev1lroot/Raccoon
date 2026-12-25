@@ -2063,9 +2063,63 @@
   class HTMLUListElement extends HTMLElement {}
   class HTMLOListElement extends HTMLElement {}
   class HTMLLIElement extends HTMLElement {}
-  class HTMLTableElement extends HTMLElement { get rows() { return this.querySelectorAll("tr"); } get tBodies() { return this.querySelectorAll("tbody"); } }
-  class HTMLTableRowElement extends HTMLElement { get cells() { return this.querySelectorAll("td,th"); } }
-  class HTMLTableCellElement extends HTMLElement {}
+  // Tables: rows and cells by index.
+  const kidsNamed = (el, ...names) => el.children.filter(c => names.includes(c.localName));
+  const newEl = n => DOC.createElement(n);
+  const nodeList = a => NodeList.from(a);
+  // Insert `el` into `host` before the `i`th of `list` (-1: at the end).
+  const insertAt = (host, list, i, el, what) => {
+    i = i === undefined ? -1 : i | 0;
+    if (i < -1 || i > list.length) throw new DOMException(what + ": the index " + i + " is outside the table", "IndexSizeError");
+    if (i === -1 || i === list.length) host.appendChild(el); else list[i].parentNode.insertBefore(el, list[i]);
+    return el;
+  };
+  const deleteAt = (list, i, what) => {
+    i |= 0;
+    if (i < -1 || i >= list.length) throw new DOMException(what + ": the index " + i + " is outside the table", "IndexSizeError");
+    const el = i === -1 ? list[list.length - 1] : list[i];
+    if (el) el.remove();
+  };
+  class HTMLTableSectionElement extends HTMLElement {
+    get rows() { return nodeList(kidsNamed(this, "tr")); }
+    insertRow(i) { return insertAt(this, kidsNamed(this, "tr"), i, newEl("tr"), "insertRow"); }
+    deleteRow(i) { deleteAt(kidsNamed(this, "tr"), i, "deleteRow"); }
+  }
+  class HTMLTableElement extends HTMLElement {
+    // Head rows, then body rows, then foot rows.
+    get rows() {
+      const of = n => kidsNamed(this, n).flatMap(s => kidsNamed(s, "tr"));
+      return nodeList([...of("thead"), ...this.children.flatMap(c => c.localName === "tr" ? [c] : c.localName === "tbody" ? kidsNamed(c, "tr") : []), ...of("tfoot")]);
+    }
+    get tBodies() { return nodeList(kidsNamed(this, "tbody")); }
+    get tHead() { return kidsNamed(this, "thead")[0] || null; }
+    set tHead(v) { this.deleteTHead(); if (v) this.insertBefore(v, this.children.find(c => c.localName !== "caption" && c.localName !== "colgroup") || null); }
+    get tFoot() { return kidsNamed(this, "tfoot")[0] || null; }
+    set tFoot(v) { this.deleteTFoot(); if (v) this.appendChild(v); }
+    get caption() { return kidsNamed(this, "caption")[0] || null; }
+    set caption(v) { this.deleteCaption(); if (v) this.insertBefore(v, this.firstChild); }
+    createTHead() { if (!this.tHead) this.tHead = newEl("thead"); return this.tHead; }
+    createTFoot() { if (!this.tFoot) this.tFoot = newEl("tfoot"); return this.tFoot; }
+    createCaption() { if (!this.caption) this.caption = newEl("caption"); return this.caption; }
+    createTBody() { const b = kidsNamed(this, "tbody"), el = newEl("tbody"); this.insertBefore(el, b.length ? b[b.length - 1].nextSibling : null); return el; }
+    deleteTHead() { const e = this.tHead; if (e) e.remove(); }
+    deleteTFoot() { const e = this.tFoot; if (e) e.remove(); }
+    deleteCaption() { const e = this.caption; if (e) e.remove(); }
+    insertRow(i) {
+      const rows = this.rows, b = kidsNamed(this, "tbody");
+      const host = rows.length ? rows[rows.length - 1].parentNode : b.length ? b[b.length - 1] : this.createTBody();
+      return insertAt(host, rows, i, newEl("tr"), "insertRow");
+    }
+    deleteRow(i) { deleteAt(this.rows, i, "deleteRow"); }
+  }
+  class HTMLTableRowElement extends HTMLElement {
+    get cells() { return nodeList(kidsNamed(this, "td", "th")); }
+    get sectionRowIndex() { const p = this.parentNode; return p ? kidsNamed(p, "tr").indexOf(this) : -1; }
+    get rowIndex() { const t = this.parentNode && (this.parentNode.localName === "table" ? this.parentNode : this.parentNode.parentNode); return t && t.localName === "table" ? [...t.rows].indexOf(this) : -1; }
+    insertCell(i) { return insertAt(this, kidsNamed(this, "td", "th"), i, newEl("td"), "insertCell"); }
+    deleteCell(i) { deleteAt(kidsNamed(this, "td", "th"), i, "deleteCell"); }
+  }
+  class HTMLTableCellElement extends HTMLElement { get cellIndex() { const p = this.parentNode; return p && p.localName === "tr" ? kidsNamed(p, "td", "th").indexOf(this) : -1; } }
   class HTMLHeadingElement extends HTMLElement {}
   class HTMLPreElement extends HTMLElement {}
   class HTMLBRElement extends HTMLElement {}
@@ -2113,7 +2167,7 @@
     dialog: HTMLDialogElement, details: HTMLDetailsElement, body: HTMLBodyElement, head: HTMLHeadElement,
     html: HTMLHtmlElement, div: HTMLDivElement, span: HTMLSpanElement, p: HTMLParagraphElement, meta: HTMLMetaElement,
     label: HTMLLabelElement, ul: HTMLUListElement, ol: HTMLOListElement, li: HTMLLIElement, table: HTMLTableElement,
-    tr: HTMLTableRowElement, td: HTMLTableCellElement, th: HTMLTableCellElement, h1: HTMLHeadingElement,
+    tbody: HTMLTableSectionElement, thead: HTMLTableSectionElement, tfoot: HTMLTableSectionElement, tr: HTMLTableRowElement, td: HTMLTableCellElement, th: HTMLTableCellElement, h1: HTMLHeadingElement,
     h2: HTMLHeadingElement, h3: HTMLHeadingElement, h4: HTMLHeadingElement, h5: HTMLHeadingElement, h6: HTMLHeadingElement,
     pre: HTMLPreElement, br: HTMLBRElement, hr: HTMLHRElement, slot: HTMLSlotElement, time: HTMLTimeElement,
     picture: HTMLPictureElement, source: HTMLSourceElement, object: HTMLObjectElement, embed: HTMLEmbedElement,
@@ -4921,7 +4975,7 @@
     "DecompressionStream", "CanvasRenderingContext2D", "WebGLRenderingContext", "WebGL2RenderingContext", "ImageData", "ImageBitmap",
     "OffscreenCanvas", "Path2D", "DOMMatrix", "DOMMatrixReadOnly", "DOMPoint", "DOMPointReadOnly", "DOMQuad", "ElementInternals",
     "CustomElementRegistry", "ShadowRoot", "HTMLFieldSetElement", "HTMLLegendElement", "HTMLDataListElement", "HTMLOutputElement",
-    "HTMLProgressElement", "HTMLMeterElement", "HTMLMapElement", "HTMLAreaElement", "HTMLTableSectionElement", "HTMLTableCaptionElement",
+    "HTMLProgressElement", "HTMLMeterElement", "HTMLMapElement", "HTMLAreaElement", "HTMLTableCaptionElement",
     "HTMLTableColElement", "HTMLQuoteElement", "HTMLModElement", "HTMLMenuElement", "HTMLBaseElement", "HTMLFrameSetElement",
     "HTMLFrameElement", "HTMLMarqueeElement", "HTMLParamElement", "HTMLTrackElement", "HTMLDListElement", "HTMLDataElement",
     "SVGGraphicsElement", "SVGPathElement", "SVGGElement", "SVGUseElement", "SVGSymbolElement", "SVGImageElement", "SVGTextElement",
@@ -5075,7 +5129,7 @@
     HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLIFrameElement, HTMLCanvasElement,
     HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, HTMLDialogElement, HTMLDetailsElement, HTMLBodyElement, HTMLHeadElement,
     HTMLHtmlElement, HTMLDivElement, HTMLSpanElement, HTMLParagraphElement, HTMLMetaElement, HTMLLabelElement, HTMLUListElement,
-    HTMLOListElement, HTMLLIElement, HTMLTableElement, HTMLTableRowElement, HTMLTableCellElement, HTMLHeadingElement, HTMLPreElement,
+    HTMLOListElement, HTMLLIElement, HTMLTableElement, HTMLTableSectionElement, HTMLTableRowElement, HTMLTableCellElement, HTMLHeadingElement, HTMLPreElement,
     HTMLBRElement, HTMLHRElement, HTMLUnknownElement, HTMLSlotElement, HTMLTimeElement, HTMLPictureElement, HTMLSourceElement, HTMLObjectElement, HTMLEmbedElement, HTMLTitleElement,
     Image, Option, Audio,
     MutationObserver, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, PerformanceObserver,

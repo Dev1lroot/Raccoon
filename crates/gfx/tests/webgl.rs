@@ -11,6 +11,19 @@ fn context(version: u8) -> Option<WebGl> {
     WebGl::new(64, 64, o).map_err(|e| eprintln!("skipped: {e}")).ok()
 }
 
+/// The picture may take a moment to arrive.
+fn shown(g: &mut WebGl) -> Option<raccoon_gfx::RgbaImage> {
+    let mut img = g.present();
+    for _ in 0..2000 {
+        if img.is_some() || !g.waiting() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        img = g.present();
+    }
+    img
+}
+
 /// Names of `CALLS` with integer arguments.
 fn call(g: &mut WebGl, n: &str, a: &[f64]) -> f64 {
     g.call(op(n).unwrap(), a)
@@ -59,7 +72,7 @@ fn triangle_and_bounds() {
         call(g, "clear", &[COLOR]);
         call(g, "drawArrays", &[4.0, 0.0, 3.0]);
         assert_eq!(g.get_error(), 0);
-        let img = g.present().unwrap();
+        let img = shown(g).unwrap();
         let px = |x: usize, y: usize| &img.pixels[(y * 64 + x) * 4..][..4];
         assert_eq!(px(5, 5), [255, 0, 0, 255], "top left is the triangle");
         assert_eq!(px(60, 60), [0, 0, 255, 255]);

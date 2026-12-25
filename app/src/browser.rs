@@ -3012,7 +3012,14 @@ impl Browser {
         #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
         let attrs = {
             use winit::platform::wayland::WindowAttributesExtWayland;
-            WindowAttributesExtWayland::with_name(attrs, "raccoon", "raccoon")
+            use winit::platform::x11::WindowAttributesExtX11;
+            let attrs = WindowAttributesExtWayland::with_name(attrs, "raccoon", "raccoon");
+            WindowAttributesExtX11::with_name(attrs, "raccoon", "raccoon")
+        };
+        #[cfg(not(target_os = "android"))]
+        let attrs = {
+            let icon = raccoon_gfx::decode_image(include_bytes!("../../assets/icon-128.png"));
+            attrs.with_window_icon(icon.and_then(|i| winit::window::Icon::from_rgba(i.pixels, i.width, i.height).ok()))
         };
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),

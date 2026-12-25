@@ -1242,6 +1242,7 @@ impl<'a> Builder<'a> {
         let space_w = self.fonts.measure(face, size, " ") + style.word_spacing + style.letter_spacing;
         let mut word = String::new();
         let mut break_before = false;
+        let mut after_open = false;
 
         let flush = |this: &mut Self, ifc: &mut Ifc, word: &mut String, break_before: &mut bool| {
             if word.is_empty() {
@@ -1319,12 +1320,18 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 *last_space = false;
+                if !is_cjk(c) {
+                    after_open = false;
+                }
                 if is_cjk(c) {
                     flush(self, ifc, &mut word, &mut break_before);
-                    break_before = true;
+                    // Closing punctuation stays with what is before it,
+                    // opening punctuation with what follows.
+                    break_before = !no_line_start(c) && !after_open;
                     word.push(c);
                     flush(self, ifc, &mut word, &mut break_before);
-                    break_before = true;
+                    after_open = matches!(c, '（' | '「' | '『' | '【' | '〔' | '《' | '〈' | '［' | '｛' | '〝');
+                    break_before = !after_open;
                     continue;
                 }
                 if break_before && !word.is_empty() {
@@ -1373,6 +1380,11 @@ impl<'a> Builder<'a> {
             *last_space = false;
         }
     }
+}
+
+/// CJK punctuation and small kana that may not begin a line.
+fn no_line_start(c: char) -> bool {
+    "、。，．・：；？！）」』】〕》〉］｝〟ーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ々〻ゝゞヽヾ｡､｣ｰ".contains(c)
 }
 
 fn is_cjk(c: char) -> bool {

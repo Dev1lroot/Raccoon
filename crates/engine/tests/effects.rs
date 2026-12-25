@@ -99,3 +99,19 @@ fn blurred_gradients_are_not_cut_at_the_box() {
     let g = l.iter().position(|i| matches!(i, DisplayItem::Gradient { blur, .. } if *blur > 0.0)).unwrap();
     assert!(!l[..g].iter().any(|i| matches!(i, DisplayItem::PushClip(_) | DisplayItem::PushRoundClip { .. })));
 }
+
+#[test]
+fn cjk_punctuation_does_not_begin_a_line() {
+    let l = items("<p style='width:60px;font-size:20px;margin:0'>ああに！あ</p>");
+    let mut rows: Vec<(i32, usize)> = Vec::new();
+    for i in &l {
+        if let DisplayItem::Glyphs { y, glyphs, .. } = i {
+            match rows.last_mut() {
+                Some(r) if r.0 == *y as i32 => r.1 += glyphs.len(),
+                _ => rows.push((*y as i32, glyphs.len())),
+            }
+        }
+    }
+    // Three fit, but "！" takes the character before it along.
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 3]);
+}

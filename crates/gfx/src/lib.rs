@@ -363,10 +363,12 @@ pub struct Atlas {
     media_edge: u32,
     /// Longest edge the image being looked up is drawn at, in pixels.
     want: u32,
-    /// Source sizes of the live pictures in the atlas, and the places kept
-    /// for them when it was last cleared.
-    live: HashMap<Arc<str>, (u32, u32)>,
+    /// Large pictures in the atlas (source size and `want`), and the
+    /// places kept for them when it was last cleared.
+    live: HashMap<Arc<str>, (u32, u32, u32)>,
     kept: HashMap<Arc<str>, ImageEntry>,
+    /// Images are stored no larger than drawn: there is little room.
+    tight: bool,
     /// Counts down the frames begun since it was cleared.
     retry: u8,
     overflowed: bool,
@@ -387,6 +389,7 @@ impl Atlas {
             want: size,
             live: HashMap::new(),
             kept: HashMap::new(),
+            tight: false,
             retry: 0,
             overflowed: false,
         }
@@ -406,13 +409,21 @@ impl Atlas {
     }
 
     pub fn clear(&mut self) {
-        // Full again right after it was cleared: live pictures have to get
-        // smaller. Two of half the atlas size fit side by side.
+        // Full again right after it was cleared: pictures have to get
+        // smaller, first those with pixels to spare, then live ones. Two of
+        // half the atlas size fit side by side.
         if self.live.is_empty() {
             self.media_edge = self.size * 2 / 3;
+            self.tight = false;
         } else if self.overflowed && self.retry > 0 {
             let half = self.size / 2 - 4;
-            self.media_edge = if self.media_edge > half { half } else { (self.media_edge * 3 / 4).max(self.size / 8) };
+            if !self.tight {
+                self.tight = true;
+            } else if self.media_edge > half {
+                self.media_edge = half;
+            } else {
+                self.media_edge = (self.media_edge * 3 / 4).max(self.size / 8);
+            }
         }
         self.retry = 2;
         self.shelves.clear();
@@ -421,12 +432,13 @@ impl Atlas {
         self.images.clear();
         self.dirty = Some((0, 0, self.size, self.size));
         self.generation += 1;
-        // Live pictures are large: give them their places first.
+        // Give the large ones their places first.
         self.kept.clear();
         self.overflowed = false;
         let mut live: Vec<(Arc<str>, u32, u32)> = std::mem::take(&mut self.live)
             .into_iter()
-            .map(|(url, (sw, sh))| {
+            .map(|(url, (sw, sh, want))| {
+                self.want = want;
                 let (w, h) = self.fitted_size(&url, sw, sh);
                 (url, w, h)
             })
@@ -663,8 +675,8 @@ impl Atlas {
             return Some(e);
         }
         // New, or drawn larger than before.
-        if url.starts_with(MEDIA_SCHEME) {
-            self.live.insert(url.clone(), (src.width, src.height));
+        if h > BIG {
+            self.live.insert(url.clone(), (src.width, src.height, self.want));
         }
         let e = match self.kept.remove(url).filter(|k| (k.w, k.h) == (w, h)) {
             Some(k) => {
@@ -690,7 +702,8 @@ impl Atlas {
             self.media_edge
         } else {
             // Up to twice the drawn size, so that most size changes fit.
-            quality::atlas_image_edge().min(self.size / 2).min(self.want.max(32).next_power_of_two())
+            let want = if self.tight { self.want.max(32) } else { self.want.max(32).next_power_of_two() };
+            quality::atlas_image_edge().min(self.size / 2).min(want)
         };
         let scale = (edge as f32 / sw.max(sh) as f32).min(1.0);
         (((sw as f32 * scale).round() as u32).max(1), ((sh as f32 * scale).round() as u32).max(1))
@@ -926,7 +939,15 @@ impl SceneBuilder {
         let x1 = (b[0] + b[2]).min(c[0] + c[2]);
         let y1 = (b[1] + b[3]).min(c[1] + c[3]);
         let rounded = ring > 0.0 || radii.iter().any(|r| *r != 0.0);
-        let shape = (turned || rounded).then_some(ClipShape { rect: r, radii, ring, xf: self.xf });
+        let mut shape = (turned || rounded).then_some(ClipShape { rect: r, radii, ring, xf: self.xf });
+        // Only the innermost shape is applied. Keep the outer one if this
+        // one would cut nothing more off (a ring around clipped content).
+        if let Some(o) = self.clip_stack.iter().rev().find_map(|c| c.shape).filter(|o| o.xf == self.xf && ring <= 0.0) {
+            let inside = o.rect[0] > r[0] - 0.1 && o.rect[1] > r[1] - 0.1 && o.rect[0] + o.rect[2] < r[0] + r[2] + 0.1 && o.rect[1] + o.rect[3] < r[1] + r[3] + 0.1;
+            if inside && radii.iter().zip(o.radii).all(|(n, o)| *n <= o + 0.1) {
+                shape = Some(o);
+            }
+        }
         self.clip_stack.push(ClipEntry { rect: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)], shape });
         self.new_batch();
     }

@@ -61,7 +61,9 @@ rust_target() { rustup target list --installed | grep -qx "$1" || rustup target 
 
 icon_png() { # size -> path
   local p="$WORK/icon-$1.png"
-  [ -f "$p" ] || convert -background none -density 384 packaging/raccoon.svg -resize "$1x$1" "$p"
+  # Drop the near-transparent haze around the drawing, trim, make square.
+  [ "$p" -nt icon.png ] || convert icon.png -channel A -level 8%,100% +channel -trim +repage \
+    -background none -gravity center -extent "%[fx:max(w,h)*1.03]x%[fx:max(w,h)*1.03]" -resize "$1x$1" -strip "$p"
   echo "$p"
 }
 
@@ -89,11 +91,13 @@ build_linux() { # arch-dir rust-target deb-arch appimage-arch
   # .deb
   local deb="$WORK/deb-$dir"
   rm -rf "$deb"; mkdir -p "$deb/DEBIAN" "$deb/usr/bin" "$deb/usr/share/applications" \
-    "$deb/usr/share/icons/hicolor/scalable/apps" "$deb/usr/share/icons/hicolor/256x256/apps"
+    "$deb"/usr/share/icons/hicolor/{48x48,128x128,256x256}/apps
   install -m755 "$bin" "$deb/usr/bin/raccoon"
   install -m644 packaging/raccoon.desktop "$deb/usr/share/applications/raccoon.desktop"
-  install -m644 packaging/raccoon.svg "$deb/usr/share/icons/hicolor/scalable/apps/raccoon.svg"
-  install -m644 "$(icon_png 256)" "$deb/usr/share/icons/hicolor/256x256/apps/raccoon.png"
+  local size
+  for size in 48 128 256; do
+    install -m644 "$(icon_png $size)" "$deb/usr/share/icons/hicolor/${size}x$size/apps/raccoon.png"
+  done
   cat > "$deb/DEBIAN/control" <<EOF
 Package: raccoon
 Version: $VERSION

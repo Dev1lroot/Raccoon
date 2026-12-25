@@ -5016,7 +5016,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             canvas.text(fonts, id, &text, &font, x, y, squeeze, outline, &nums(&style), &nums(&st));
         }
     });
-    def!("cvMeasure", |d, font: String, text: String| -> Vec<f64> { crate::canvas::measure(&mut d.fonts, &font, &text) });
+    def!("cvMeasure", |d, font: String, text: String, ink: bool| -> Vec<f64> { crate::canvas::measure(&mut d.fonts, &font, &text, ink) });
     def!("cvFont", |d, font: String| -> bool { crate::canvas::parse_font(&font).is_some() });
     def!("cvColor", |d, c: String| -> Vec<f64> {
         let v = raccoon_engine::css::parse_component_values(&c);

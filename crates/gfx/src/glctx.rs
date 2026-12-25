@@ -34,6 +34,20 @@ impl GlesContext {
         if !ctx.make_current() {
             return Err("the context cannot be used".into());
         }
+        // Not every driver refuses a profile it does not know.
+        // SAFETY: glGetString has this signature everywhere; the context is current.
+        let version = unsafe {
+            let f = ctx.proc("glGetString");
+            if f.is_null() {
+                return Err("the driver is incomplete".into());
+            }
+            let f: unsafe extern "system" fn(u32) -> *const std::ffi::c_char = std::mem::transmute(f);
+            let v = f(0x1F02);
+            if v.is_null() { String::new() } else { std::ffi::CStr::from_ptr(v).to_string_lossy().into_owned() }
+        };
+        if !version.starts_with("OpenGL ES") {
+            return Err(format!("not an OpenGL ES context: {version}"));
+        }
         Ok(ctx)
     }
 
@@ -343,7 +357,7 @@ mod imp {
                 if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
             };
             let make = wgl_proc(c"wglCreateContextAttribsARB");
-            if make.is_null() || !ext.contains("WGL_EXT_create_context_es") {
+            if make.is_null() {
                 raw.destroy();
                 return Err("the driver has no OpenGL ES profile".into());
             }
@@ -367,7 +381,7 @@ mod imp {
                 }
             }
             raw.destroy();
-            Err("WGL refused the context".into())
+            Err("the driver has no OpenGL ES profile".into())
         }
     }
 

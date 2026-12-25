@@ -157,7 +157,7 @@ impl CanvasHost {
             return Style::from_numbers(v);
         }
         let e = self.canvases.get(&(v.get(1).copied()? as i64))?;
-        let (img, tainted) = (Rc::new(e.canvas.image()), e.tainted);
+        let (img, tainted) = (Rc::new(e.canvas.image().clone()), e.tainted);
         self.canvases.get_mut(&id)?.tainted |= tainted;
         Some(Style::Pattern(img, v.get(2..8)?.try_into().ok()?))
     }
@@ -170,9 +170,19 @@ impl CanvasHost {
             return;
         }
         let (img, taint) = match src {
+            Ok(from) if from != id => {
+                // Taken out while its pixels are read.
+                let Some(e) = self.canvases.remove(&from) else { return };
+                if let Some(to) = self.canvases.get_mut(&id) {
+                    to.tainted |= e.tainted;
+                    to.canvas.draw(e.canvas.image(), s, d, &st);
+                }
+                self.canvases.insert(from, e);
+                return;
+            }
             Ok(from) => {
                 let Some(e) = self.canvases.get(&from) else { return };
-                (Rc::new(e.canvas.image()), e.tainted)
+                (Rc::new(e.canvas.image().clone()), e.tainted)
             }
             Err((url, natural, readable)) => {
                 let Some(levels) = self.source(&url) else { return };
@@ -337,14 +347,15 @@ pub const OFFSCREEN: i64 = 1 << 22;
 
 /// Width, ascent and descent of the text and of the font, and the ink's
 /// left and right edges.
-pub fn measure(fonts: &mut FontContext, font: &str, text: &str) -> Vec<f64> {
+/// Width and extents of `text`; those of its ink only if asked for.
+pub fn measure(fonts: &mut FontContext, font: &str, text: &str, ink: bool) -> Vec<f64> {
     let Some(f) = parse_font(font) else { return vec![0.0; 7] };
     let face = fonts.resolve(&f.families, f.style);
     let mut run = Vec::new();
     let w = fonts.shape(face, f.size, text, &mut run);
     let m = fonts.line_metrics(face, f.size);
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    for g in &run {
+    for g in run.iter().filter(|_| ink) {
         for p in fonts.outline(g.face, g.gid).split(|v| *v == 4.0).flat_map(|c| c.chunks_exact(3)) {
             let (x, y) = (g.x + p[1] * f.size, p[2] * f.size - g.y);
             b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];

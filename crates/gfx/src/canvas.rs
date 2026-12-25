@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use resvg::tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder, Pattern, Pixmap,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder, PathSegment, Pattern, Pixmap,
     PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
@@ -193,6 +193,55 @@ fn with_paint(style: &Style, alpha: f32, blend: BlendMode, tf: Transform, size: 
     f(&Paint { shader, blend_mode: blend, anti_alias: true, force_hq_pipeline: false });
 }
 
+/// The rectangle a path is, if it is an upright one.
+fn as_rect(path: &Path) -> Option<Rect> {
+    let p = path.points();
+    if p.len() != 4 || path.segments().take(4).skip(1).any(|v| !matches!(v, PathSegment::LineTo(_))) {
+        return None;
+    }
+    let across = p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x;
+    let down = p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y;
+    (across || down).then(|| path.bounds())
+}
+
+/// Draw the pixels of `img`, placed at `off`, over the rectangle `at`
+/// (left, top, right, bottom), which the image covers.
+fn copy_over(pix: &mut Pixmap, img: &Pixmap, at: [i32; 4], off: [i32; 2]) {
+    let (w, iw) = (pix.width() as i32, img.width() as i32);
+    let (x0, y0, x1, y1) = (at[0].max(0), at[1].max(0), at[2].min(w), at[3].min(pix.height() as i32));
+    if x0 >= x1 {
+        return;
+    }
+    let (to, from) = (pix.data_mut(), img.data());
+    for y in y0..y1 {
+        let d = &mut to[((y * w + x0) * 4) as usize..((y * w + x1) * 4) as usize];
+        let i = ((y - off[1]) * iw + x0 - off[0]) * 4;
+        let s = &from[i as usize..][..d.len()];
+        // Four pixels at a time, in 16-bit steps compilers have SIMD for.
+        let over = |d: &mut [u8], s: &[u8]| {
+            let mut k = [0u16; 16];
+            for i in 0..16 {
+                k[i] = 255 - s[i | 3] as u16;
+            }
+            for i in 0..16 {
+                let v = d[i] as u16 * k[i] + 128;
+                d[i] = s[i].wrapping_add((v.wrapping_add(v >> 8) >> 8) as u8);
+            }
+        };
+        let (mut to, mut from) = (d.chunks_exact_mut(16), s.chunks_exact(16));
+        for (d, s) in (&mut to).zip(&mut from) {
+            let (d, s): (&mut [u8; 16], &[u8; 16]) = (d.try_into().unwrap(), s.try_into().unwrap());
+            over(d, s);
+        }
+        let (d, s) = (to.into_remainder(), from.remainder());
+        let (mut a, mut b) = ([0; 16], [0; 16]);
+        a[..d.len()].copy_from_slice(d);
+        b[..s.len()].copy_from_slice(s);
+        over(&mut a, &b);
+        d.copy_from_slice(&a[..d.len()]);
+    }
+}
+
 pub struct Canvas {
     pix: Pixmap,
     clip: Option<Rc<Mask>>,
@@ -213,8 +262,8 @@ impl Canvas {
         (self.pix.width(), self.pix.height())
     }
 
-    pub fn image(&self) -> Pixmap {
-        self.pix.clone()
+    pub fn image(&self) -> &Pixmap {
+        &self.pix
     }
 
     pub fn save(&mut self) {
@@ -288,6 +337,12 @@ impl Canvas {
         self.shape(Some(path.bounds()), st, &mut |pix, tf, clip, blend| {
             let size = (pix.width(), pix.height());
             with_paint(style, st.alpha, blend, tf.pre_concat(st.ctm), size, &mut |paint| {
+                if let Some(r) = as_rect(path) {
+                    if let Some(r) = r.transform(tf) {
+                        pix.fill_rect(r, paint, Transform::identity(), clip);
+                    }
+                    return;
+                }
                 let Some(p) = path.clone().transform(tf) else { return };
                 pix.fill_path(&p, paint, rule, Transform::identity(), clip);
             });
@@ -321,9 +376,25 @@ impl Canvas {
         let (kx, ky) = (d[2] / s[2], d[3] / s[3]);
         let m = Transform::from_row(kx, 0.0, 0.0, ky, d[0] - s[0] * kx, d[1] - s[1] * ky);
         self.shape(bounds, st, &mut |pix, tf, clip, blend| {
+            let all = tf.pre_concat(st.ctm);
+            // Unscaled images on whole pixels are copied.
+            let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+            let to = all.pre_concat(m);
+            if all.kx == 0.0 && all.ky == 0.0 && (to.sx - 1.0).abs() < 1e-5 && (to.sy - 1.0).abs() < 1e-5 && whole(to.tx) && whole(to.ty) {
+                if let Some(r) = rect.transform(all).filter(|r| [r.left(), r.top(), r.right(), r.bottom()].into_iter().all(whole)) {
+                    let at = [r.left(), r.top(), r.right(), r.bottom()].map(|v| v.round() as i32);
+                    let off = [to.tx.round() as i32, to.ty.round() as i32];
+                    let inside = at[0] >= off[0] && at[1] >= off[1] && at[2] <= off[0] + img.width() as i32 && at[3] <= off[1] + img.height() as i32;
+                    if inside && clip.is_none() && blend == BlendMode::SourceOver && st.alpha == 1.0 {
+                        return copy_over(pix, img, at, off);
+                    }
+                    let paint = Paint { shader: Pattern::new(img.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, st.alpha, Transform::from_translate(off[0] as f32, off[1] as f32)), blend_mode: blend, anti_alias: false, force_hq_pipeline: false };
+                    return pix.fill_rect(r, &paint, Transform::identity(), clip);
+                }
+            }
             let q = if st.smooth { FilterQuality::Bilinear } else { FilterQuality::Nearest };
             let paint = Paint { shader: Pattern::new(img.as_ref(), SpreadMode::Pad, q, st.alpha, m), blend_mode: blend, anti_alias: true, force_hq_pipeline: false };
-            pix.fill_path(&path, &paint, FillRule::Winding, tf.pre_concat(st.ctm), clip);
+            pix.fill_path(&path, &paint, FillRule::Winding, all, clip);
         });
     }
 
@@ -479,6 +550,48 @@ mod tests {
         c.fill(&square(0.0, 0.0, 40.0), false, &s, &State::from_numbers(&state()).unwrap());
         assert_eq!(c.get(20, 20, 1, 1), [255, 0, 0, 255]);
         assert!(c.get(39, 20, 1, 1)[2] > 230);
+    }
+
+    /// The short ways draw what the general one does.
+    #[test]
+    fn fast_paths_match() {
+        let img = {
+            let mut c = Canvas::new(16, 16).unwrap();
+            for i in 0..8 {
+                let p = square(i as f32 * 2.0, i as f32, 5.0);
+                c.fill(&p, false, &Style::Solid([i as f32 / 8.0, 0.5, 1.0 - i as f32 / 8.0, 0.6]), &State::from_numbers(&state()).unwrap());
+            }
+            c.image().clone()
+        };
+        for (x, y) in [(3.0, 4.0), (-5.0, 30.0), (30.0, -2.0)] {
+            // A turn too small to see takes the general way.
+            let draw = |turn: f32| {
+                let mut c = Canvas::new(40, 40).unwrap();
+                let at = |x, y| {
+                    let mut v = state();
+                    (v[3], v[4], v[6], v[7]) = (turn, -turn, x, y);
+                    State::from_numbers(&v).unwrap()
+                };
+                c.fill(&square(1.0, 2.0, 30.0), false, &Style::Solid([0.2, 0.7, 0.3, 0.8]), &at(0.0, 0.0));
+                c.draw(&img, [0.0, 0.0, 16.0, 16.0], [0.0, 0.0, 16.0, 16.0], &at(x, y));
+                c.pix.data().to_vec()
+            };
+            let off = draw(0.0).iter().zip(draw(1e-7)).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            assert!(off <= 2, "{x} {y}: off by {off}");
+        }
+        // A square as such, and with a corner a hair away from upright.
+        for at in [4.0, 4.25, 4.5, 4.7] {
+            let draw = |skew: f32| {
+                let mut c = Canvas::new(40, 40).unwrap();
+                let p = path_from_numbers(&[0.0, at, at, 1.0, at + 20.0, at + skew, 1.0, at + 20.0, at + 20.0, 1.0, at, at + 20.0, 4.0]).unwrap();
+                c.fill(&p, false, &Style::Solid([1.0; 4]), &State::from_numbers(&state()).unwrap());
+                c.pix.data().to_vec()
+            };
+            let (a, b) = (draw(0.0), draw(1e-5));
+            let off = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            // The general way counts coverage in quarters.
+            assert!(off <= 40, "{at}: off by {off}");
+        }
     }
 
     #[test]

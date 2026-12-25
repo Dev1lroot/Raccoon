@@ -1710,7 +1710,10 @@
     fill: "#000000", fillV: [0, 0, 0, 0, 1], stroke: "#000000", strokeV: [0, 0, 0, 0, 1], font: "10px sans-serif", align: "start", base: "alphabetic", dir: "inherit", spacing: "0px", filter: "none" };
   const IDENT = [1, 0, 0, 1, 0, 0], EMPTY = new Float32Array(0);
   const cvState = s => new Float32Array([s.alpha, s.op, ...(s.m || IDENT), s.lw, s.cap, s.join, s.miter, s.blur, s.sx, s.sy, ...s.sc, s.smooth ? 1 : 0, s.dashOff, ...s.dash]);
+  // The same for a context, kept until something in it changes.
+  const stateOf = s => s.packed || (s.packed = cvState(s));
   const cvStyle = v => {
+    if (v instanceof Float32Array) return v;
     if (Array.isArray(v)) return new Float32Array(v);
     if (v.__rc_g) { const g = v.__rc_g; return g.flat || (g.flat = g.stops.length ? new Float32Array([...g.head, ...g.stops]) : null); }
     return new Float32Array([4, v.__rc_pat.id, ...v.__rc_pat.m]);
@@ -1718,7 +1721,7 @@
   const setStyle = (s, k, v) => {
     if (v instanceof CanvasGradient || v instanceof CanvasPattern) { s[k] = s[k + "V"] = v; return; }
     if (s[k] === v) return;
-    const c = cvColor(v); if (c) { s[k + "V"] = [0, ...c]; s[k] = cvColorText(c); }
+    const c = cvColor(v); if (c) { s[k + "V"] = new Float32Array([0, ...c]); s[k] = cvColorText(c); }
   };
   const ctx = o => { const s = o.__rc_ctx; if (!s) throw new TypeError("Illegal invocation"); return s; };
   const shapeArgs = (s, a, b) => a instanceof Path2D ? [pathPoints(a.__rc_path.p, s.m), b === "evenodd"] : [s.p, a === "evenodd"];
@@ -1727,30 +1730,31 @@
     const s = ctx(o); x = +x; y = +y; if (!fin([x, y])) return;
     text = String(text).replace(/[\t\n\f\r]/g, " "); if (!text) return;
     const v = cvStyle(outline ? s.strokeV : s.fillV); if (!v) return;
-    const m = H.cvMeasure(s.font, text); let k = 1;
+    const plain = max === undefined && s.base === "alphabetic" && (s.align === "left" || (s.align === "start" && s.dir !== "rtl"));
+    const m = plain ? [0, 0, 0, 0, 0] : H.cvMeasure(s.font, text, false); let k = 1;
     if (max !== undefined) { max = +max; if (!(max > 0)) return; if (m[0] > max) k = max / m[0]; }
     const w = m[0] * k, rtl = s.dir === "rtl", al = s.align;
     if (al === "center") x -= w / 2; else if (al === "right" || al === (rtl ? "start" : "end")) x -= w;
     y += { top: m[3], hanging: m[3] * 0.8, middle: (m[3] - m[4]) / 2, ideographic: -m[4], bottom: -m[4] }[s.base] || 0;
-    H.cvText(s.id, text, s.font, new Float32Array([x, y, k]), outline, v, cvState(s));
+    H.cvText(s.id, text, s.font, new Float32Array([x, y, k]), outline, v, stateOf(s));
   };
   const CTX_METHODS = {
     save() { const s = ctx(this); if (s.stack.length > 4000) return; const c = {}; for (const k in CV_DEFAULTS) c[k] = s[k]; s.stack.push(c); H.cvSave(s.id); },
-    restore() { const s = ctx(this), c = s.stack.pop(); if (c) { Object.assign(s, c); H.cvRestore(s.id); } },
+    restore() { const s = ctx(this), c = s.stack.pop(); if (c) { Object.assign(s, c); s.packed = null; H.cvRestore(s.id); } },
     reset() { cvReset(ctx(this)); },
     beginPath() { const s = ctx(this); s.p = []; s.at = s.start = null; s.closed = false; },
-    fill(a, b) { const s = ctx(this), [p, eo] = shapeArgs(s, a, b), v = cvStyle(s.fillV); if (p.length && v) H.cvFill(s.id, new Float32Array(p), eo, v, cvState(s)); },
-    stroke(a) { const s = ctx(this), [p] = shapeArgs(s, a), v = cvStyle(s.strokeV); if (p.length && v) H.cvStroke(s.id, new Float32Array(p), v, cvState(s)); },
+    fill(a, b) { const s = ctx(this), [p, eo] = shapeArgs(s, a, b), v = cvStyle(s.fillV); if (p.length && v) H.cvFill(s.id, new Float32Array(p), eo, v, stateOf(s)); },
+    stroke(a) { const s = ctx(this), [p] = shapeArgs(s, a), v = cvStyle(s.strokeV); if (p.length && v) H.cvStroke(s.id, new Float32Array(p), v, stateOf(s)); },
     clip(a, b) { const s = ctx(this), [p, eo] = shapeArgs(s, a, b); H.cvClip(s.id, new Float32Array(p), eo); },
     isPointInPath(a, x, y, r) { const s = ctx(this); if (!(a instanceof Path2D)) { r = y; y = x; x = a; a = undefined; } const [p] = shapeArgs(s, a); return p.length > 0 && fin([+x, +y]) && H.cvHit(new Float32Array(p), r === "evenodd", +x, +y, EMPTY); },
-    isPointInStroke(a, x, y) { const s = ctx(this); if (!(a instanceof Path2D)) { y = x; x = a; a = undefined; } const [p] = shapeArgs(s, a); return p.length > 0 && fin([+x, +y]) && H.cvHit(new Float32Array(p), false, +x, +y, cvState(s)); },
-    fillRect(x, y, w, h) { const s = ctx(this), a = [+x, +y, +w, +h], v = cvStyle(s.fillV); if (fin(a) && a[2] && a[3] && v) H.cvFill(s.id, rectPath(s, ...a), false, v, cvState(s)); },
-    strokeRect(x, y, w, h) { const s = ctx(this), a = [+x, +y, +w, +h], v = cvStyle(s.strokeV); if (fin(a) && (a[2] || a[3]) && v) H.cvStroke(s.id, rectPath(s, ...a), v, cvState(s)); },
+    isPointInStroke(a, x, y) { const s = ctx(this); if (!(a instanceof Path2D)) { y = x; x = a; a = undefined; } const [p] = shapeArgs(s, a); return p.length > 0 && fin([+x, +y]) && H.cvHit(new Float32Array(p), false, +x, +y, stateOf(s)); },
+    fillRect(x, y, w, h) { const s = ctx(this), a = [+x, +y, +w, +h], v = cvStyle(s.fillV); if (fin(a) && a[2] && a[3] && v) H.cvFill(s.id, rectPath(s, ...a), false, v, stateOf(s)); },
+    strokeRect(x, y, w, h) { const s = ctx(this), a = [+x, +y, +w, +h], v = cvStyle(s.strokeV); if (fin(a) && (a[2] || a[3]) && v) H.cvStroke(s.id, rectPath(s, ...a), v, stateOf(s)); },
     clearRect(x, y, w, h) { const s = ctx(this), a = [+x, +y, +w, +h]; if (fin(a) && a[2] && a[3]) H.cvFill(s.id, rectPath(s, ...a), false, new Float32Array([0, 0, 0, 0, 1]), cvState({ ...CV_DEFAULTS, op: 26 })); },
     fillText(t, x, y, max) { drawText(this, t, x, y, max, false); },
     strokeText(t, x, y, max) { drawText(this, t, x, y, max, true); },
     measureText(t) {
-      const s = ctx(this), m = H.cvMeasure(s.font, String(t)), up = { top: m[3], hanging: m[3] * 0.8, middle: (m[3] - m[4]) / 2, ideographic: -m[4], bottom: -m[4] }[s.base] || 0;
+      const s = ctx(this), m = H.cvMeasure(s.font, String(t), true), up = { top: m[3], hanging: m[3] * 0.8, middle: (m[3] - m[4]) / 2, ideographic: -m[4], bottom: -m[4] }[s.base] || 0;
       const off = s.align === "center" ? m[0] / 2 : s.align === "right" || s.align === (s.dir === "rtl" ? "start" : "end") ? m[0] : 0;
       return new TextMetrics(CV_KEY, { width: m[0], actualBoundingBoxLeft: m[5] + off, actualBoundingBoxRight: m[6] - off, fontBoundingBoxAscent: m[3] - up, fontBoundingBoxDescent: m[4] + up,
         actualBoundingBoxAscent: m[2] - up, actualBoundingBoxDescent: m[1] + up, emHeightAscent: m[3] - up, emHeightDescent: m[4] + up, hangingBaseline: m[3] * 0.8 - up, alphabeticBaseline: -up, ideographicBaseline: -m[4] - up });
@@ -1760,7 +1764,7 @@
       if (a.length !== 2 && a.length !== 4 && a.length !== 8) throw new TypeError("drawImage: wrong number of arguments");
       if (!f || !fin(a)) return;
       const r = a.length === 8 ? a : [0, 0, f[2], f[3], a[0], a[1], a.length === 4 ? a[2] : f[2], a.length === 4 ? a[3] : f[3]];
-      H.cvDraw(s.id, f[0], f[1], new Float32Array(r), cvState(s));
+      H.cvDraw(s.id, f[0], f[1], new Float32Array(r), stateOf(s));
     },
     createLinearGradient(a, b, c, d) { return new CanvasGradient(CV_KEY, [1, +a, +b, +c, +d]); },
     createRadialGradient(a, b, r, c, d, q) { if (+r < 0 || +q < 0) throw new DOMException("The radius provided is negative.", "IndexSizeError"); return new CanvasGradient(CV_KEY, [2, +a, +b, +r, +c, +d, +q]); },
@@ -1784,14 +1788,14 @@
       const s = ctx(this); if (w < 0) { a += w; w = -w; } if (h < 0) { b += h; h = -h; }
       H.cvPut(s.id, new Uint8Array(d.data.buffer, d.data.byteOffset, d.data.byteLength), d.width, d.height, x | 0, y | 0, [a | 0, b | 0, w | 0, h | 0]);
     },
-    scale(x, y) { const s = ctx(this), v = [+x, 0, 0, +y, 0, 0]; if (fin(v)) s.m = mul(s.m || IDENT, v); },
-    rotate(a) { const s = ctx(this); a = +a; if (isFinite(a)) { const c = Math.cos(a), n = Math.sin(a); s.m = mul(s.m || IDENT, [c, n, -n, c, 0, 0]); } },
-    translate(x, y) { const s = ctx(this), v = [1, 0, 0, 1, +x, +y]; if (fin(v)) s.m = mul(s.m || IDENT, v); },
-    transform(a, b, c, d, e, f) { const s = ctx(this), v = [+a, +b, +c, +d, +e, +f]; if (fin(v)) s.m = mul(s.m || IDENT, v); },
-    setTransform(a, b, c, d, e, f) { const s = ctx(this), v = arguments.length < 6 ? DOMMatrix.fromMatrix(a || {}).__rc_m.slice() : [+a, +b, +c, +d, +e, +f]; if (fin(v)) s.m = v; },
-    resetTransform() { ctx(this).m = null; },
+    scale(x, y) { const s = ctx(this), v = [+x, 0, 0, +y, 0, 0]; s.packed = null; if (fin(v)) s.m = mul(s.m || IDENT, v); },
+    rotate(a) { const s = ctx(this); s.packed = null; a = +a; if (isFinite(a)) { const c = Math.cos(a), n = Math.sin(a); s.m = mul(s.m || IDENT, [c, n, -n, c, 0, 0]); } },
+    translate(x, y) { const s = ctx(this), v = [1, 0, 0, 1, +x, +y]; s.packed = null; if (fin(v)) s.m = mul(s.m || IDENT, v); },
+    transform(a, b, c, d, e, f) { const s = ctx(this), v = [+a, +b, +c, +d, +e, +f]; s.packed = null; if (fin(v)) s.m = mul(s.m || IDENT, v); },
+    setTransform(a, b, c, d, e, f) { const s = ctx(this), v = arguments.length < 6 ? DOMMatrix.fromMatrix(a || {}).__rc_m.slice() : [+a, +b, +c, +d, +e, +f]; s.packed = null; if (fin(v)) s.m = v; },
+    resetTransform() { const s = ctx(this); s.m = s.packed = null; },
     getTransform() { return new DOMMatrix((ctx(this).m || IDENT).slice()); },
-    setLineDash(l) { l = Array.from(l, Number); if (!l.every(v => v >= 0 && isFinite(v))) return; if (l.length % 2) l = l.concat(l); ctx(this).dash = l.some(v => v > 0) ? l : []; },
+    setLineDash(l) { l = Array.from(l, Number); if (!l.every(v => v >= 0 && isFinite(v))) return; if (l.length % 2) l = l.concat(l); const s = ctx(this); s.packed = null; s.dash = l.some(v => v > 0) ? l : []; },
     getLineDash() { return ctx(this).dash.slice(); },
     getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false }; },
     drawFocusIfNeeded() {}, scrollPathIntoView() {}, isContextLost() { return false; },
@@ -1810,11 +1814,11 @@
     textAlign: text("align", ["start", "end", "left", "right", "center"]), textBaseline: text("base", ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"]),
     direction: text("dir", ["ltr", "rtl", "inherit"]), letterSpacing: text("spacing"), filter: text("filter"),
   };
-  const cvReset = s => { Object.assign(s, CV_DEFAULTS, { stack: [], p: [], at: null, start: null, closed: false }); H.cvSize(s.id, s.canvas.width, s.canvas.height); };
+  const cvReset = s => { Object.assign(s, CV_DEFAULTS, { packed: null, stack: [], p: [], at: null, start: null, closed: false }); H.cvSize(s.id, s.canvas.width, s.canvas.height); };
   const fillCtx = C => {
     for (const k of Object.keys(PATH_METHODS)) hidden(C.prototype, k, PATH_METHODS[k]);
     for (const k of Object.keys(CTX_METHODS)) hidden(C.prototype, k, CTX_METHODS[k]);
-    for (const k of Object.keys(CTX_PROPS)) Object.defineProperty(C.prototype, k, { get() { return CTX_PROPS[k][0](ctx(this)); }, set(v) { CTX_PROPS[k][1](ctx(this), v); }, enumerable: true, configurable: true });
+    for (const k of Object.keys(CTX_PROPS)) Object.defineProperty(C.prototype, k, { get() { return CTX_PROPS[k][0](ctx(this)); }, set(v) { const s = ctx(this); if (k !== "fillStyle" && k !== "strokeStyle") s.packed = null; CTX_PROPS[k][1](s, v); }, enumerable: true, configurable: true });
     Object.defineProperty(C.prototype, "canvas", { get() { return ctx(this).canvas; }, enumerable: true, configurable: true });
   };
   class CanvasRenderingContext2D { constructor(key, canvas, id) { if (key !== CV_KEY) illegal(); hidden(this, "__rc_ctx", { id, canvas }); cvReset(this.__rc_ctx); } }

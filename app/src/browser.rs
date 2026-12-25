@@ -231,6 +231,7 @@ enum SettingsAction {
     ToggleFreeze,
     Render(RenderQuality),
     Privacy(PrivacyLevel),
+    Identity(settings::Identity),
     Appearance(settings::Appearance),
     ToggleSaveForms,
     ToggleMemorySaver,
@@ -1414,6 +1415,10 @@ impl Browser {
                 s.privacy = l;
                 s.apply_global();
             }
+            SettingsAction::Identity(i) => {
+                s.identity = i;
+                s.apply_global();
+            }
             SettingsAction::ToggleSaveForms => s.save_form_data = !s.save_form_data,
             SettingsAction::ToggleWebGl => {
                 s.webgl = !s.webgl;
@@ -2010,6 +2015,21 @@ impl Browser {
             self.button(Rect::new(x0 + pad + bw + sc(8.0), ry, bw, bh), "Clear history", SettingsAction::ClearHistory, true);
             self.button(Rect::new(x0 + pad + 2.0 * (bw + sc(8.0)), ry, bw, bh), "Clear saved logins", SettingsAction::ClearForms, true);
         }
+        y += card.h + sc(28.0);
+
+        // --- Browser identity (user agent) -----------------------------
+        y += self.heading(x0, y, "Browser identity");
+        let card = Rect::new(x0, y, col_w, sc(142.0));
+        self.card(card);
+        let id = self.settings.identity;
+        self.row_text(x0 + pad, y + pad, inner_w, &format!("Sites see: {} (reload open pages to apply)", id.name()), id.describe());
+        // "Custom" needs its text in settings.conf.
+        let has_custom = !self.settings.custom_user_agent.is_empty();
+        let opts: Vec<(&str, SettingsAction, bool)> =
+            settings::Identity::ALL.iter().filter(|&&i| i != settings::Identity::Custom || has_custom || i == id).map(|&i| (i.name(), SettingsAction::Identity(i), i == id)).collect();
+        self.segmented(Rect::new(x0 + pad, y + sc(66.0), inner_w, sc(34.0)), &opts);
+        let ua = self.ellipsize(face, small, raccoon_net::user_agent(), inner_w);
+        self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + sc(112.0) + small).round(), theme::MUTED(), &ua);
         y += card.h + sc(28.0);
 
         // --- Memory ----------------------------------------------------

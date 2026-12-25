@@ -3611,11 +3611,15 @@
     },
     back() { H.historyGo(-1); }, forward() { H.historyGo(1); }, go(n) { H.historyGo(n | 0); },
   };
-  // [oscpu, screen w, screen h, cores, memory, languages, privacy level]
+  // [oscpu, screen w, screen h, cores, memory, languages, privacy level,
+  //  engine family, client hint brands, client hint platform, mobile]
   const FP = H.fingerprint();
   const FP_LANGS = Object.freeze(FP[5].split(","));
+  // The chosen browser identity (Settings > Browser identity).
+  const FAMILY = FP[7], GECKO = FAMILY === "gecko", UA = H.userAgent();
   const navigator = {
-    userAgent: H.userAgent(), appName: "Netscape", appVersion: "5.0 (" + FP[0].split(";")[0] + ")", appCodeName: "Mozilla", product: "Gecko", productSub: "20100101", vendor: "", vendorSub: "",
+    userAgent: UA, appName: "Netscape", appVersion: GECKO ? "5.0 (" + FP[0].split(";")[0] + ")" : UA.replace(/^Mozilla\//, ""), appCodeName: "Mozilla", product: "Gecko",
+    productSub: GECKO ? "20100101" : "20030107", vendor: FAMILY === "chromium" ? "Google Inc." : GECKO ? "" : "Apple Computer, Inc.", vendorSub: "",
     platform: H.platform(), oscpu: FP[0], language: FP_LANGS[0], languages: FP_LANGS, onLine: true, cookieEnabled: true, doNotTrack: "1",
     hardwareConcurrency: +FP[3], maxTouchPoints: H.touch() ? 5 : 0, webdriver: false, pdfViewerEnabled: false, deviceMemory: +FP[4],
     globalPrivacyControl: true,
@@ -4927,6 +4931,44 @@
       } catch (e) {}
     }
   }
+  // Another engine's identity: drop what only Firefox has, and add what
+  // sites look for to recognise the browser named in the user agent.
+  function shapeIdentity() {
+    const proto = Object.getPrototypeOf(G.navigator);
+    for (const k of ["oscpu", "buildID", "mozGetUserMedia", "taintEnabled", "userAgentData"]) { delete G.navigator[k]; delete proto[k]; }
+    for (const k of ["mozInnerScreenX", "mozInnerScreenY", "InstallTrigger", "getDefaultComputedStyle", "updateCommands", "scrollByLines", "scrollByPages", "dump", "setResizable"]) delete G[k];
+    if (FAMILY !== "chromium") return;
+    const brands = FP[8].split(",").map(b => { const i = b.lastIndexOf("/"); return { brand: b.slice(0, i), version: b.slice(i + 1) }; });
+    const low = { brands, mobile: FP[10] === "1", platform: FP[9] };
+    const full = b => ({ brand: b.brand, version: b.version + ".0.0.0" });
+    const high = {
+      architecture: low.mobile ? "" : "x86", bitness: low.mobile ? "" : "64", model: low.mobile ? "K" : "", wow64: false, formFactors: [low.mobile ? "Mobile" : "Desktop"],
+      platformVersion: low.platform === "Windows" ? "10.0.0" : low.mobile ? "10" : "", uaFullVersion: brands[0].version + ".0.0.0", fullVersionList: brands.map(full),
+    };
+    class NavigatorUAData {
+      get brands() { return low.brands.map(b => ({ ...b })); }
+      get mobile() { return low.mobile; }
+      get platform() { return low.platform; }
+      toJSON() { return { brands: this.brands, mobile: low.mobile, platform: low.platform }; }
+      getHighEntropyValues(hints) {
+        if (hints == null || typeof hints[Symbol.iterator] !== "function") return Promise.reject(new TypeError("The provided value cannot be converted to a sequence."));
+        const out = this.toJSON();
+        for (const h of hints) if (h in high) out[h] = high[h];
+        return Promise.resolve(out);
+      }
+    }
+    const data = new NavigatorUAData();
+    const hide = (k, value) => Object.defineProperty(G, k, { value, writable: true, enumerable: false, configurable: true });
+    hide("NavigatorUAData", NavigatorUAData);
+    Object.defineProperty(proto, "userAgentData", { get() { return data; }, enumerable: true, configurable: true });
+    const t0 = Date.now() / 1000;
+    Object.defineProperty(G, "chrome", { value: {
+      app: { isInstalled: false, getDetails() { return null; }, getIsInstalled() { return false; }, runningState() { return "cannot_run"; } },
+      csi() { return { startE: t0 * 1000, onloadT: t0 * 1000, pageT: Date.now() - t0 * 1000, tran: 15 }; },
+      loadTimes() { return { requestTime: t0, startLoadTime: t0, commitLoadTime: t0, finishDocumentLoadTime: t0, finishLoadTime: t0, firstPaintTime: t0, navigationType: "Other", wasFetchedViaSpdy: false, connectionInfo: "http/1.1" }; },
+    }, writable: true, enumerable: true, configurable: false });
+    markNatives(G.chrome);
+  }
   H.hookSealNatives = function () {
     delete H.hookSealNatives;
     // Globals Firefox does not expose (SharedArrayBuffer only exists in
@@ -4938,6 +4980,7 @@
     shapeInterfaces();
     SHAPED = true;
     shapeWindow();
+    if (!GECKO) shapeIdentity();
     lazyGl();
     PLATFORM_GLOBALS = Reflect.ownKeys(G).filter(k => typeof k === "string" && !k.startsWith("__rc"));
     markNatives(G);

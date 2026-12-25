@@ -9,7 +9,7 @@
 //! | Regular  | `DNT: 1` and `Sec-GPC: 1` on every request, no telemetry of any kind (Raccoon has none). |
 //! | Enhanced | Blocks known tracker and ad hosts; no third-party cookies; tracking query parameters are removed from links. |
 //! | Strict   | No `Referer` across sites; generic `Accept-Language`; script storage lasts only for the session. |
-//! | Ultra    | A common desktop Firefox `User-Agent` without the Raccoon token, a fixed 1920×1080 screen, coarse timers and a generic hardware profile, so this browser looks like many others. |
+//! | Ultra    | (Unless another [`Identity`] is chosen:) a common desktop Firefox `User-Agent` without the Raccoon token, a fixed 1920×1080 screen, coarse timers and a generic hardware profile, so this browser looks like many others. |
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -53,7 +53,7 @@ impl Level {
             Level::Regular => "Sends Do Not Track and Global Privacy Control. Sites work as usual.",
             Level::Enhanced => "Also blocks trackers and third-party cookies, and strips tracking parameters.",
             Level::Strict => "Also hides the referring site and your languages; site storage ends with the session.",
-            Level::Ultra => "Also fakes the user agent, screen size and hardware, and coarsens timers.",
+            Level::Ultra => "Also hides your browser, screen size and hardware behind common values, and coarsens timers.",
         }
     }
 
@@ -133,9 +133,203 @@ pub struct Fingerprint {
     /// Timer resolution exposed to scripts, in milliseconds.
     pub timer_resolution_ms: f64,
     pub languages: &'static [&'static str],
+    /// Which engine's `navigator` and client hints go with the user agent.
+    pub family: Family,
+    /// Name of the platform in client hints ("Windows").
+    pub ch_platform: &'static str,
+    pub mobile: bool,
+}
+
+/// The browser engine a user agent string belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Gecko,
+    Chromium,
+    WebKit,
+}
+
+/// The browser we say we are. This is separate from the privacy level: it
+/// changes only the identity, never what is blocked, stored or run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// Raccoon's own, or a generic Firefox at the Ultra privacy level.
+    Auto = 0,
+    Raccoon = 1,
+    Firefox = 2,
+    Chrome = 3,
+    ChromeMobile = 4,
+    Safari = 5,
+    /// The text given with [`set_custom_user_agent`].
+    Custom = 6,
+}
+
+impl Identity {
+    pub const ALL: [Identity; 7] =
+        [Identity::Auto, Identity::Raccoon, Identity::Firefox, Identity::Chrome, Identity::ChromeMobile, Identity::Safari, Identity::Custom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Identity::Auto => "Automatic",
+            Identity::Raccoon => "Raccoon",
+            Identity::Firefox => "Firefox",
+            Identity::Chrome => "Chrome",
+            Identity::ChromeMobile => "Android",
+            Identity::Safari => "Safari",
+            Identity::Custom => "Custom",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Identity::Auto => "auto",
+            Identity::Raccoon => "raccoon",
+            Identity::Firefox => "firefox",
+            Identity::Chrome => "chrome",
+            Identity::ChromeMobile => "chrome-android",
+            Identity::Safari => "safari",
+            Identity::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Identity> {
+        Identity::ALL.into_iter().find(|i| i.key().eq_ignore_ascii_case(s.trim()))
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Identity::Auto => "Says it is Raccoon; at the Ultra privacy level, a common Firefox.",
+            Identity::Raccoon => "Always says it is Raccoon, whatever the privacy level.",
+            Identity::Firefox => "Current Firefox on Windows. Scripts, cookies and storage keep working.",
+            Identity::Chrome => "Current Chrome on Windows, for sites that insist on it. Scripts and cookies keep working.",
+            Identity::ChromeMobile => "Chrome on an Android phone: many sites send their mobile version.",
+            Identity::Safari => "Current Safari on a Mac. Scripts, cookies and storage keep working.",
+            Identity::Custom => "The user_agent_custom text from settings.conf.",
+        }
+    }
+}
+
+static IDENTITY: AtomicU8 = AtomicU8::new(0);
+static CUSTOM_UA: std::sync::RwLock<Option<&'static str>> = std::sync::RwLock::new(None);
+
+pub fn set_identity(i: Identity) {
+    IDENTITY.store(i as u8, Ordering::Relaxed);
+}
+
+pub fn identity() -> Identity {
+    Identity::ALL.into_iter().find(|i| *i as u8 == IDENTITY.load(Ordering::Relaxed)).unwrap_or(Identity::Auto)
+}
+
+/// The string for [`Identity::Custom`]; characters that cannot be in a
+/// header are dropped.
+pub fn set_custom_user_agent(ua: &str) {
+    let ua: String = ua.trim().chars().filter(|c| (' '..='~').contains(c)).collect();
+    let mut cur = CUSTOM_UA.write().unwrap_or_else(|e| e.into_inner());
+    if cur.unwrap_or("") != ua {
+        // Changed by hand, a few times at most.
+        *cur = (!ua.is_empty()).then(|| &*Box::leak(ua.into_boxed_str()));
+    }
+}
+
+/// The Chrome version we present: 160 is current until 2027-01-19, then a
+/// release comes every two weeks.
+pub fn chrome_version() -> u32 {
+    const DAY_161: u64 = 20_837;
+    let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0);
+    if today < DAY_161 { 160 } else { 161 + ((today - DAY_161) / 14) as u32 }
+}
+
+fn chrome_ua(mobile: bool) -> &'static str {
+    static UA: std::sync::OnceLock<[String; 2]> = std::sync::OnceLock::new();
+    let both = UA.get_or_init(|| {
+        let v = chrome_version();
+        // Chrome itself always reports these reduced platform strings.
+        [
+            format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v}.0.0.0 Safari/537.36"),
+            format!("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v}.0.0.0 Mobile Safari/537.36"),
+        ]
+    });
+    &both[mobile as usize]
+}
+
+const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15";
+
+/// What a user agent string says about the browser: engine, version,
+/// platform names for `navigator` and client hints, and mobile or not.
+fn read_ua(ua: &'static str) -> (Family, &'static str, &'static str, &'static str, bool) {
+    let family = if ua.contains("Chrome/") || ua.contains("Chromium/") {
+        Family::Chromium
+    } else if ua.contains("AppleWebKit/") {
+        Family::WebKit
+    } else {
+        Family::Gecko
+    };
+    let (platform, oscpu, ch) = if ua.contains("Windows") {
+        ("Win32", "Windows NT 10.0; Win64; x64", "Windows")
+    } else if ua.contains("Android") {
+        ("Linux armv81", "Linux armv81", "Android")
+    } else if ua.contains("iPhone") {
+        ("iPhone", "iPhone", "iOS")
+    } else if ua.contains("iPad") {
+        ("iPad", "iPad", "iOS")
+    } else if ua.contains("Mac OS X") {
+        ("MacIntel", "Intel Mac OS X 10.15", "macOS")
+    } else if ua.contains("CrOS") {
+        ("Linux x86_64", "Linux x86_64", "Chrome OS")
+    } else {
+        ("Linux x86_64", "Linux x86_64", "Linux")
+    };
+    (family, platform, oscpu, ch, ua.contains("Mobile"))
+}
+
+/// The brands of a Chromium identity as (name, version), for client hints.
+pub fn brands() -> Vec<(&'static str, String)> {
+    let f = fingerprint();
+    if f.family != Family::Chromium {
+        return Vec::new();
+    }
+    let version = f.user_agent.split_once("Chrome/").map(|(_, r)| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
+    let v = version.filter(|v| !v.is_empty()).unwrap_or_else(|| chrome_version().to_string());
+    let name = if f.user_agent.contains("Edg/") { "Microsoft Edge" } else if f.user_agent.contains("OPR/") { "Opera" } else { "Google Chrome" };
+    vec![("Chromium", v.clone()), (name, v), ("Not_A Brand", "99".into())]
+}
+
+/// The client hint headers a Chromium browser sends with every request to
+/// a secure site; other identities send none.
+pub fn client_hints(url: &Url) -> Vec<(&'static str, String)> {
+    let brands = brands();
+    if brands.is_empty() || url.scheme() != "https" && url.scheme() != "wss" {
+        return Vec::new();
+    }
+    let f = fingerprint();
+    vec![
+        ("Sec-CH-UA", brands.iter().map(|(n, v)| format!("\"{n}\";v=\"{v}\"")).collect::<Vec<_>>().join(", ")),
+        ("Sec-CH-UA-Mobile", if f.mobile { "?1" } else { "?0" }.into()),
+        ("Sec-CH-UA-Platform", format!("\"{}\"", f.ch_platform)),
+    ]
 }
 
 pub fn fingerprint() -> Fingerprint {
+    let mut f = level_fingerprint();
+    // Testing aid: RACCOON_UA overrides the user agent string.
+    static OVERRIDE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| std::env::var("RACCOON_UA").ok().map(|s| &*Box::leak(s.into_boxed_str())));
+    let ua = forced.or_else(|| match identity() {
+        Identity::Auto => None,
+        Identity::Raccoon => Some(native_ua()),
+        Identity::Firefox => Some(disguise_ua()),
+        Identity::Chrome => Some(chrome_ua(false)),
+        Identity::ChromeMobile => Some(chrome_ua(true)),
+        Identity::Safari => Some(SAFARI_UA),
+        Identity::Custom => *CUSTOM_UA.read().unwrap_or_else(|e| e.into_inner()),
+    });
+    if let Some(ua) = ua {
+        f.user_agent = ua;
+        (f.family, f.platform, f.oscpu, f.ch_platform, f.mobile) = read_ua(ua);
+    }
+    f
+}
+
+fn level_fingerprint() -> Fingerprint {
     if level() == Level::Ultra {
         Fingerprint {
             user_agent: disguise_ua(),
@@ -147,6 +341,9 @@ pub fn fingerprint() -> Fingerprint {
             device_memory: 8,
             timer_resolution_ms: 100.0,
             languages: &["en-US", "en"],
+            family: Family::Gecko,
+            ch_platform: "Windows",
+            mobile: false,
         }
     } else {
         Fingerprint {
@@ -160,16 +357,14 @@ pub fn fingerprint() -> Fingerprint {
             // Firefox reduces timer precision to whole milliseconds
             timer_resolution_ms: 1.0,
             languages: &["en-US", "en"],
+            family: Family::Gecko,
+            ch_platform: "",
+            mobile: cfg!(target_os = "android"),
         }
     }
 }
 
 pub fn user_agent() -> &'static str {
-    // Testing aid: RACCOON_UA overrides the user agent string.
-    static OVERRIDE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    if let Some(ua) = OVERRIDE.get_or_init(|| std::env::var("RACCOON_UA").ok().map(|s| &*Box::leak(s.into_boxed_str()))) {
-        return ua;
-    }
     fingerprint().user_agent
 }
 
@@ -340,6 +535,31 @@ mod tests {
         assert!(!is_tracker(&Url::parse("https://www.youtube.com/watch?v=x").unwrap()));
         assert!(!is_tracker(&Url::parse("https://i.ytimg.com/vi/x/hq.jpg").unwrap()));
         assert!(!is_tracker(&Url::parse("https://notdoubleclick.net/").unwrap()));
+    }
+
+    #[test]
+    fn identity_is_consistent_and_leaves_privacy_alone() {
+        let u = Url::parse("https://example.com/").unwrap();
+        let before = level();
+        for i in Identity::ALL {
+            assert_eq!(Identity::from_key(i.key()), Some(i));
+        }
+        set_identity(Identity::Chrome);
+        let f = fingerprint();
+        assert!(f.user_agent.contains("Chrome/") && f.family == Family::Chromium && f.platform == "Win32");
+        let hints = client_hints(&u);
+        assert_eq!(hints.len(), 3);
+        assert!(hints[0].1.contains(&format!("\"Google Chrome\";v=\"{}\"", chrome_version())), "{hints:?}");
+        assert!(client_hints(&Url::parse("http://example.com/").unwrap()).is_empty());
+        assert_eq!(level(), before);
+        set_identity(Identity::Safari);
+        assert!(client_hints(&u).is_empty() && fingerprint().platform == "MacIntel");
+        set_custom_user_agent("Mozilla/5.0 (X11; Linux x86_64)\r\nX: y Firefox/9");
+        set_identity(Identity::Custom);
+        assert_eq!(user_agent(), "Mozilla/5.0 (X11; Linux x86_64)X: y Firefox/9");
+        set_custom_user_agent("");
+        assert!(user_agent().contains("Raccoon/") || level() == Level::Ultra);
+        set_identity(Identity::Auto);
     }
 
     #[test]

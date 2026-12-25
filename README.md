@@ -87,6 +87,15 @@ telemetry at all.
 | Strict | No cross-site `Referer`, generic `Accept-Language`, 1 ms timers. |
 | Ultra | Generic Firefox-on-Windows User-Agent, fixed 1920×1080 screen, DPR 1, 4 cores / 8 GB, UTC time zone, 100 ms timers. |
 
+**Browser identity** (about:settings) — which browser sites are told this is:
+Automatic (by privacy level), Raccoon, Firefox, Chrome, Android (Chrome), or
+Safari. It is separate from the privacy level: scripts, cookies and storage
+keep working, so a site that only accepts well-known browsers can be given one
+without giving up logins. The `User-Agent`, client hint headers (`Sec-CH-UA*`),
+`navigator` and `window.chrome` always agree. For any other string set
+`user_agent = custom` and `user_agent_custom = …` in `settings.conf`. A page
+picks the change up when it is reloaded.
+
 ## Profiles
 
 A profile is an encrypted container in `<config>/profiles/<name>/`. The

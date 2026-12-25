@@ -453,6 +453,9 @@ fn http_request(r: &Request) -> Result<Response, String> {
         if top_level {
             req = req.set("Sec-Fetch-User", "?1").set("Upgrade-Insecure-Requests", "1");
         }
+        for (k, v) in privacy::client_hints(&url) {
+            req = req.set(k, &v);
+        }
         for (k, v) in &headers {
             req = req.set(k, v);
         }

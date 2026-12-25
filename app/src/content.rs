@@ -4891,7 +4891,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("touch", |_d| -> bool { cfg!(target_os = "android") && raccoon_net::privacy::level() < raccoon_net::privacy::Level::Ultra });
     def!("dpr", |_d| -> f64 { raccoon_net::privacy::fingerprint().device_pixel_ratio.unwrap_or(1.0) as f64 });
     // What the page may learn about the machine, per the privacy level:
-    // [oscpu, screen w, screen h (0 = real window), cores, memory GiB, languages, level].
+    // [oscpu, screen w, screen h (0 = real window), cores, memory GiB, languages, level,
+    // engine family, client hint brands, client hint platform, mobile].
     def!("fingerprint", |_d| -> Vec<String> {
         let f = raccoon_net::privacy::fingerprint();
         let (w, h) = f.screen.unwrap_or((0, 0));
@@ -4903,6 +4904,15 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             f.device_memory.to_string(),
             f.languages.join(","),
             raccoon_net::privacy::level().key().to_owned(),
+            match f.family {
+                raccoon_net::privacy::Family::Gecko => "gecko",
+                raccoon_net::privacy::Family::Chromium => "chromium",
+                raccoon_net::privacy::Family::WebKit => "webkit",
+            }
+            .to_owned(),
+            raccoon_net::privacy::brands().into_iter().map(|(n, v)| format!("{n}/{v}")).collect::<Vec<_>>().join(","),
+            f.ch_platform.to_owned(),
+            (if f.mobile { "1" } else { "" }).to_owned(),
         ]
     });
     def!("random", |_d| -> f64 {

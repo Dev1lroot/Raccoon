@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use raccoon_net::privacy::Level as PrivacyLevel;
+pub use raccoon_net::privacy::{Identity, Level as PrivacyLevel};
 
 /// Light or dark browser interface (and what pages are told they prefer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +196,10 @@ pub struct Settings {
     pub freeze_background_tabs: bool,
     pub render: RenderQuality,
     pub privacy: PrivacyLevel,
+    /// The browser that sites are told this is (independent of `privacy`).
+    pub identity: Identity,
+    /// The user agent for `Identity::Custom`.
+    pub custom_user_agent: String,
     pub appearance: Appearance,
     /// Remember passwords and form entries in the (encrypted) profile.
     pub save_form_data: bool,
@@ -218,6 +222,8 @@ impl Default for Settings {
             freeze_background_tabs: true,
             render: if small { RenderQuality::Low } else { RenderQuality::High },
             privacy: PrivacyLevel::Enhanced,
+            identity: Identity::Auto,
+            custom_user_agent: String::new(),
             appearance: Appearance::System,
             save_form_data: true,
             memory_saver: true,
@@ -279,6 +285,8 @@ impl Settings {
                 "freeze_background_tabs" => s.freeze_background_tabs = flag,
                 "render" => s.render = RenderQuality::from_key(v).unwrap_or(s.render),
                 "privacy" => s.privacy = PrivacyLevel::from_key(v).unwrap_or(s.privacy),
+                "user_agent" => s.identity = Identity::from_key(v).unwrap_or(s.identity),
+                "user_agent_custom" => s.custom_user_agent = v.trim().to_owned(),
                 "appearance" => s.appearance = Appearance::from_key(v).unwrap_or(s.appearance),
                 "save_form_data" => s.save_form_data = flag,
                 "memory_saver" => s.memory_saver = flag,
@@ -297,13 +305,15 @@ impl Settings {
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
-             render = {}\nprivacy = {}\nappearance = {}\nsave_form_data = {}\nmemory_saver = {}\nwebgl = {}\n",
+             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nmemory_saver = {}\nwebgl = {}\n",
             self.javascript,
             self.js_memory_mb,
             self.js_time_limit_s,
             self.freeze_background_tabs,
             self.render.key(),
             self.privacy.key(),
+            self.identity.key(),
+            self.custom_user_agent,
             self.appearance.key(),
             self.save_form_data,
             self.memory_saver,
@@ -318,6 +328,8 @@ impl Settings {
     /// network and graphics layers.
     pub fn apply_global(&self) {
         raccoon_net::privacy::set_level(self.privacy);
+        raccoon_net::privacy::set_custom_user_agent(&self.custom_user_agent);
+        raccoon_net::privacy::set_identity(self.identity);
         WEBGL.store(self.webgl, std::sync::atomic::Ordering::Relaxed);
         raccoon_gfx::quality::set(&self.render.gfx());
     }

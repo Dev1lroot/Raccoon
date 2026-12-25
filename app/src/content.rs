@@ -232,6 +232,10 @@ pub enum Cmd {
     Go { url: Url, referrer: Option<Url>, post: Option<Vec<u8>>, replace: bool },
     /// Keyboard focus moved out of this frame.
     Unfocus,
+    /// This thread is a Worker: run its script (`code`: already at hand).
+    Work { url: Url, module: bool, code: Option<String>, referrer: Url },
+    /// A worker of this page failed (`error`) or closed itself.
+    WorkerEnd { window: frames::WinId, error: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -345,7 +349,7 @@ impl ContentHandle {
         let (tx, rx) = channel();
         let inbox = tx.clone();
         let window = place.window;
-        frames::register(window, tx.clone(), place.parent, &place.name);
+        frames::register(window, tx.clone(), place.parent, &place.name, !place.worker);
         let shutdown = Arc::new(AtomicBool::new(false));
         let (f2, s2) = (frozen_flag.clone(), shutdown.clone());
         let thread = std::thread::Builder::new()
@@ -540,6 +544,7 @@ enum Task {
     HashChange,
     Message { from: frames::WinId, origin: String, msg: frames::Msg },
     PortMessage { port: u64, msg: frames::Msg },
+    WorkerError { window: frames::WinId, error: String },
 }
 
 struct Doc {
@@ -1332,6 +1337,15 @@ impl Content {
                     self.send(Update::Navigate { url, replace, new_tab: false, referrer, post });
                 }
             }
+            Cmd::Work { url, module, code, referrer } => self.work(url, module, code, referrer),
+            Cmd::WorkerEnd { window, error } => match error {
+                Some(error) => self.tasks.push_back(Task::WorkerError { window, error }),
+                None => {
+                    if let Some(d) = &self.doc {
+                        d.borrow_mut().frames.workers.remove(&window);
+                    }
+                }
+            },
             Cmd::Unfocus => {
                 self.set_focus(None);
                 self.set_page_focus(None);
@@ -2581,6 +2595,12 @@ impl Content {
                         f.call::<_, ()>((from as f64, origin, json, buffers, ports))
                     });
                 }
+                Task::WorkerError { window, error } => {
+                    self.call_js(move |ctx| {
+                        let f: Function = hook(&ctx, "hookWorkerError")?;
+                        f.call::<_, ()>((window as f64, error))
+                    });
+                }
                 Task::PortMessage { port, msg } => {
                     self.call_js(move |ctx| {
                         let f: Function = hook(&ctx, "hookPort")?;
@@ -2709,6 +2729,11 @@ impl Content {
         if js_log_enabled() {
             for e in &errors {
                 eprintln!("raccoon[js tab {}]: error: {e}", self.tab);
+            }
+        }
+        if self.place.worker && !self.shutdown.load(Ordering::Relaxed) {
+            for e in &errors {
+                frames::send(self.place.parent.unwrap_or(0), Cmd::WorkerEnd { window: self.place.window, error: Some(e.clone()) });
             }
         }
         for e in &errors {
@@ -3911,6 +3936,11 @@ impl Content {
 
     /// Lay out, send a new frame to the UI and request newly needed images.
     fn publish(&mut self) {
+        if self.place.worker {
+            self.need_frame = false;
+            self.last_layout = Some(Instant::now());
+            return;
+        }
         let Some(doc) = self.doc.clone() else { return };
         if let Some(l) = self.last_layout {
             if self.pending_images > 0 && l.elapsed() < self.settings.render.relayout_interval() {
@@ -4102,6 +4132,28 @@ fn mouse_init<'js>(ctx: &Ctx<'js>, (x, y, button, mods): (f32, f32, u8, Mods), b
 fn max_nodes(s: &Settings) -> usize {
     // DOM nodes live outside the script heap; bound them by the same budget.
     (s.js_memory_mb as usize * 8192).max(200_000)
+}
+
+/// What `fetch()` in a page asks for.
+fn script_request(d: &Doc, url: Url, method: String, headers: Vec<Vec<String>>, body: Option<Vec<u8>>, mode: &str, credentials: &str) -> raccoon_net::Request {
+    raccoon_net::Request {
+        url,
+        method: if method.is_empty() { "GET".into() } else { method },
+        headers: headers.into_iter().filter(|p| p.len() == 2).map(|mut p| (p.remove(0), p.remove(0))).collect(),
+        body,
+        dest: raccoon_net::Dest::Empty,
+        referrer: Some(d.request_referrer()),
+        mode: match mode {
+            "no-cors" => raccoon_net::Mode::NoCors,
+            "same-origin" => raccoon_net::Mode::SameOrigin,
+            _ => raccoon_net::Mode::Cors,
+        },
+        credentials: match credentials {
+            "omit" => raccoon_net::Credentials::Omit,
+            "include" => raccoon_net::Credentials::Include,
+            _ => raccoon_net::Credentials::SameOrigin,
+        },
+    }
 }
 
 /// A message as js/prelude.js takes it.
@@ -5620,24 +5672,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         }
         let id = d.next_id;
         d.next_id = d.next_id.wrapping_add(1).max(1);
-        let req = raccoon_net::Request {
-            url: u,
-            method: if method.is_empty() { "GET".into() } else { method },
-            headers: headers.into_iter().filter(|p| p.len() == 2).map(|mut p| (p.remove(0), p.remove(0))).collect(),
-            body,
-            dest: raccoon_net::Dest::Empty,
-            referrer: Some(d.request_referrer()),
-            mode: match mode.as_str() {
-                "no-cors" => raccoon_net::Mode::NoCors,
-                "same-origin" => raccoon_net::Mode::SameOrigin,
-                _ => raccoon_net::Mode::Cors,
-            },
-            credentials: match credentials.as_str() {
-                "omit" => raccoon_net::Credentials::Omit,
-                "include" => raccoon_net::Credentials::Include,
-                _ => raccoon_net::Credentials::SameOrigin,
-            },
-        };
+        let req = script_request(&d, u, method, headers, body, &mode, &credentials);
         if js_log_enabled() {
             let body = req.body.as_ref().map(|b| String::from_utf8_lossy(&b[..b.len().min(3000)]).into_owned()).unwrap_or_default();
             eprintln!("raccoon[js tab {}]: fetch {id} {} {} {}", d.tab, req.method, req.url, body.chars().filter(|c| !c.is_control()).take(300).collect::<String>());
@@ -5651,6 +5686,31 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         d.loader.fetch(d.nav_id(), id, req);
         id as i64
     });
+    {
+        // XMLHttpRequest with async=false: [status, url, headers, body], or
+        // what went wrong. The page waits, as it asked to.
+        let dd = doc.clone();
+        h.set("fetchSync", Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: String, method: String, headers: Vec<Vec<String>>, body: Option<Vec<u8>>, mode: String, credentials: String| -> rquickjs::Result<Value<'js>> {
+            let req = {
+                let d = dd.borrow();
+                match d.page.base.join(&url) {
+                    Ok(u) if matches!(u.scheme(), "http" | "https" | "data" | "blob") => script_request(&d, u, method, headers, body, &mode, &credentials),
+                    _ => return "not a web address".into_js(&ctx),
+                }
+            };
+            match raccoon_net::request(&req) {
+                Err(e) => e.into_js(&ctx),
+                Ok(r) => {
+                    let out = rquickjs::Array::new(ctx.clone())?;
+                    out.set(0, r.status as u32)?;
+                    out.set(1, r.url.to_string())?;
+                    out.set(2, r.headers.into_iter().map(|(k, v)| vec![k, v]).collect::<Vec<_>>())?;
+                    out.set(3, rquickjs::ArrayBuffer::new(ctx.clone(), r.body)?)?;
+                    Ok(out.into_value())
+                }
+            }
+        })?)?;
+    }
     def!("setSheetText", |d, id: i64, text: String| -> () {
         if let Some(n) = d.valid(id) {
             d.page.sheet_extra.insert(n, text);

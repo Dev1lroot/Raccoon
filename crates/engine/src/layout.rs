@@ -816,7 +816,7 @@ impl LayoutBox {
             BoxKind::Image { .. } | BoxKind::Replaced => 0.0,
             BoxKind::Flex => self.layout_flex(ctx, definite_h, child_abs, c.cb_h),
             BoxKind::Grid => self.layout_grid(ctx, child_abs, definite_h),
-            BoxKind::Table => self.layout_table(ctx, child_abs),
+            BoxKind::Table => self.layout_table(ctx, child_abs, definite_h),
             BoxKind::TableRow => 0.0,
             _ => {
                 if self.ifc.is_some() {
@@ -1945,7 +1945,7 @@ impl LayoutBox {
     // Tables
     // -----------------------------------------------------------------
 
-    fn layout_table(&mut self, ctx: &mut LayoutCtx, abs: AbsCb) -> f32 {
+    fn layout_table(&mut self, ctx: &mut LayoutCtx, abs: AbsCb, definite_h: Option<f32>) -> f32 {
         let s = self.style.clone();
         let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
         let tw = self.content.w;
@@ -2123,6 +2123,18 @@ impl LayoutBox {
                 let cur: f32 = row_h[r..end].iter().sum::<f32>() + spacing * (end - r - 1) as f32;
                 if h > cur {
                     row_h[end - 1] += h - cur;
+                }
+            }
+        }
+        // A table taller than its rows stretches those without a height.
+        if let Some(h) = definite_h {
+            let extra = h - (y - y0) - row_h.iter().sum::<f32>() - spacing * nrows as f32;
+            let auto: Vec<usize> = (0..nrows).filter(|&r| children[row_ids[r]].style.height.is_none()).collect();
+            let grow = if auto.is_empty() { (0..nrows).collect() } else { auto };
+            let sum: f32 = grow.iter().map(|&r| row_h[r]).sum();
+            if extra > 0.0 {
+                for &r in &grow {
+                    row_h[r] += if sum > 0.0 { extra * row_h[r] / sum } else { extra / grow.len() as f32 };
                 }
             }
         }

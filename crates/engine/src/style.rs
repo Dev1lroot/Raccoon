@@ -1554,6 +1554,9 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
             }
         }
     }
+    if name == "iframe" && el.attr("frameborder").is_some_and(|b| matches!(b.trim(), "0" | "no")) {
+        push("border-width", "0");
+    }
     if name == "svg" {
         // The proportions are known before the drawing is decoded.
         let vb: Vec<f32> = el.attr("viewbox").or(el.attr("viewBox")).unwrap_or("").split([' ', ',']).filter_map(|n| n.trim().parse().ok()).collect();

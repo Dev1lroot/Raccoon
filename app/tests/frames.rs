@@ -145,3 +145,24 @@ fn frames_that_may_not_be_shown_or_run() {
     assert!(!p.title().contains("RAN"), "{}", p.title());
     assert!(seen.lock().unwrap().iter().any(|r| r == "/deny"));
 }
+
+#[test]
+fn workers() {
+    const PAGES: &[(&str, &str)] = &[
+        ("/w.js", "importScripts('/lib.js');const x=new XMLHttpRequest;x.open('GET','/lib.js',false);x.send();\
+onmessage=e=>{postMessage([typeof document,typeof window,lib,x.responseText.length,e.data.byteLength].join());setTimeout(()=>{throw new Error('late')},0)}"),
+        ("/lib.js", "var lib=5"),
+        ("/shared.js", "let n=0;onconnect=e=>e.ports[0].onmessage=m=>e.ports[0].postMessage(m.data+ ++n)"),
+        ("/", "<!DOCTYPE html><title>-</title><script>const got=[];const say=x=>{got.push(x);document.title=got.join(' ')};\
+const w=new Worker('/w.js');w.onmessage=e=>say('w:'+e.data);w.onerror=e=>{say('error:'+e.message.includes('late'));e.preventDefault()};\
+const b=new ArrayBuffer(9);w.postMessage(b,[b]);say('left:'+b.byteLength);\
+try{new Worker('http://localhost:PORT/w.js')}catch(e){say(e.name)}\
+const s=new SharedWorker('/shared.js');s.port.onmessage=e=>say('s:'+e.data);s.port.postMessage('a');\
+const spin=new Worker(URL.createObjectURL(new Blob(['postMessage(1);for(;;);'])));spin.onmessage=()=>{spin.terminate();say('ended')}</script>"),
+    ];
+    let (port, _) = serve(PAGES);
+    let mut p = Page::open(&format!("http://127.0.0.1:{port}/"));
+    for what in ["left:0", "SecurityError", "w:undefined,undefined,5,9,9", "error:true", "s:a1", "ended"] {
+        p.until(what);
+    }
+}

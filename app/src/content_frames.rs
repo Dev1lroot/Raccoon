@@ -10,6 +10,8 @@ use raccoon_engine::{paint, DisplayItem, Rect};
 
 /// Most frames one document may have.
 const MAX_FRAMES: usize = 48;
+/// Most workers one document may run.
+const MAX_WORKERS: usize = 24;
 /// Frames hold back the page's `load` event for this long at most.
 pub(super) const LOAD_WAIT: Duration = Duration::from_secs(10);
 /// Scroll containers inside frames, as the browser names them.
@@ -33,6 +35,7 @@ pub(super) struct Frame {
 
 pub(super) struct FrameHost {
     pub frames: HashMap<NodeId, Frame>,
+    pub workers: HashMap<WinId, ContentHandle>,
     /// The document may have gained, lost or changed frames.
     pub dirty: bool,
     /// The document has had an `<iframe>` at all.
@@ -48,7 +51,7 @@ pub(super) struct FrameHost {
 
 impl FrameHost {
     pub fn new(settings: Settings, place: Place, frozen: Arc<AtomicBool>, any: bool) -> FrameHost {
-        FrameHost { frames: HashMap::new(), dirty: any, any, lazy: false, settings, place, frozen, regions: Vec::new() }
+        FrameHost { frames: HashMap::new(), workers: HashMap::new(), dirty: any, any, lazy: false, settings, place, frozen, regions: Vec::new() }
     }
 
     pub fn busy(&self) -> bool {
@@ -60,8 +63,8 @@ impl FrameHost {
     }
 
     pub fn broadcast(&self, c: impl Fn() -> Cmd) {
-        for f in self.frames.values() {
-            f.handle.send(c());
+        for h in self.frames.values().map(|f| &f.handle).chain(self.workers.values()) {
+            h.send(c());
         }
     }
 }
@@ -84,7 +87,15 @@ impl Doc {
 
     /// The page's address as other servers may see it in requests.
     pub(super) fn request_referrer(&self) -> Url {
-        if self.opaque() { Url::parse("data:,").unwrap() } else { self.page.url.clone() }
+        let url = &self.page.url;
+        if self.opaque() {
+            Url::parse("data:,").unwrap()
+        } else if url.scheme() == "blob" {
+            // A worker made from a blob acts for the page that made it.
+            Url::parse(&url.origin().ascii_serialization()).unwrap_or_else(|_| url.clone())
+        } else {
+            url.clone()
+        }
     }
 
     /// What `<iframe>` `n` shows; None for an empty one (about:blank), whose
@@ -160,7 +171,7 @@ impl Doc {
                     }
                 }
                 let window = frames::new_id();
-                let place = Place { window, parent: Some(self.frames.place.window), name, sandbox: sandbox.within(self.frames.place.sandbox), allow };
+                let place = Place { window, parent: Some(self.frames.place.window), name, sandbox: sandbox.within(self.frames.place.sandbox), allow, worker: false };
                 let tx = self.inbox.clone();
                 let sink: UpdateSink = Arc::new(move |_, update| {
                     // The rest is of use only to the browser around a tab.
@@ -489,6 +500,56 @@ impl Content {
     }
 }
 
+/// Fetch a script while the calling script waits.
+fn fetch_script(url: Url, referrer: Url, mode: raccoon_net::Mode) -> Result<(Url, String), String> {
+    use raccoon_net::{Credentials, Dest};
+    let what = url.to_string();
+    let req = raccoon_net::Request { url, method: "GET".into(), headers: Vec::new(), body: None, dest: Dest::Script, referrer: Some(referrer), mode, credentials: Credentials::Include };
+    let r = raccoon_net::request(&req)?;
+    if r.status >= 400 {
+        return Err(format!("{what}: HTTP {}", r.status));
+    }
+    let text = raccoon_net::decode_text(&r.body, "text/javascript;charset=utf-8");
+    Ok((r.url, text))
+}
+
+impl Content {
+    /// Become a Worker: an empty document that is never shown, its script
+    /// runtime with a worker's globals, and the script in it.
+    pub(super) fn work(&mut self, url: Url, module: bool, code: Option<String>, referrer: Url) {
+        raccoon_net::set_embedding(frames::ancestors(self.place.window));
+        let got = match code {
+            Some(code) => Ok((url.clone(), code)),
+            None => fetch_script(url.clone(), referrer.clone(), raccoon_net::Mode::Cors).and_then(|(to, code)| {
+                if to.origin() == referrer.origin() || to.scheme() == "data" { Ok((to, code)) } else { Err(format!("{to} is of another origin")) }
+            }),
+        };
+        let (url, code) = match got {
+            Ok(g) => g,
+            Err(e) => {
+                frames::send(self.place.parent.unwrap_or(0), Cmd::WorkerEnd { window: self.place.window, error: Some(e) });
+                return;
+            }
+        };
+        self.nav = 1;
+        let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), ..Default::default() };
+        self.commit(url.clone(), Ok(resp));
+        self.styles_ready = true;
+        self.call_js(|ctx| hook(&ctx, "hookWorkerScope")?.call::<_, ()>(()));
+        self.call_js(move |ctx| {
+            if module {
+                let (_, promise) = declare_module(ctx, url.as_str(), code)?.eval()?;
+                match promise.finish::<Value>() {
+                    Ok(_) | Err(rquickjs::Error::WouldBlock) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                eval_classic(ctx, code, url.as_str()).map(|_| ())
+            }
+        });
+    }
+}
+
 /// Numbers of windows and ports go to scripts as doubles.
 fn id(v: f64) -> u64 {
     v as u64
@@ -543,6 +604,46 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>, doc: &Rc<RefCell<Doc
         d.sync_frames();
         d.valid(node).and_then(|n| d.frames.frames.get(&n)).map_or(0, |f| f.window) as f64
     });
+    // new Worker: its window, 0 if it may not start.
+    def!("workerNew", |d, url: String, module: bool, name: String, code: Option<String>| -> f64 {
+        let Ok(url) = d.page.base.join(&url) else { return -1.0 };
+        let referrer = d.request_referrer();
+        if code.is_none() && url.scheme() != "data" && url.origin() != referrer.origin() {
+            return -2.0;
+        }
+        if d.frames.workers.len() >= MAX_WORKERS || frames::depth(d.frames.place.window) + 1 >= frames::MAX_DEPTH {
+            return 0.0;
+        }
+        let window = frames::new_id();
+        let place = Place { window, parent: Some(d.frames.place.window), name, worker: true, ..d.frames.place.clone() };
+        let handle = ContentHandle::spawn_at(place, window, d.loader.clone(), d.frames.settings.clone(), Arc::new(|_, _| {}), d.visible, d.frames.frozen.clone());
+        handle.send(Cmd::Work { url, module, code, referrer });
+        d.frames.workers.insert(window, handle);
+        window as f64
+    });
+    def!("workerEnd", |d, w: f64| -> () { d.frames.workers.remove(&id(w)); });
+    // An exception a worker did not catch.
+    def!("workerFailed", |d, text: String| -> () {
+        frames::send(d.frames.place.parent.unwrap_or(0), Cmd::WorkerEnd { window: d.frames.place.window, error: Some(text) });
+    });
+    // close() in a worker.
+    def!("workerClose", |d| -> () {
+        frames::send(d.frames.place.parent.unwrap_or(0), Cmd::WorkerEnd { window: d.frames.place.window, error: None });
+    });
+    h.set("isWorker", doc.borrow().frames.place.worker)?;
+    {
+        // importScripts: runs in the global scope, one after the other.
+        let dd = doc.clone();
+        h.set("importScript", Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: String| -> rquickjs::Result<()> {
+            let (url, referrer) = {
+                let d = dd.borrow();
+                (d.page.base.join(&url), d.request_referrer())
+            };
+            let fail = |e: String| rquickjs::Exception::throw_message(&ctx, &format!("importScripts: {e}"));
+            let (url, code) = fetch_script(url.map_err(|e| fail(e.to_string()))?, referrer, raccoon_net::Mode::NoCors).map_err(fail)?;
+            eval_classic(&ctx, code, url.as_str()).map(|_| ())
+        })?)?;
+    }
     def!("portPair", |_d| -> Vec<f64> {
         let (a, b) = frames::port_pair();
         vec![a as f64, b as f64]

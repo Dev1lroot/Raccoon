@@ -69,10 +69,11 @@ pub fn is_frame(tab: u64) -> bool {
     tab >= FIRST
 }
 
-pub fn register(id: WinId, tx: Sender<Cmd>, parent: Option<WinId>, name: &str) {
+/// `child`: the parent's scripts see it as one of its frames.
+pub fn register(id: WinId, tx: Sender<Cmd>, parent: Option<WinId>, name: &str, child: bool) {
     let mut r = reg();
     r.windows.insert(id, Window { tx, parent, name: name.to_owned(), url: None, children: Vec::new() });
-    if let Some(p) = parent.and_then(|p| r.windows.get_mut(&p)) {
+    if let Some(p) = parent.filter(|_| child).and_then(|p| r.windows.get_mut(&p)) {
         p.children.push(id);
     }
 }
@@ -251,12 +252,14 @@ pub struct Place {
     pub sandbox: Sandbox,
     /// `<iframe allow>`: features the page lends the frame.
     pub allow: String,
+    /// Not a document but a script on its own: a Worker of `parent`.
+    pub worker: bool,
 }
 
 impl Place {
     /// A page in a tab.
     pub fn top() -> Place {
-        Place { window: new_id(), parent: None, name: String::new(), sandbox: Sandbox::NONE, allow: String::new() }
+        Place { window: new_id(), parent: None, name: String::new(), sandbox: Sandbox::NONE, allow: String::new(), worker: false }
     }
 }
 
@@ -283,9 +286,9 @@ mod tests {
     fn windows_know_their_place() {
         let (tx, _rx) = channel();
         let (top_id, mid, leaf) = (new_id(), new_id(), new_id());
-        register(top_id, tx.clone(), None, "");
-        register(mid, tx.clone(), Some(top_id), "a-1");
-        register(leaf, tx, Some(mid), "b");
+        register(top_id, tx.clone(), None, "", true);
+        register(mid, tx.clone(), Some(top_id), "a-1", true);
+        register(leaf, tx, Some(mid), "b", true);
         set_url(top_id, &Url::parse("https://shop.example/").unwrap());
         assert_eq!((parent(leaf), top(leaf), depth(leaf)), (Some(mid), top_id, 2));
         assert_eq!(children(top_id), [("a-1".to_string(), mid)]);

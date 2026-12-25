@@ -124,6 +124,32 @@ pub fn load_page(url: &Url, opts: &Options, fonts: &mut FontContext) -> Result<(
     Ok((page, images))
 }
 
+/// Debugging aid: `RACCOON_DEBUG_INPUT="2000 click 30 40; 2500 type abc"`
+/// clicks and types that many milliseconds after the start.
+fn debug_inputs() -> Vec<(Duration, Vec<Cmd>)> {
+    let script = std::env::var("RACCOON_DEBUG_INPUT").unwrap_or_default();
+    let mods = crate::content::Mods::default;
+    script
+        .split(';')
+        .filter_map(|step| {
+            let mut w = step.trim().splitn(3, ' ');
+            let at = Duration::from_millis(w.next()?.parse().ok()?);
+            let (what, arg) = (w.next()?, w.next().unwrap_or(""));
+            let cmds = match what {
+                "click" => {
+                    let (x, y) = arg.split_once(' ')?;
+                    let (x, y) = (x.parse().ok()?, y.parse().ok()?);
+                    vec![Cmd::PointerMove { x, y }, Cmd::MouseDown { x, y, button: 0, mods: mods() }, Cmd::Click { x, y, button: 0, mods: mods() }]
+                }
+                "type" => arg.chars().map(|c| Cmd::Key { key: c.into(), code: String::new(), mods: mods(), text: Some(c.into()) }).collect(),
+                "key" => vec![Cmd::Key { key: arg.into(), code: arg.into(), mods: mods(), text: None }],
+                _ => return None,
+            };
+            Some((at, cmds))
+        })
+        .collect()
+}
+
 /// Load a page the way a browser tab does: in a content thread with its
 /// script sandbox. Returns the last frame once the page has settled.
 pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, HashMap<String, Arc<RgbaImage>>), String> {
@@ -165,12 +191,20 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
     let mut last_change = Instant::now();
     let mut loaded_at: Option<Instant> = None;
     let mut redirects = 0;
+    let mut inputs = debug_inputs();
     loop {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
-        if let (Some(_), Some(t)) = (&frame, loaded_at) {
+        while inputs.first().is_some_and(|(at, _)| start.elapsed() >= *at) {
+            for c in inputs.remove(0).1 {
+                content.send(c);
+            }
+            last_change = now;
+            loaded_at = loaded_at.map(|_| now);
+        }
+        if let (Some(_), Some(t), true) = (&frame, loaded_at, inputs.is_empty()) {
             if now.duration_since(last_change) >= settle || now.duration_since(t) >= settle * 4 {
                 break;
             }

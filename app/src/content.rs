@@ -447,6 +447,8 @@ struct Doc {
     inbox: Sender<Cmd>,
     /// Images fetched for `<img>` elements outside the document, by URL.
     detached_images: HashMap<String, Vec<NodeId>>,
+    /// `blob:` URLs the loader can open.
+    blobs: raccoon_net::BlobUrls,
     media: crate::media::MediaHost,
 }
 
@@ -1656,6 +1658,7 @@ impl Content {
             sockets: HashMap::new(),
             inbox: self.inbox.clone(),
             detached_images: HashMap::new(),
+            blobs: Default::default(),
             media: self.media_host(),
         };
         let doc = Rc::new(RefCell::new(doc));
@@ -5047,6 +5050,11 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             rquickjs::ArrayBuffer::new(ctx, v.unwrap_or_default())
         })?)?;
     }
+    def!("blobAdd", |d, url: String, mime: String, data: rquickjs::TypedArray<'js, u8>| -> () {
+        // SAFETY: no JavaScript runs while the native has the slice.
+        d.blobs.add(url, mime, unsafe { data.as_bytes() }.unwrap_or_default())
+    });
+    def!("blobDrop", |d, url: String| -> () { d.blobs.remove(&url) });
     #[cfg(feature = "gl")]
     if webgl_enabled() {
         use raccoon_gfx::webgl::{Options, Pixels, CALLS};

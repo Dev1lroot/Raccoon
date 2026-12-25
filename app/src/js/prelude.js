@@ -3398,8 +3398,11 @@
     toString() { return this.__rc_href; } toJSON() { return this.__rc_href; }
     static canParse(u, b) { return !!H.urlParse(String(u), b === undefined ? null : String(b)); }
     static parse(u, b) { try { return new URL(u, b); } catch (e) { return null; } }
-    static createObjectURL(b) { const u = "blob:" + (location.origin === "null" ? "null" : location.origin) + "/" + crypto.randomUUID(); BLOB_URLS.set(u, b); return u; }
-    static revokeObjectURL(u) { BLOB_URLS.delete(String(u)); }
+    static createObjectURL(b) { const u = "blob:" + (location.origin === "null" ? "null" : location.origin) + "/" + crypto.randomUUID(); BLOB_URLS.set(u, b);
+      // The loader gets a copy, for images and the like (media is played from here).
+      if (b instanceof Blob && !/^(video|audio)\//.test(b.type)) H.blobAdd(u, b.type, b.__rc_b.length ? b.__rc_b.slice() : new Uint8Array(0));
+      return u; }
+    static revokeObjectURL(u) { if (BLOB_URLS.has(u)) setTimeout(() => H.blobDrop(String(u)), 10000); /* loads that have begun go on */ BLOB_URLS.delete(String(u)); }
   }
   // UTF-8 for real (lone surrogates become U+FFFD, as the spec says).
   function utf8Encode(str) {

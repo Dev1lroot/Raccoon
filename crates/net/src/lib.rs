@@ -380,6 +380,7 @@ pub fn request(r: &Request) -> Result<Response, String> {
             })
         }
         "data" => data_url(url),
+        "blob" => blobs().get(url.as_str()).map(|(t, b)| Response { url: url.clone(), status: 200, content_type: t.clone(), body: b.to_vec(), shared: false }).ok_or_else(|| "no such blob".into()),
         "file" => {
             // Pages from the network may not read local files.
             if r.referrer.as_ref().map_or(false, |p| p.scheme() != "file") {
@@ -501,6 +502,39 @@ fn http_request(r: &Request) -> Result<Response, String> {
         return Ok(Response { url, status, content_type: ct, body: data, shared });
     }
     Err("too many redirects".into())
+}
+
+type Blobs = std::collections::HashMap<String, (String, std::sync::Arc<[u8]>)>;
+
+fn blobs() -> std::sync::MutexGuard<'static, Blobs> {
+    static B: std::sync::OnceLock<std::sync::Mutex<Blobs>> = std::sync::OnceLock::new();
+    B.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The `blob:` URLs one page made; they end with it.
+#[derive(Default)]
+pub struct BlobUrls(std::collections::HashSet<String>);
+
+impl BlobUrls {
+    pub fn add(&mut self, url: String, mime: String, data: &[u8]) {
+        blobs().insert(url.clone(), (mime, data.into()));
+        self.0.insert(url);
+    }
+
+    pub fn remove(&mut self, url: &str) {
+        if self.0.remove(url) {
+            blobs().remove(url);
+        }
+    }
+}
+
+impl Drop for BlobUrls {
+    fn drop(&mut self) {
+        let mut all = blobs();
+        for u in &self.0 {
+            all.remove(u);
+        }
+    }
 }
 
 /// Rough registrable domain (last two labels) for Sec-Fetch-Site.

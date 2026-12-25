@@ -115,3 +115,13 @@ fn cjk_punctuation_does_not_begin_a_line() {
     // Three fit, but "！" takes the character before it along.
     assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 3]);
 }
+
+#[test]
+fn size_containment_hides_the_content_width() {
+    let width = |css: &str| {
+        let l = items(&format!("<div style='float:left;width:auto;height:auto;background:rgb(7,0,0)'><div style='width:auto;{css}'><p style='width:300px;height:9px'></p></div></div>"));
+        l.iter().find_map(|i| if let DisplayItem::Rect { rect, color, .. } = i { (color.r == 7).then_some(rect.w) } else { None }).unwrap_or(0.0)
+    };
+    assert_eq!(width(""), 300.0);
+    assert_eq!(width("container: card / inline-size;padding:0 5px"), 10.0);
+}

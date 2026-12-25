@@ -61,9 +61,13 @@ rust_target() { rustup target list --installed | grep -qx "$1" || rustup target 
 
 icon_png() { # size -> path
   local p="$WORK/icon-$1.png"
-  # Drop the near-transparent haze around the drawing, trim, make square.
-  [ "$p" -nt icon.png ] || convert icon.png -channel A -level 8%,100% +channel -trim +repage \
-    -background none -gravity center -extent "%[fx:max(w,h)*1.03]x%[fx:max(w,h)*1.03]" -resize "$1x$1" -strip "$p"
+  if [ ! "$p" -nt icon.png ]; then
+    # Drop the near-transparent haze around the drawing, trim, make square.
+    local t="$WORK/icon-trimmed.png" side
+    convert icon.png -channel A -level 8%,100% +channel -trim +repage "$t"
+    side="$(identify -format '%[fx:int(max(w,h)*1.03)]' "$t")"
+    convert "$t" -background none -gravity center -extent "${side}x$side" -resize "$1x$1" -strip "$p"
+  fi
   echo "$p"
 }
 

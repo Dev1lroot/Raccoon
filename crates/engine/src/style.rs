@@ -444,6 +444,9 @@ pub struct ComputedStyle {
     pub text_shadow: Option<Arc<Vec<(Color, f32, f32, f32)>>>,
     /// `isolation: isolate` and other reasons for a stacking context.
     pub isolate: bool,
+    /// Inline-size containment (`contain`, `container-type`): the contents
+    /// do not count for the intrinsic width.
+    pub contain_inline: bool,
     pub clip_path: Option<Arc<ClipPath>>,
     pub filter: Option<Arc<Vec<Filter>>>,
     /// skewX / skewY of `transform`, in degrees.
@@ -586,6 +589,7 @@ impl Default for ComputedStyle {
             text_shadow: None,
             text_fill: None,
             isolate: false,
+            contain_inline: false,
             clip_path: None,
             filter: None,
             transform_skew: (0.0, 0.0),
@@ -2929,6 +2933,11 @@ impl<'a> Applier<'a> {
             "mask-composite" | "-webkit-mask-composite" => s.mask_exclude = matches!(id, "exclude" | "xor"),
             "clip-path" | "-webkit-clip-path" => s.clip_path = w.iter().find_map(|c| parse_clip_path(c, &lctx)).map(Arc::new),
             "isolation" => s.isolate = id == "isolate",
+            "container-type" | "contain" | "container" => {
+                // `container: name / type`
+                let from = if name == "container" { w.iter().position(|c| matches!(c, Cv::T(Token::Delim('/')))).map_or(w.len(), |i| i + 1) } else { 0 };
+                s.contain_inline = w[from..].iter().filter_map(|c| c.ident()).any(|i| matches!(i.to_ascii_lowercase().as_str(), "inline-size" | "size" | "strict"));
+            }
             "filter" | "-webkit-filter" => {
                 let f = parse_filters(v, &lctx, s.color);
                 s.filter = (!f.is_empty()).then(|| Arc::new(f));

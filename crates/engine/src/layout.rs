@@ -2107,6 +2107,9 @@ impl LayoutBox {
             let w = w + edges + margin;
             let min = if s.max_width.map_or(false, |m| m.has_pct()) || s.width.map_or(false, |w| w.has_pct()) { 0.0 } else { w };
             (min, w)
+        } else if s.contain_inline && s.width.map_or(true, |w| w.has_pct()) {
+            let w = edges + margin + if s.min_width.has_pct() { 0.0 } else { s.min_width.px };
+            (w, w)
         } else if let Some(w) = s.width.filter(|w| !w.has_pct()) {
             let mut cw = if s.box_sizing_border { (w.px - edges).max(0.0) } else { w.px };
             if let Some(m) = s.max_width.filter(|m| !m.has_pct()) {

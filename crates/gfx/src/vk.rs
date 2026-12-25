@@ -14,6 +14,9 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use crate::{Atlas, Frame, Instance, Renderer};
 
 const FRAMES_IN_FLIGHT: usize = 2;
+/// The atlas, and videos and canvases: shown, or no longer but still in use
+/// by a frame under way.
+const MAX_SETS: u32 = (1 + crate::MAX_MEDIA * (FRAMES_IN_FLIGHT + 1)) as u32;
 const VERT_SPV: &[u8] = include_bytes!("../shaders/vk.vert.spv");
 const FRAG_SPV: &[u8] = include_bytes!("../shaders/vk.frag.spv");
 
@@ -30,6 +33,19 @@ struct FrameRes {
     fence: vk::Fence,
     instances: Option<Buffer>,
     staging: Option<Buffer>,
+    media_staging: Option<Buffer>,
+    /// Textures to destroy once this frame is waited for again.
+    retired: Vec<MediaTex>,
+}
+
+/// The texture of a video or canvas.
+struct MediaTex {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    set: vk::DescriptorSet,
+    size: (u32, u32),
+    version: u64,
 }
 
 struct Swapchain {
@@ -41,6 +57,7 @@ struct Swapchain {
 }
 
 pub struct VkRenderer {
+    media: std::collections::HashMap<u64, MediaTex>,
     _entry: ash::Entry,
     instance: ash::Instance,
     surface_fn: khr::surface::Instance,
@@ -232,6 +249,7 @@ impl VkRenderer {
             desc_pool: vk::DescriptorPool::null(),
             desc_set: vk::DescriptorSet::null(),
             sampler: vk::Sampler::null(),
+            media: Default::default(),
             atlas_image: vk::Image::null(),
             atlas_memory: vk::DeviceMemory::null(),
             atlas_view: vk::ImageView::null(),
@@ -329,7 +347,7 @@ impl VkRenderer {
             .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
             .map_err(vk_err("set layout"))?;
         let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).offset(0).size(8)];
-        let set_layouts = [self.set_layout];
+        let set_layouts = [self.set_layout; 2];
         self.pipeline_layout = d
             .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&push), None)
             .map_err(vk_err("pipeline layout"))?;
@@ -418,7 +436,7 @@ impl VkRenderer {
             let fence = d
                 .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)
                 .map_err(vk_err("fence"))?;
-            self.frames.push(FrameRes { cmd, image_available, fence, instances: None, staging: None });
+            self.frames.push(FrameRes { cmd, image_available, fence, instances: None, staging: None, media_staging: None, retired: Vec::new() });
         }
 
         // Sampler, descriptors.
@@ -433,9 +451,9 @@ impl VkRenderer {
                 None,
             )
             .map_err(vk_err("sampler"))?;
-        let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1)];
+        let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(MAX_SETS)];
         self.desc_pool = d
-            .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
+            .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(MAX_SETS).pool_sizes(&sizes), None)
             .map_err(vk_err("descriptor pool"))?;
         self.desc_set = d
             .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&set_layouts))
@@ -445,46 +463,121 @@ impl VkRenderer {
 
     unsafe fn create_atlas(&mut self, size: u32) -> Result<(), String> {
         self.destroy_atlas();
+        (self.atlas_image, self.atlas_memory, self.atlas_view) = self.create_texture(size, size)?;
+        self.point(self.desc_set, self.atlas_view);
+        self.atlas_size = size;
+        self.atlas_initialized = false;
+        Ok(())
+    }
+
+    unsafe fn create_texture(&self, w: u32, h: u32) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
         let d = &self.device;
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM)
-            .extent(vk::Extent3D { width: size, height: size, depth: 1 })
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        self.atlas_image = d.create_image(&info, None).map_err(vk_err("atlas image"))?;
-        let req = d.get_image_memory_requirements(self.atlas_image);
+        let image = d.create_image(&info, None).map_err(vk_err("texture"))?;
+        let req = d.get_image_memory_requirements(image);
         let mt = self.find_memory(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no device memory")?;
-        self.atlas_memory = d
+        let memory = d
             .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None)
-            .map_err(vk_err("atlas memory"))?;
-        d.bind_image_memory(self.atlas_image, self.atlas_memory, 0).map_err(vk_err("bind atlas"))?;
-        self.atlas_view = d
+            .map_err(vk_err("texture memory"))?;
+        d.bind_image_memory(image, memory, 0).map_err(vk_err("bind texture"))?;
+        let view = d
             .create_image_view(
                 &vk::ImageViewCreateInfo::default()
-                    .image(self.atlas_image)
+                    .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(vk::Format::R8G8B8A8_UNORM)
                     .subresource_range(color_range()),
                 None,
             )
-            .map_err(vk_err("atlas view"))?;
+            .map_err(vk_err("texture view"))?;
+        Ok((image, memory, view))
+    }
+
+    /// Have a descriptor set show a texture.
+    unsafe fn point(&self, set: vk::DescriptorSet, view: vk::ImageView) {
+        let d = &self.device;
         let image_info = [vk::DescriptorImageInfo::default()
             .sampler(self.sampler)
-            .image_view(self.atlas_view)
+            .image_view(view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.desc_set)
+            .dst_set(set)
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&image_info)];
         d.update_descriptor_sets(&write, &[]);
-        self.atlas_size = size;
-        self.atlas_initialized = false;
+    }
+
+    unsafe fn destroy_media(&self, m: MediaTex) {
+        self.device.destroy_image_view(m.view, None);
+        self.device.destroy_image(m.image, None);
+        self.device.free_memory(m.memory, None);
+        let _ = self.device.free_descriptor_sets(self.desc_pool, &[m.set]);
+    }
+
+    /// Bring the textures of videos and canvases up to date.
+    unsafe fn record_media(&mut self, cmd: vk::CommandBuffer, fi: usize, atlas: &Atlas) -> Result<(), String> {
+        // Waited for: nothing uses what was put aside last time.
+        for m in std::mem::take(&mut self.frames[fi].retired) {
+            self.destroy_media(m);
+        }
+        let gone: Vec<u64> = self
+            .media
+            .iter()
+            .filter(|(id, t)| !atlas.media.values().any(|m| m.id == **id && (m.image.width, m.image.height) == t.size))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            let m = self.media.remove(&id).unwrap();
+            self.frames[fi].retired.push(m);
+        }
+        let fresh: Vec<&crate::Media> = atlas.media.values().filter(|m| self.media.get(&m.id).map_or(true, |t| t.version != m.version)).collect();
+        if fresh.is_empty() {
+            if atlas.media.is_empty() {
+                if let Some(b) = self.frames[fi].media_staging.take() {
+                    self.destroy_buffer(b);
+                }
+            }
+            return Ok(());
+        }
+        let bytes: u64 = fresh.iter().map(|m| m.image.pixels.len() as u64).sum();
+        if self.frames[fi].media_staging.as_ref().map_or(true, |b| b.size < bytes) {
+            if let Some(old) = self.frames[fi].media_staging.take() {
+                self.destroy_buffer(old);
+            }
+            self.frames[fi].media_staging = Some(self.create_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?);
+        }
+        let mut at = 0;
+        for m in fresh {
+            let (w, h) = (m.image.width, m.image.height);
+            let known = self.media.contains_key(&m.id);
+            if !known {
+                let (image, memory, view) = self.create_texture(w, h)?;
+                let layouts = [self.set_layout];
+                let set = self
+                    .device
+                    .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&layouts))
+                    .map_err(vk_err("descriptor set"))?[0];
+                self.point(set, view);
+                self.media.insert(m.id, MediaTex { image, memory, view, set, size: (w, h), version: 0 });
+            }
+            let staging = self.frames[fi].media_staging.as_ref().unwrap();
+            std::ptr::copy_nonoverlapping(m.image.pixels.as_ptr(), staging.ptr.add(at as usize), m.image.pixels.len());
+            let t = self.media.get_mut(&m.id).unwrap();
+            t.version = m.version;
+            let image = t.image;
+            self.record_copy(cmd, staging.buffer, at, image, known, (0, 0, w, h));
+            at += m.image.pixels.len() as u64;
+        }
         Ok(())
     }
 
@@ -610,6 +703,55 @@ impl VkRenderer {
         self.create_swapchain()
     }
 
+    /// Record a copy of pixels into a texture (`known`: it has some already).
+    unsafe fn record_copy(&self, cmd: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, image: vk::Image, known: bool, (x0, y0, w, h): (u32, u32, u32, u32)) {
+        let old_layout = if known { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+        let to_dst = [vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(color_range())];
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        let copy = [vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .buffer_row_length(w)
+            .buffer_image_height(h)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
+            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+        self.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy);
+        let to_read = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(color_range())];
+        self.device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+
     /// Record the atlas upload for this frame. Returns whether an upload happened.
     unsafe fn record_atlas_upload(&mut self, cmd: vk::CommandBuffer, fi: usize, atlas: &mut Atlas) -> Result<(), String> {
         if self.atlas_size != atlas.size || self.atlas_image == vk::Image::null() {
@@ -640,51 +782,7 @@ impl VkRenderer {
             let dst = (row * w * 4) as usize;
             std::ptr::copy_nonoverlapping(atlas.pixels.as_ptr().add(src), staging.ptr.add(dst), (w * 4) as usize);
         }
-        let old_layout = if self.atlas_initialized { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
-        let to_dst = [vk::ImageMemoryBarrier::default()
-            .old_layout(old_layout)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.atlas_image)
-            .subresource_range(color_range())];
-        self.device.cmd_pipeline_barrier(
-            cmd,
-            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &to_dst,
-        );
-        let copy = [vk::BufferImageCopy::default()
-            .buffer_offset(0)
-            .buffer_row_length(w)
-            .buffer_image_height(h)
-            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
-            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
-        self.device.cmd_copy_buffer_to_image(cmd, staging.buffer, self.atlas_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy);
-        let to_read = [vk::ImageMemoryBarrier::default()
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.atlas_image)
-            .subresource_range(color_range())];
-        self.device.cmd_pipeline_barrier(
-            cmd,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &to_read,
-        );
+        self.record_copy(cmd, staging.buffer, 0, self.atlas_image, self.atlas_initialized, (x0, y0, w, h));
         self.atlas_initialized = true;
         self.atlas_generation = atlas.generation;
         atlas.dirty = None;
@@ -735,6 +833,7 @@ impl VkRenderer {
             .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
             .map_err(vk_err("begin cmd"))?;
         self.record_atlas_upload(cmd, fi, atlas)?;
+        self.record_media(cmd, fi, atlas)?;
 
         let sc = self.swapchain.as_ref().unwrap();
         let extent = sc.extent;
@@ -747,7 +846,8 @@ impl VkRenderer {
         let d = &self.device;
         d.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-        d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_layout, 0, &[self.desc_set], &[]);
+        d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_layout, 0, &[self.desc_set, self.desc_set], &[]);
+        let mut bound = self.desc_set;
         let viewport = [vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }];
         d.cmd_set_viewport(cmd, 0, &viewport);
         // The frame was built for (frame.width, frame.height); map it onto the swapchain.
@@ -767,6 +867,11 @@ impl VkRenderer {
             let h = ((b.scissor[3] as f32 * sy).ceil() as u32).min(extent.height - y as u32);
             if w == 0 || h == 0 {
                 continue;
+            }
+            let own = self.media.get(&b.media).map_or(self.desc_set, |t| t.set);
+            if own != bound {
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_layout, 1, &[own], &[]);
+                bound = own;
             }
             d.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: w, height: h } }]);
             d.cmd_draw(cmd, 4, b.count, 0, b.start);
@@ -828,7 +933,16 @@ impl Drop for VkRenderer {
                 self.destroy_swapchain(sc);
             }
             let frames = std::mem::take(&mut self.frames);
+            for (_, m) in std::mem::take(&mut self.media) {
+                self.destroy_media(m);
+            }
             for f in frames {
+                for m in f.retired {
+                    self.destroy_media(m);
+                }
+                if let Some(b) = f.media_staging {
+                    self.destroy_buffer(b);
+                }
                 if let Some(b) = f.instances {
                     self.destroy_buffer(b);
                 }

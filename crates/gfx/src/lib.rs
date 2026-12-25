@@ -145,6 +145,8 @@ pub struct Batch {
     pub scissor: [i32; 4],
     pub start: u32,
     pub count: u32,
+    /// The picture with a texture of its own in this run (`Media::id`), or 0.
+    pub media: u64,
 }
 
 #[derive(Default)]
@@ -290,11 +292,19 @@ pub fn decode_image(bytes: &[u8]) -> Option<RgbaImage> {
 /// Lookup of decoded images by absolute URL.
 pub trait ImageSource {
     fn image(&self, url: &str) -> Option<&RgbaImage>;
+    /// The same to keep, if the source can share it.
+    fn shared(&self, _url: &str) -> Option<Arc<RgbaImage>> {
+        None
+    }
 }
 
 impl ImageSource for HashMap<String, Arc<RgbaImage>> {
     fn image(&self, url: &str) -> Option<&RgbaImage> {
         self.get(url).map(|a| a.as_ref())
+    }
+
+    fn shared(&self, url: &str) -> Option<Arc<RgbaImage>> {
+        self.get(url).cloned()
     }
 }
 
@@ -351,7 +361,26 @@ struct Free {
 const BIG: u32 = 200;
 
 /// RGBA atlas holding glyph coverage (as white + alpha) and images.
+/// A video or canvas with a texture of its own: it changes all the time and
+/// may be larger than the atlas has room for.
+pub struct Media {
+    pub id: u64,
+    pub image: Arc<RgbaImage>,
+    /// Goes up with every new picture.
+    pub version: u64,
+    used: bool,
+}
+
+/// Textures of their own at once; more videos and canvases use the atlas.
+pub const MAX_MEDIA: usize = 32;
+/// Every graphics card can do this edge length.
+const MEDIA_EDGE: u32 = 4096;
+
 pub struct Atlas {
+    /// The renderer can draw `media`.
+    pub separate: bool,
+    pub media: HashMap<Arc<str>, Media>,
+    media_id: u64,
     pub size: u32,
     pub pixels: Vec<u8>,
     /// Region modified since the last upload: (x0, y0, x1, y1).
@@ -384,6 +413,9 @@ pub struct Atlas {
 impl Atlas {
     pub fn new(size: u32) -> Atlas {
         Atlas {
+            separate: false,
+            media: HashMap::new(),
+            media_id: 0,
             size,
             pixels: vec![0; (size * size * 4) as usize],
             dirty: Some((0, 0, size, size)),
@@ -614,7 +646,11 @@ impl Atlas {
     /// Replace the pixels of a video frame in place. Frames of one video
     /// keep their size, so they reuse their atlas slot instead of
     /// allocating a new one every frame.
-    pub fn update_image(&mut self, url: &str, src: &RgbaImage) {
+    pub fn update_image(&mut self, url: &str, src: &Arc<RgbaImage>) {
+        if let Some(m) = self.media.get_mut(url) {
+            m.image = src.clone();
+            m.version += 1;
+        }
         let Some(e) = self.images.get(url).copied() else { return };
         if self.fitted(url, src) != (e.w, e.h) {
             // Size changed: drop the entry; it is re-added on the next draw.
@@ -632,6 +668,35 @@ impl Atlas {
             self.pixels[d..d + row].copy_from_slice(&src.pixels[s..s + row]);
         }
         self.mark_dirty(e.x, e.y, e.w, e.h);
+    }
+
+    /// The texture of a video or canvas drawn `want` pixels long, if it gets
+    /// one of its own.
+    fn own_texture(&mut self, url: &Arc<str>, images: &dyn ImageSource) -> Option<u64> {
+        if !self.separate || !url.starts_with(MEDIA_SCHEME) {
+            return None;
+        }
+        // Much smaller on the screen: the atlas reduces it better.
+        let fits = |i: &RgbaImage, want: u32| {
+            let edge = i.width.max(i.height);
+            i.width > 0 && i.height > 0 && edge <= MEDIA_EDGE && edge as f32 <= want as f32 * 2.5
+        };
+        if let Some(m) = self.media.get_mut(url) {
+            if !fits(&m.image, self.want) {
+                return None;
+            }
+            m.used = true;
+            return Some(m.id);
+        }
+        if self.media.len() >= MAX_MEDIA {
+            return None;
+        }
+        let image = images.shared(url).filter(|i| fits(i, self.want))?;
+        self.media_id += 1;
+        self.media.insert(url.clone(), Media { id: self.media_id, image, version: 1, used: true });
+        // Its place in the atlas is not needed any more.
+        self.live.remove(url);
+        Some(self.media_id)
     }
 
     /// The atlas entry of an image by URL, which may be a generated SVG or
@@ -938,6 +1003,8 @@ impl SceneBuilder {
             self.atlas.retry = self.atlas.retry.saturating_sub(1);
         }
         self.atlas.overflowed = false;
+        // Forget videos and canvases that the last frame did not show.
+        self.atlas.media.retain(|_, m| std::mem::take(&mut m.used));
         self.new_batch();
     }
 
@@ -962,10 +1029,11 @@ impl SceneBuilder {
             if last.count == 0 {
                 last.scissor = scissor;
                 last.start = start;
+                last.media = 0;
                 return;
             }
         }
-        self.frame.batches.push(Batch { scissor, start, count: 0 });
+        self.frame.batches.push(Batch { scissor, start, count: 0, media: 0 });
     }
 
     fn push_clip(&mut self, r: [f32; 4]) {
@@ -1208,13 +1276,14 @@ impl SceneBuilder {
                 }
                 DisplayItem::Image { rect, url, radii, opacity } => {
                     let r = tr(rect);
-                    let Some((r, uv)) = self.place_image(r, url, images) else { continue };
+                    let own = self.place_media(r, url, images);
+                    let Some((r, uv)) = (if own { Some((r, [0.0, 0.0, 1.0, 1.0])) } else { self.place_image(r, url, images) }) else { continue };
                     self.push(Instance {
                         rect: r,
                         uv,
                         color: [1.0, 1.0, 1.0, *opacity],
                         radii: scale_radii(*radii, s),
-                        params: [MODE_IMAGE, 0.0, 0.0, 0.0],
+                        params: [MODE_IMAGE, own as u32 as f32, 0.0, 0.0],
                         ..Default::default()
                     });
                 }
@@ -1313,6 +1382,32 @@ impl SceneBuilder {
 
     /// The quad and atlas coordinates of an image drawn at `r`, or None if
     /// it is off screen or not available.
+    /// Have the next quad draw from the texture of a video or canvas; false
+    /// if that is off screen or in the atlas.
+    fn place_media(&mut self, r: [f32; 4], url: &Arc<str>, images: &dyn ImageSource) -> bool {
+        if !self.atlas.separate || !url.starts_with(MEDIA_SCHEME) || !self.visible(&self.xf.map_or(r, |m| mat_bounds(&m, &r))) {
+            return false;
+        }
+        self.atlas.want = self.wanted(r);
+        let Some(id) = self.atlas.own_texture(url, images) else { return false };
+        let last = self.frame.batches.last().map_or(0, |b| b.media);
+        if last != id {
+            if last != 0 {
+                self.new_batch();
+            }
+            if let Some(b) = self.frame.batches.last_mut() {
+                b.media = id;
+            }
+        }
+        true
+    }
+
+    /// The longest edge of a box on the screen.
+    fn wanted(&self, r: [f32; 4]) -> u32 {
+        let zoom = self.xf.map_or(1.0, |m| m[0].hypot(m[1]).max(m[2].hypot(m[3])));
+        (r[2].max(r[3]) * zoom).clamp(1.0, self.atlas.size as f32).ceil() as u32
+    }
+
     fn place_image(&mut self, r: [f32; 4], url: &Arc<str>, images: &dyn ImageSource) -> Option<([f32; 4], [f32; 4])> {
         // Blurs reach out by up to three sigma.
         let grow = paint::parse_fx_url(url).map_or(0.0, |f| f.0 * 3.0 * r[2] + 2.0);
@@ -1320,8 +1415,7 @@ impl SceneBuilder {
         if !self.visible(&self.xf.map_or(b, |m| mat_bounds(&m, &b))) {
             return None;
         }
-        let zoom = self.xf.map_or(1.0, |m| m[0].hypot(m[1]).max(m[2].hypot(m[3])));
-        self.atlas.want = (r[2].max(r[3]) * zoom).clamp(1.0, self.atlas.size as f32).ceil() as u32;
+        self.atlas.want = self.wanted(r);
         let (e, (ex, ey)) = self.atlas.image_by_url(url, images)?;
         let a = self.atlas.size as f32;
         let r = [r[0] - ex * r[2], r[1] - ey * r[3], r[2] * (1.0 + 2.0 * ex), r[3] * (1.0 + 2.0 * ey)];

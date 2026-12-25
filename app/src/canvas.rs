@@ -17,6 +17,8 @@ const MAX_SOURCES: usize = 64;
 
 #[derive(Default)]
 pub struct CanvasHost {
+    /// A WebGL picture is still on its way (see `WebGl::present`).
+    pub waiting: bool,
     /// By element id, or by a number from the page for offscreen ones.
     canvases: HashMap<i64, Entry>,
     /// Decoded images of the page (owned by the window).
@@ -288,10 +290,17 @@ impl CanvasHost {
     /// Canvases drawn on since they were last asked for and got.
     pub fn changed(&mut self, shown: &dyn Fn(i64) -> bool) -> Vec<(i64, RgbaImage)> {
         #[allow(unused_mut)]
+        let mut waiting = false;
+        #[allow(unused_mut)]
         let mut out: Vec<(i64, RgbaImage)> =
             self.canvases.iter_mut().filter(|(id, e)| **id < OFFSCREEN && e.canvas.dirty && shown(**id)).filter_map(|(id, e)| e.canvas.snapshot().map(|i| (*id, i))).collect();
         #[cfg(feature = "gl")]
-        out.extend(self.gl.iter_mut().filter(|(id, _)| **id < OFFSCREEN && shown(**id)).filter_map(|(id, g)| g.present().map(|i| (*id, i))));
+        out.extend(self.gl.iter_mut().filter(|(id, _)| **id < OFFSCREEN && shown(**id)).filter_map(|(id, g)| {
+            let i = g.present();
+            waiting |= g.waiting();
+            i.map(|i| (*id, i))
+        }));
+        self.waiting = waiting;
         out
     }
 }

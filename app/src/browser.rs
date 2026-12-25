@@ -3115,6 +3115,7 @@ impl Browser {
                 }
                 // The new renderer has an empty texture: force a full atlas upload.
                 self.scene.atlas.clear();
+                self.scene.atlas.separate = true;
                 self.gpu = Some(Gpu { renderer, window });
             }
             Err(e) => {

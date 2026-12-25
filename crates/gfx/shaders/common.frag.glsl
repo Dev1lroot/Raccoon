@@ -75,7 +75,8 @@ void main() {
         float a = TEXTURE(u_atlas, v_uv).a;
         c = vec4(v_color.rgb, v_color.a * a);
     } else if (mode == 3) {
-        vec4 t = TEXTURE(u_atlas, v_uv);
+        // Videos and canvases have a texture of their own.
+        vec4 t = v_params.y > 0.5 ? TEXTURE_LOD(u_media, v_uv, 0.0) : TEXTURE_LOD(u_atlas, v_uv, 0.0);
         c = vec4(t.rgb, t.a * v_color.a * mask);
     } else {
         float t;

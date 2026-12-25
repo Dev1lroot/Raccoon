@@ -283,6 +283,18 @@ pub struct Options {
     pub preserve: bool,
 }
 
+/// A picture being copied out of the graphics card.
+struct Grab {
+    buffer: u32,
+    size: usize,
+    sync: *mut c_void,
+    w: u32,
+    h: u32,
+}
+
+/// Pictures under way at once; more only add delay.
+const MAX_GRABS: usize = 2;
+
 pub struct WebGl {
     f: Raw,
     calls: Vec<*const c_void>,
@@ -315,6 +327,10 @@ pub struct WebGl {
     lost: bool,
     /// Drawn on since the last `present`.
     dirty: bool,
+    /// Pictures on their way from the graphics card, oldest first, and
+    /// buffers to use again (name, size).
+    grabs: std::collections::VecDeque<Grab>,
+    spare: Vec<(u32, usize)>,
     extensions: Vec<String>,
     // Dropped last: the driver's functions must outlive nothing here.
     ctx: GlesContext,
@@ -368,6 +384,8 @@ impl WebGl {
             error: 0,
             lost: false,
             dirty: true,
+            grabs: Default::default(),
+            spare: Vec::new(),
             extensions: Vec::new(),
             ctx,
         };
@@ -648,32 +666,143 @@ impl WebGl {
             let (a, b) = v.split_at_mut((h as usize - 1 - y) * row);
             a[y * row..(y + 1) * row].swap_with_slice(&mut b[..row]);
         }
-        if self.opt.alpha && self.opt.premultiplied {
-            for p in v.chunks_exact_mut(4) {
-                let a = p[3] as u32;
-                if a != 255 && a != 0 {
-                    for c in &mut p[..3] {
-                        *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-                    }
-                }
-            }
-        }
+        self.straighten(&mut v);
         (!self.lost).then_some(RgbaImage { width: w, height: h, natural: (w as f32, h as f32), pixels: v })
     }
 
-    /// What to show, if it changed. Unless the page keeps it, the drawing
-    /// buffer is cleared afterwards.
+    /// Premultiplied to straight alpha.
+    fn straighten(&self, v: &mut [u8]) {
+        if !self.opt.alpha || !self.opt.premultiplied {
+            return;
+        }
+        for p in v.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            if a != 255 && a != 0 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+    }
+
+    /// What to show, if there is something new. Where the driver can, the
+    /// picture is copied out while the page goes on, and a later call
+    /// returns it (see `waiting`).
     pub fn present(&mut self) -> Option<RgbaImage> {
-        if !std::mem::take(&mut self.dirty) {
+        if self.lost {
+            self.grabs.clear();
+            self.dirty = false;
             return None;
         }
-        let img = self.pixels()?;
-        if !self.opt.preserve {
+        if !self.dirty && self.grabs.is_empty() {
+            return None;
+        }
+        if !self.ctx.make_current() {
+            return None;
+        }
+        let mut out = None;
+        while self.collect(self.dirty && self.grabs.len() >= MAX_GRABS, &mut out) {}
+        if !std::mem::take(&mut self.dirty) {
+            return out;
+        }
+        if !self.grab() {
+            // What is under way is older than this.
+            while self.collect(true, &mut out) {}
+            out = self.pixels().or(out);
+        }
+        self.after_present();
+        out
+    }
+
+    /// Whether a picture is still on its way.
+    pub fn waiting(&self) -> bool {
+        !self.grabs.is_empty()
+    }
+
+    /// Start to copy the drawing buffer; false if that cannot be done.
+    fn grab(&mut self) -> bool {
+        let f = &self.f;
+        if !self.es3 || f.FenceSync.is_none() || f.ClientWaitSync.is_none() || f.MapBufferRange.is_none() || f.UnmapBuffer.is_none() {
+            return false;
+        }
+        let (w, h) = (self.back.w, self.back.h);
+        let size = w as usize * h as usize * 4;
+        let spare = std::mem::take(&mut self.spare);
+        let mut buffer = 0;
+        for (n, s) in spare {
+            if s == size && buffer == 0 {
+                buffer = n;
+            } else {
+                gl!(self.DeleteBuffers(1, &n));
+            }
+        }
+        let fresh = buffer == 0;
+        if fresh {
+            gl!(self.GenBuffers(1, &mut buffer));
+        }
+        if buffer == 0 {
+            return false;
+        }
+        if !self.resolve() {
+            gl!(self.BindFramebuffer(READ_FB, self.back.fbo));
+        }
+        self.with_pack(TIGHT, |s| {
+            gl!(s.BindBuffer(PACK_BUFFER, buffer));
+            if fresh {
+                // STREAM_READ
+                gl!(s.BufferData(PACK_BUFFER, size as isize, std::ptr::null(), 0x88E1));
+            }
+            gl!(s.ReadPixels(0, 0, w as i32, h as i32, RGBA, UBYTE, std::ptr::null_mut()));
+            gl!(s.BindBuffer(PACK_BUFFER, 0));
+        });
+        self.rebind();
+        let sync = glp!(self.FenceSync(0x9117, 0));
+        if sync.is_null() {
+            gl!(self.DeleteBuffers(1, &buffer));
+            return false;
+        }
+        self.grabs.push_back(Grab { buffer, size, sync, w, h });
+        true
+    }
+
+    /// Take the oldest picture under way if it has arrived, or wait for it.
+    fn collect(&mut self, wait: bool, out: &mut Option<RgbaImage>) -> bool {
+        let Some(g) = self.grabs.front() else { return false };
+        // Flush, so that it does arrive; wait for a second at most.
+        let r = gl!(self.ClientWaitSync(g.sync, 1, if wait { 1_000_000_000 } else { 0 }));
+        if r == 0x911B && !wait {
+            return false;
+        }
+        let g = self.grabs.pop_front().unwrap();
+        gl!(self.DeleteSync(g.sync));
+        if matches!(r, 0x911A | 0x911C) {
+            let before = self.bound(PACK_BUFFER);
+            gl!(self.BindBuffer(PACK_BUFFER, g.buffer));
+            let p = glp!(self.MapBufferRange(PACK_BUFFER, 0, g.size as isize, 1));
+            if !p.is_null() {
+                let row = g.w as usize * 4;
+                // SAFETY: `size` bytes were mapped for reading.
+                let src = unsafe { std::slice::from_raw_parts(p as *const u8, g.size) };
+                let mut v = Vec::with_capacity(g.size);
+                src.chunks_exact(row).rev().for_each(|r| v.extend_from_slice(r));
+                gl!(self.UnmapBuffer(PACK_BUFFER));
+                self.straighten(&mut v);
+                *out = Some(RgbaImage { width: g.w, height: g.h, natural: (g.w as f32, g.h as f32), pixels: v });
+            }
+            gl!(self.BindBuffer(PACK_BUFFER, before));
+        }
+        self.spare.push((g.buffer, g.size));
+        self.check_lost();
+        true
+    }
+
+    /// Unless the page keeps it, the drawing buffer is cleared once shown.
+    fn after_present(&mut self) {
+        if !self.opt.preserve && !self.lost {
             gl!(self.BindFramebuffer(FRAMEBUFFER, self.back_fbo()));
             self.clear_attached();
             self.rebind();
         }
-        Some(img)
     }
 
     /// Run `f` with other `pixelStorei` values for reading and no buffer.
@@ -1845,6 +1974,9 @@ impl Drop for WebGl {
         if self.ctx.make_current() {
             for (_, p) in std::mem::take(&mut self.syncs) {
                 gl!(self.DeleteSync(p));
+            }
+            for g in std::mem::take(&mut self.grabs) {
+                gl!(self.DeleteSync(g.sync));
             }
         }
     }

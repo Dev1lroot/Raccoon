@@ -28,6 +28,8 @@ pub struct GlRenderer {
     vbo_capacity: usize,
     atlas_tex: glow::Texture,
     atlas_generation: u64,
+    /// Textures of videos and canvases by id, with size and version.
+    media: std::collections::HashMap<u64, (glow::Texture, (u32, u32), u64)>,
     u_viewport: Option<glow::UniformLocation>,
     width: u32,
     height: u32,
@@ -43,6 +45,17 @@ fn header(gles: bool) -> &'static str {
     } else {
         "#version 330 core\n"
     }
+}
+
+/// A new texture, bound.
+unsafe fn texture(gl: &glow::Context) -> Result<glow::Texture, String> {
+    let t = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+    Ok(t)
 }
 
 impl GlRenderer {
@@ -105,7 +118,7 @@ impl GlRenderer {
             (
                 glow::FRAGMENT_SHADER,
                 FRAG,
-                "uniform sampler2D u_atlas;\nout vec4 o_color;\n#define IN_VARYING(n) in\n#define FLAT flat\n#define TEXTURE texture\n#define FRAG_OUT o_color\n",
+                "uniform sampler2D u_atlas;\nuniform sampler2D u_media;\nout vec4 o_color;\n#define IN_VARYING(n) in\n#define FLAT flat\n#define TEXTURE texture\n#define TEXTURE_LOD textureLod\n#define FRAG_OUT o_color\n",
             ),
         ] {
             let src = format!("{}{}{}", header(gles), defs, body);
@@ -131,19 +144,17 @@ impl GlRenderer {
         if let Some(loc) = gl.get_uniform_location(program, "u_atlas") {
             gl.uniform_1_i32(Some(&loc), 0);
         }
+        if let Some(loc) = gl.get_uniform_location(program, "u_media") {
+            gl.uniform_1_i32(Some(&loc), 1);
+        }
 
         let vao = gl.create_vertex_array()?;
         let vbo = gl.create_buffer()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
 
-        let atlas_tex = gl.create_texture()?;
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(atlas_tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        let atlas_tex = texture(&gl)?;
 
         gl.enable(glow::BLEND);
         gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
@@ -158,6 +169,7 @@ impl GlRenderer {
             vbo_capacity: 0,
             atlas_tex,
             atlas_generation: 0,
+            media: Default::default(),
             u_viewport,
             width,
             height,
@@ -181,6 +193,40 @@ impl GlRenderer {
             gl.vertex_attrib_pointer_f32(i, 4, glow::FLOAT, false, stride, base + (i as i32) * 16);
             gl.vertex_attrib_divisor(i, 1);
         }
+    }
+
+    unsafe fn upload_media(&mut self, atlas: &Atlas) -> Result<(), String> {
+        let gl = &self.gl;
+        self.media.retain(|id, t| {
+            let keep = atlas.media.values().any(|m| m.id == *id);
+            if !keep {
+                gl.delete_texture(t.0);
+            }
+            keep
+        });
+        for m in atlas.media.values() {
+            let (i, size) = (&m.image, (m.image.width, m.image.height));
+            let data = |p| glow::PixelUnpackData::Slice(Some(p));
+            match self.media.get_mut(&m.id) {
+                Some(t) if t.1 == size => {
+                    if t.2 != m.version {
+                        gl.bind_texture(glow::TEXTURE_2D, Some(t.0));
+                        gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, size.0 as i32, size.1 as i32, glow::RGBA, glow::UNSIGNED_BYTE, data(&i.pixels));
+                        t.2 = m.version;
+                    }
+                }
+                old => {
+                    let t = match old {
+                        Some(t) => t.0,
+                        None => texture(gl)?,
+                    };
+                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0 as i32, size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, data(&i.pixels));
+                    self.media.insert(m.id, (t, size, m.version));
+                }
+            }
+        }
+        Ok(())
     }
 
     unsafe fn upload_atlas(&mut self, atlas: &mut Atlas) {
@@ -245,6 +291,7 @@ impl Renderer for GlRenderer {
                 self.context.make_current(&self.surface).map_err(|e| e.to_string())?;
             }
             self.upload_atlas(atlas);
+            self.upload_media(atlas)?;
             let gl = &self.gl;
             gl.viewport(0, 0, self.width as i32, self.height as i32);
             gl.disable(glow::SCISSOR_TEST);
@@ -264,6 +311,9 @@ impl Renderer for GlRenderer {
             if !bytes.is_empty() {
                 gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
             }
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+            let mut bound = self.atlas_tex;
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
             gl.enable(glow::SCISSOR_TEST);
@@ -273,6 +323,13 @@ impl Renderer for GlRenderer {
                 }
                 let y = self.height as i32 - (b.scissor[1] + b.scissor[3]);
                 gl.scissor(b.scissor[0], y, b.scissor[2], b.scissor[3]);
+                let own = self.media.get(&b.media).map_or(self.atlas_tex, |t| t.0);
+                if own != bound {
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(own));
+                    gl.active_texture(glow::TEXTURE0);
+                    bound = own;
+                }
                 self.bind_attributes(b.start as usize);
                 gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, b.count as i32);
             }
@@ -292,6 +349,9 @@ impl Drop for GlRenderer {
             self.gl.delete_vertex_array(self.vao);
             self.gl.delete_buffer(self.vbo);
             self.gl.delete_texture(self.atlas_tex);
+            for (t, ..) in self.media.values() {
+                self.gl.delete_texture(*t);
+            }
         }
         let _ = CString::new("");
     }

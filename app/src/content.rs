@@ -1351,6 +1351,9 @@ impl Content {
                 at((self.last_anim + self.anim_interval()).max(Instant::now() + Duration::from_secs_f64(ms.min(1e6) / 1000.0)));
             }
         }
+        if self.visible && self.canvas_waiting() {
+            at(Instant::now() + Duration::from_millis(1));
+        }
         if self.pending_move.is_some() {
             at(self.last_move + Duration::from_millis(30));
         }
@@ -2231,6 +2234,9 @@ impl Content {
                 self.flush_move();
             }
         }
+        if self.canvas_waiting() {
+            self.flush_canvases();
+        }
         if self.last_media_poll.elapsed() >= MEDIA_POLL {
             self.poll_media();
         }
@@ -2866,6 +2872,11 @@ impl Content {
             self.last_stats = None;
         }
         self.flush_out();
+    }
+
+    /// Whether a picture is on its way from the graphics card.
+    fn canvas_waiting(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.borrow().canvas.waiting)
     }
 
     /// Send canvases that scripts drew on to the screen.

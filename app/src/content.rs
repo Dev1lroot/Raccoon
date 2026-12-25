@@ -4232,8 +4232,20 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
         "overflow-x" => kebab(&format!("{:?}", s.overflow_x)),
         "overflow-y" => kebab(&format!("{:?}", s.overflow_y)),
         "box-sizing" => (if s.box_sizing_border { "border-box" } else { "content-box" }).into(),
-        "width" => rect().map_or("auto".into(), |r| format!("{}px", r.w)),
-        "height" => rect().map_or("auto".into(), |r| format!("{}px", r.h)),
+        // The used size of what `width` and `height` set.
+        "width" | "height" => match rect() {
+            Some(r) if s.display != raccoon_engine::style::Display::Inline => {
+                let (own, a, b) = if prop == "width" { (r.w, 1, 3) } else { (r.h, 0, 2) };
+                let edges = if s.box_sizing_border {
+                    0.0
+                } else {
+                    // Percentages of padding are of a width not known here.
+                    [a, b].iter().map(|&i| s.border_px(i) + s.padding[i].resolve(0.0)).sum()
+                };
+                format!("{}px", (own - edges).max(0.0))
+            }
+            _ => "auto".into(),
+        },
         "top" | "right" | "bottom" | "left" => {
             let i = ["top", "right", "bottom", "left"].iter().position(|p| *p == prop).unwrap_or(0);
             match s.inset[i] {
@@ -4274,12 +4286,24 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
         "filter" | "clip-path" => "none".into(),
         "pointer-events" => (if s.pointer_events_none { "none" } else { "auto" }).into(),
         p if p.starts_with("animation-") || p.starts_with("transition-") => s.anim.as_deref().unwrap_or(&Default::default()).serialize(p).unwrap_or_default(),
-        "line-height" => "normal".into(),
+        "line-height" => match s.line_height {
+            raccoon_engine::style::LineHeight::Normal => "normal".into(),
+            _ => format!("{}px", s.line_height_px(0.0)),
+        },
+        "letter-spacing" => if s.letter_spacing == 0.0 { "normal".into() } else { format!("{}px", s.letter_spacing) },
+        "flex-grow" => s.flex_grow.to_string(),
+        "flex-shrink" => s.flex_shrink.to_string(),
         "text-align" => kebab(&format!("{:?}", s.text_align)),
-        "border-top-width" => format!("{}px", s.border_width[0]),
-        "border-right-width" => format!("{}px", s.border_width[1]),
-        "border-bottom-width" => format!("{}px", s.border_width[2]),
-        "border-left-width" => format!("{}px", s.border_width[3]),
+        p if p.starts_with("border-") => {
+            let mut parts = p.splitn(3, '-').skip(1);
+            let Some(i) = parts.next().and_then(|side| ["top", "right", "bottom", "left"].iter().position(|x| *x == side)) else { return String::new() };
+            match parts.next() {
+                Some("width") => format!("{}px", s.border_px(i)),
+                Some("style") => kebab(&format!("{:?}", s.border_style[i])),
+                Some("color") => css_color(s.border_color[i].unwrap_or(s.color)),
+                _ => String::new(),
+            }
+        }
         _ => String::new(),
     }
 }

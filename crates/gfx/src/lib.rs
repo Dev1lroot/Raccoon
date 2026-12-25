@@ -553,10 +553,19 @@ impl Atlas {
             cov = out;
             w = w2;
         }
-        let (mut w, mut h, mut pad) = (w, h, 0);
-        if key.blur_q > 0 {
-            let sigma = key.blur_q as f32 / 4.0;
-            pad = (sigma * 3.0).ceil() as u32;
+        let e = self.store_coverage(cov, w, h, key.blur_q)?;
+        let pad = (e.w - w) as f32 / 2.0;
+        let e = GlyphEntry { left: m.xmin as f32 - pad, top: -(m.ymin as f32 + m.height as f32) - pad, ..e };
+        self.glyphs.insert(key, Some(e));
+        Some(e)
+    }
+
+    /// Put the coverage of a shape into the atlas, blurred (with room
+    /// around it for that). The position is left to the caller.
+    fn store_coverage(&mut self, mut cov: Vec<u8>, mut w: u32, mut h: u32, blur_q: u8) -> Option<GlyphEntry> {
+        if blur_q > 0 {
+            let sigma = blur_q as f32 / 4.0;
+            let pad = (sigma * 3.0).ceil() as u32;
             let (w2, h2) = (w + 2 * pad, h + 2 * pad);
             let mut out = vec![0u8; (w2 * h2) as usize];
             for y in 0..h {
@@ -575,17 +584,28 @@ impl Atlas {
             }
         }
         self.mark_dirty(ax, ay, w, h);
-        let e = GlyphEntry { x: ax, y: ay, w, h, left: m.xmin as f32 - pad as f32, top: -(m.ymin as f32 + m.height as f32) - pad as f32, color: false };
-        self.glyphs.insert(key, Some(e));
-        Some(e)
+        Some(GlyphEntry { x: ax, y: ay, w, h, left: 0.0, top: 0.0, color: false })
     }
 
-    /// A glyph of a colour emoji font, scaled to `size`.
+    /// A glyph of a colour emoji font, scaled to `size`; blurred (for a
+    /// shadow), only its shape.
     fn color_glyph(&mut self, face: &raccoon_engine::font::Face, key: GlyphKey, size: f32) -> Option<GlyphEntry> {
         let g = face.color_glyph(key.gid)?;
         let img = image::load_from_memory(&g.png).ok()?.to_rgba8();
         let k = g.scale * size;
         let (w, h) = (((img.width() as f32 * k).round() as u32).max(1), ((img.height() as f32 * k).round() as u32).max(1));
+        if key.blur_q > 0 {
+            let mut cov = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let at = |i: u32, n: u32, of: u32| ((i as f32 + 0.5) * of as f32 / n as f32) as u32;
+                    cov.push(img.get_pixel(at(x, w, img.width()).min(img.width() - 1), at(y, h, img.height()).min(img.height() - 1))[3]);
+                }
+            }
+            let e = self.store_coverage(cov, w, h, key.blur_q)?;
+            let pad = (e.w - w) as f32 / 2.0;
+            return Some(GlyphEntry { left: g.x * size - pad, top: -(g.y * size) - h as f32 - pad, ..e });
+        }
         let src = RgbaImage { width: img.width(), height: img.height(), natural: (0.0, 0.0), pixels: img.into_raw() };
         let e = self.store(&src, w, h)?;
         Some(GlyphEntry { x: e.x, y: e.y, w, h, left: g.x * size, top: -(g.y * size) - h as f32, color: true })
@@ -1156,10 +1176,6 @@ impl SceneBuilder {
                     let mut quads: Vec<([f32; 4], [f32; 4], bool)> = Vec::with_capacity(glyphs.len());
                     for g in glyphs.iter() {
                         let picture = fonts.face(g.face).is_color();
-                        // Pictures have no shadow of their own.
-                        if picture && *blur > 0.0 {
-                            continue;
-                        }
                         let key = GlyphKey { face: g.face, gid: g.gid, size_q, bold: *synthetic_bold && !picture, blur_q };
                         let Some(e) = self.atlas.glyph(fonts, key) else { continue };
                         let (gx, gy) = (bx + g.x * s, by + g.y * s);

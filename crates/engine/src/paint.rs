@@ -527,7 +527,9 @@ fn apply_filters(items: &mut Vec<DisplayItem>, start: usize, filters: &[Filter])
                     }
                 }
             }
-            Filter::DropShadow(color, dx, dy, blur) => {
+            Filter::DropShadow(color, dx, dy, sigma) => {
+                // A standard deviation: half of what box-shadow calls blur.
+                let blur = &(sigma * 2.0);
                 let a = |c: Color| color.with_alpha_mul(c.a as f32 / 255.0);
                 let mut sh: Vec<DisplayItem> = Vec::with_capacity(items.len() - start + 2);
                 sh.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, *dx, *dy]));

@@ -280,6 +280,8 @@ pub enum Feed {
 pub struct Source {
     pub feed: Feed,
     pub demux: Demux,
+    /// Size of the file being downloaded, if known.
+    pub total: Option<u64>,
     pub offset: f64,
     pub got_init: bool,
 }
@@ -419,6 +421,7 @@ impl Player {
         self.sources.push(Source {
             feed,
             demux: Demux::new(),
+            total: None,
             offset: 0.0,
             got_init: false,
         });
@@ -1457,7 +1460,7 @@ pub fn feed(shared: &Shared, limits: &Limits, src: &mut Source, data: &[u8]) -> 
         }
     }
     let mut events = Vec::new();
-    let r = src.demux.push(data, &mut events);
+    let r = src.demux.push(data, src.total, &mut events);
     let offset_us = (src.offset * 1e6) as i64;
     let mut s = shared.lock();
     s.received += data.len() as u64;

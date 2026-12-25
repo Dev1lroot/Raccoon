@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Container detection: WebM/Matroska or MP4, picked from the first bytes.
+//! Container detection: WebM/Matroska, MP4 or bare MP3, picked from the first bytes.
 
-use super::mp4;
+use super::{mp3, mp4};
 use super::webm::{self, Event, TrackInfo};
 
 pub enum Demux {
@@ -9,6 +9,7 @@ pub enum Demux {
     Unknown(Vec<u8>),
     Webm(webm::Demuxer),
     Mp4(mp4::Demuxer),
+    Mp3(mp3::Demuxer),
 }
 
 impl Default for Demux {
@@ -24,7 +25,8 @@ impl Demux {
         Demux::default()
     }
 
-    pub fn push(&mut self, data: &[u8], out: &mut Vec<Event>) -> Result<(), String> {
+    /// `total`: size of the whole file, if it is one and that is known.
+    pub fn push(&mut self, data: &[u8], total: Option<u64>, out: &mut Vec<Event>) -> Result<(), String> {
         if let Demux::Unknown(head) = self {
             head.extend_from_slice(data);
             if head.len() < 8 {
@@ -35,14 +37,17 @@ impl Demux {
                 Demux::Webm(webm::Demuxer::new())
             } else if MP4_BOXES.iter().any(|b| &bytes[4..8] == *b) {
                 Demux::Mp4(mp4::Demuxer::new())
+            } else if mp3::probe(&bytes) {
+                Demux::Mp3(mp3::Demuxer::new())
             } else {
                 return Err("unsupported container".into());
             };
-            return self.push(&bytes, out);
+            return self.push(&bytes, total, out);
         }
         match self {
             Demux::Webm(d) => d.push(data, out),
             Demux::Mp4(d) => d.push(data, out),
+            Demux::Mp3(d) => d.push(data, total, out),
             Demux::Unknown(_) => unreachable!(),
         }
     }
@@ -51,6 +56,7 @@ impl Demux {
         match self {
             Demux::Webm(d) => d.reset_parser(),
             Demux::Mp4(d) => d.reset_parser(),
+            Demux::Mp3(d) => d.reset_parser(),
             Demux::Unknown(h) => h.clear(),
         }
     }
@@ -59,6 +65,7 @@ impl Demux {
         match self {
             Demux::Webm(d) => d.tracks(),
             Demux::Mp4(d) => d.tracks(),
+            Demux::Mp3(d) => d.tracks(),
             Demux::Unknown(_) => &[],
         }
     }
@@ -68,6 +75,7 @@ impl Demux {
     pub fn seek(&mut self, t_us: i64) -> Option<u64> {
         match self {
             Demux::Mp4(d) => d.seek(t_us),
+            Demux::Mp3(d) => d.seek(t_us),
             _ => None,
         }
     }

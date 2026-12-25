@@ -264,6 +264,9 @@ pub struct BoxShadow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipPath {
+    /// The old `clip: rect()`: distances of the edges (top, right, bottom,
+    /// left) from the box's top left corner; None: its own edge.
+    Rect([Option<Len>; 4]),
     /// Insets (top, right, bottom, left) and corner radii.
     Inset([Len; 4], [Len; 4]),
     /// Radii (None: closest-side) and centre.
@@ -571,6 +574,8 @@ pub struct ComputedStyle {
     /// do not count for the intrinsic width.
     pub contain_inline: bool,
     pub clip_path: Option<Arc<ClipPath>>,
+    /// `clip` (only for absolutely positioned boxes; see `clip_shape`).
+    pub clip_rect: Option<Arc<ClipPath>>,
     pub filter: Option<Arc<Vec<Filter>>>,
     /// skewX / skewY of `transform`, in degrees.
     pub transform_skew: (f32, f32),
@@ -723,6 +728,7 @@ impl Default for ComputedStyle {
             svg_own: false,
             contain_inline: false,
             clip_path: None,
+            clip_rect: None,
             filter: None,
             transform_skew: (0.0, 0.0),
             transform_translate: None,
@@ -880,7 +886,7 @@ impl ComputedStyle {
         }
         take!(
             opacity, translate, transform_rotate, rotate_prop, transform_scale, scale_prop, transform_origin, transform_skew, transform_translate, translate_prop, transform_fns,
-            filter, clip_path, box_shadow, z_index, isolate, border_color, border_radius, border_radius_y, outline_width, outline_style, outline_auto, outline_color, outline_offset,
+            filter, clip_path, clip_rect, box_shadow, z_index, isolate, border_color, border_radius, border_radius_y, outline_width, outline_style, outline_auto, outline_color, outline_offset,
             background_color, background_image, background_repeat, background_size, background_position, background_clip, background_origin,
             masked, mask_image, mask_gradient, mask_size, mask_position, mask_repeat, mask_ring, mask_clip, mask_exclude, object_position,
             color, text_shadow, text_fill, text_decoration, text_decoration_color, visibility_hidden, pointer_events_none, cursor_pointer, user_select_none, accent_color,
@@ -3100,6 +3106,13 @@ impl<'a> Applier<'a> {
                 }
             }
             "mask-composite" | "-webkit-mask-composite" => s.mask_exclude = matches!(id, "exclude" | "xor"),
+            "clip" => s.clip_rect = w.iter().find_map(|c| match c {
+                Cv::Func(n, args) if n.eq_ignore_ascii_case("rect") => {
+                    let e: Vec<Option<Len>> = args.iter().filter(|c| !matches!(c, Cv::T(Token::Comma) | Cv::T(Token::Whitespace))).map(|c| parse_len(c, &lctx)).collect();
+                    <[Option<Len>; 4]>::try_from(e).ok().map(|e| Arc::new(ClipPath::Rect(e)))
+                }
+                _ => None,
+            }),
             "clip-path" | "-webkit-clip-path" => s.clip_path = w.iter().find_map(|c| parse_clip_path(c, &lctx)).map(Arc::new),
             n if n.starts_with("animation-") || n.starts_with("transition-") => {
                 let mut a = s.anim.as_deref().cloned().unwrap_or_default();
@@ -3738,6 +3751,7 @@ pub(crate) fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &s
         "background-origin" | "-webkit-background-origin" => s.background_origin = src.background_origin.clone(),
         "mask-clip" | "-webkit-mask-clip" => s.mask_clip = src.mask_clip.clone(),
         "mask-composite" | "-webkit-mask-composite" => s.mask_exclude = src.mask_exclude,
+        "clip" => s.clip_rect = src.clip_rect.clone(),
         "clip-path" | "-webkit-clip-path" => s.clip_path = src.clip_path.clone(),
         "filter" | "-webkit-filter" => s.filter = src.filter.clone(),
         "object-position" => s.object_position = src.object_position,

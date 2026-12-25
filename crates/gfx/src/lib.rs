@@ -373,6 +373,9 @@ pub struct Atlas {
     kept: HashMap<Arc<str>, ImageEntry>,
     /// Images are stored no larger than drawn: there is little room.
     tight: bool,
+    /// Large still pictures are reduced by this if even that is too much
+    /// for all of them to fit.
+    shrink: f32,
     /// Counts down the frames begun since it was cleared.
     retry: u8,
     overflowed: bool,
@@ -394,6 +397,7 @@ impl Atlas {
             live: HashMap::new(),
             kept: HashMap::new(),
             tight: false,
+            shrink: 1.0,
             retry: 0,
             overflowed: false,
         }
@@ -419,15 +423,25 @@ impl Atlas {
         if self.live.is_empty() {
             self.media_edge = self.size * 2 / 3;
             self.tight = false;
+            self.shrink = 1.0;
         } else if self.overflowed && self.retry > 0 {
             let half = self.size / 2 - 4;
+            let media = self.live.keys().filter(|u| u.starts_with(MEDIA_SCHEME)).count();
             if !self.tight {
                 self.tight = true;
-            } else if self.media_edge > half {
+            } else if media > 0 && self.media_edge > half {
                 self.media_edge = half;
             } else {
-                self.media_edge = (self.media_edge * 3 / 4).max(self.size / 8);
+                if media > 0 {
+                    self.media_edge = (self.media_edge * 3 / 4).max(self.size / 8);
+                }
+                if media < self.live.len() {
+                    self.shrink = (self.shrink * 0.75).max(0.2);
+                }
             }
+        } else {
+            // Other pictures by now, perhaps fewer.
+            self.shrink = (self.shrink / 0.75).min(1.0);
         }
         self.retry = 2;
         self.shelves.clear();
@@ -707,7 +721,12 @@ impl Atlas {
         } else {
             // Up to twice the drawn size, so that most size changes fit.
             let want = if self.tight { self.want.max(32) } else { self.want.max(32).next_power_of_two() };
-            quality::atlas_image_edge().min(self.size / 2).min(want)
+            let edge = quality::atlas_image_edge().min(self.size / 2).min(want);
+            if edge > BIG && !url.starts_with(paint::FX_SCHEME) {
+                ((edge as f32 * self.shrink) as u32).max(BIG)
+            } else {
+                edge
+            }
         };
         let scale = (edge as f32 / sw.max(sh) as f32).min(1.0);
         (((sw as f32 * scale).round() as u32).max(1), ((sh as f32 * scale).round() as u32).max(1))
@@ -1369,4 +1388,32 @@ pub trait Renderer {
     fn resize(&mut self, width: u32, height: u32);
     /// Draw `frame`, uploading the dirty part of `atlas` first.
     fn render(&mut self, frame: &Frame, atlas: &mut Atlas) -> Result<(), String>;
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::*;
+
+    #[test]
+    fn many_large_pictures_get_smaller_rather_than_lost() {
+        let img = RgbaImage { width: 900, height: 900, natural: (900.0, 900.0), pixels: vec![9; 900 * 900 * 4] };
+        let urls: Vec<Arc<str>> = (0..9).map(|i| Arc::from(format!("https://x/{i}.png"))).collect();
+        let mut a = Atlas::new(2048);
+        let mut draw = |a: &mut Atlas| {
+            a.overflowed = false;
+            a.want = 900;
+            urls.iter().filter(|u| a.image(u, &img).is_some()).count()
+        };
+        assert!(draw(&mut a) < 9);
+        // As often as the browser tries for one frame.
+        for _ in 0..4 {
+            if !a.overflowed {
+                break;
+            }
+            a.clear();
+            draw(&mut a);
+        }
+        assert!(!a.overflowed);
+        assert_eq!(draw(&mut a), 9);
+    }
 }

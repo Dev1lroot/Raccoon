@@ -1138,6 +1138,17 @@ impl Page {
         Some(r)
     }
 
+    /// Border box of an element without its borders (`clientWidth` and
+    /// `clientHeight`).
+    pub fn client_size(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        let r = self.element_rect(node)?;
+        let s = self.computed_style(node)?;
+        if s.display == style::Display::Inline {
+            return None;
+        }
+        Some(((r.w - s.border_px(1) - s.border_px(3)).max(0.0), (r.h - s.border_px(0) - s.border_px(2)).max(0.0)))
+    }
+
     /// Scroll offset of a scroll container (0, 0 if it is not one).
     pub fn scroll_offset(&self, node: NodeId) -> (f32, f32) {
         self.scroll_regions.iter().find(|r| r.node == node).map_or_else(|| self.scroll_offsets.get(&node).copied().unwrap_or((0.0, 0.0)), |r| (r.x, r.y))

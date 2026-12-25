@@ -406,6 +406,11 @@ impl LayoutBox {
         self.border_box().expand(&self.margin)
     }
 
+    /// Whether `position: absolute` descendants are placed against this box.
+    pub fn holds_absolute(&self) -> bool {
+        self.style.is_positioned() || self.style.transform_fns.is_some()
+    }
+
     pub fn translate(&mut self, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -694,7 +699,11 @@ impl LayoutBox {
 
         // --- Width -----------------------------------------------------
         let content_w = if self.is_replaced() {
-            self.replaced_size(ctx, c.cb_w, c.cb_h).0
+            match c.width {
+                // The size a flex container decided on.
+                WidthMode::Exact(bw) => (bw - edges_h).max(0.0),
+                _ => self.replaced_size(ctx, c.cb_w, c.cb_h).0,
+            }
         } else {
             match c.width {
                 WidthMode::Exact(bw) => (bw - edges_h).max(0.0),
@@ -768,7 +777,17 @@ impl LayoutBox {
         let specified_h = if let Some(bh) = c.height {
             Some((bh - self.padding.v() - self.border.v()).max(0.0))
         } else if self.is_replaced() {
-            Some(self.replaced_size(ctx, c.cb_w, c.cb_h).1)
+            let (w, h) = self.replaced_size(ctx, c.cb_w, c.cb_h);
+            // Made wider or narrower with an automatic height: the
+            // proportions stay.
+            let ratio = s.aspect_ratio.or(match &self.kind {
+                BoxKind::Image { url: Some(u) } => ctx.images.image_size(u).filter(|n| n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1),
+                _ => None,
+            });
+            match ratio {
+                Some(r) if r > 0.0 && (w - content_w).abs() > 0.01 && self.specified_height(c.cb_h).is_none() => Some(self.clamp_height(content_w / r, c.cb_h)),
+                _ => Some(h),
+            }
         } else {
             self.specified_height(c.cb_h).or_else(|| {
                 // aspect-ratio with a definite width
@@ -837,6 +856,17 @@ impl LayoutBox {
         if self.center_v && self.content.h > content_h + 0.5 && !matches!(self.kind, BoxKind::Flex | BoxKind::Grid) {
             let dy = ((self.content.h - content_h) / 2.0).floor();
             crate::scroll::shift_content(self, 0.0, dy);
+            // What is placed against an edge of the box stays there.
+            fn stay(b: &mut LayoutBox, dy: f32) {
+                for ch in &mut b.children {
+                    match ch.style.position {
+                        Position::Absolute | Position::Fixed if ch.style.inset[0].is_some() || ch.style.inset[2].is_some() => ch.translate(0.0, -dy),
+                        Position::Static => stay(ch, dy),
+                        _ => {}
+                    }
+                }
+            }
+            stay(self, dy);
             self.first_baseline = self.first_baseline.map(|b| b + dy);
             self.last_baseline = self.last_baseline.map(|b| b + dy);
         }

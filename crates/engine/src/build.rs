@@ -156,6 +156,12 @@ impl<'a> Builder<'a> {
             && self.styles.get(html).map_or(true, |s| s.overflow == Overflow::Visible)
     }
 
+    /// A checkbox or radio button.
+    fn is_tick(&self, node: NodeId) -> bool {
+        let ty = self.doc.element(node).and_then(|e| e.attr("type")).unwrap_or("");
+        ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+    }
+
     fn kind_for(&self, node: NodeId, style: &ComputedStyle) -> BoxKind {
         let name = self.doc.tag_name(node).unwrap_or("");
         if name == "img" || (name == "input" && self.doc.element(node).and_then(|e| e.attr("type")).map_or(false, |t| t.eq_ignore_ascii_case("image"))) {
@@ -190,6 +196,9 @@ impl<'a> Builder<'a> {
             return BoxKind::Replaced;
         }
         match style.display {
+            // The text of a form control is not a flex item, whatever the
+            // display (Google's search box is a `display: flex` textarea).
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid if is_form_control(name) && !(name == "input" && style.appearance_none && self.is_tick(node)) => BoxKind::Block,
             Display::Flex | Display::InlineFlex => BoxKind::Flex,
             Display::Grid | Display::InlineGrid => BoxKind::Grid,
             Display::Table | Display::InlineTable => BoxKind::Table,
@@ -254,9 +263,7 @@ impl<'a> Builder<'a> {
         }
         // An `appearance: none` checkbox or radio is an ordinary empty box,
         // so its ::before/::after (custom ticks, switch knobs) render.
-        let plain_input = name == "input"
-            && style.appearance_none
-            && matches!(self.doc.element(node).and_then(|e| e.attr("type")).map(|t| t.to_ascii_lowercase()).as_deref(), Some("checkbox" | "radio"));
+        let plain_input = name == "input" && style.appearance_none && self.is_tick(node);
         if is_form_control(&name) && !plain_input {
             self.build_form_control(&mut b, node, &name);
             b.text_baseline = name != "textarea";

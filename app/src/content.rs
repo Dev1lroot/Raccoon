@@ -372,6 +372,127 @@ struct Timer {
     interval: Option<Duration>,
 }
 
+/// What keydown, keypress and keyup events say about a key.
+struct KeyEvent {
+    key: String,
+    code: String,
+    key_code: u32,
+    mods: Mods,
+}
+
+impl KeyEvent {
+    /// `code`: the physical key, if known ("KeyA").
+    fn new(key: &str, code: &str, mods: Mods) -> KeyEvent {
+        let key = match key {
+            "Super" => "Meta",
+            k => k,
+        };
+        let c = key.chars().next().unwrap_or(' ');
+        let single = key.chars().count() == 1;
+        let code = if !code.is_empty() {
+            code.to_owned()
+        } else {
+            // Without it, as on a US keyboard.
+            match c {
+                ' ' if single => "Space".into(),
+                _ if !single => key.to_owned(),
+                c if c.is_ascii_alphabetic() => format!("Key{}", c.to_ascii_uppercase()),
+                c if c.is_ascii_digit() => format!("Digit{c}"),
+                _ => String::new(),
+            }
+        };
+        let named = |k: &str| -> u32 {
+            match k {
+                "Backspace" => 8,
+                "Tab" => 9,
+                "Enter" => 13,
+                "Shift" => 16,
+                "Control" => 17,
+                "Alt" => 18,
+                "Pause" => 19,
+                "CapsLock" => 20,
+                "Escape" => 27,
+                "Space" => 32,
+                "PageUp" => 33,
+                "PageDown" => 34,
+                "End" => 35,
+                "Home" => 36,
+                "ArrowLeft" => 37,
+                "ArrowUp" => 38,
+                "ArrowRight" => 39,
+                "ArrowDown" => 40,
+                "Insert" => 45,
+                "Delete" => 46,
+                "Meta" => 91,
+                "ContextMenu" => 93,
+                "NumLock" => 144,
+                "ScrollLock" => 145,
+                "Semicolon" => 59,
+                "Equal" => 61,
+                "Comma" => 188,
+                "Minus" => 173,
+                "Period" => 190,
+                "Slash" => 191,
+                "Backquote" => 192,
+                "BracketLeft" => 219,
+                "Backslash" => 220,
+                "BracketRight" => 221,
+                "Quote" => 222,
+                k => k.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)).map_or(0, |n| 111 + n),
+            }
+        };
+        let key_code = if !single {
+            named(key)
+        } else if c.is_ascii_alphanumeric() {
+            c.to_ascii_uppercase() as u32
+        } else {
+            // By position: other alphabets and shifted digits.
+            match (code.strip_prefix("Key"), code.strip_prefix("Digit")) {
+                (Some(l), _) | (_, Some(l)) => l.chars().next().map_or(0, |c| c as u32),
+                _ => named(&code),
+            }
+        };
+        KeyEvent { key: key.to_owned(), code, key_code, mods }
+    }
+
+    /// The init dictionary; `ch`: the character, for keypress.
+    fn init<'js>(&self, ctx: &Ctx<'js>, ch: u32) -> rquickjs::Result<Object<'js>> {
+        let o = Object::new(ctx.clone())?;
+        o.set("bubbles", true)?;
+        o.set("cancelable", true)?;
+        o.set("composed", true)?;
+        o.set("key", self.key.as_str())?;
+        o.set("code", self.code.as_str())?;
+        o.set("keyCode", if ch != 0 { ch } else { self.key_code })?;
+        o.set("charCode", if ch == 13 { 0 } else { ch })?;
+        o.set("ctrlKey", self.mods.ctrl)?;
+        o.set("shiftKey", self.mods.shift)?;
+        o.set("altKey", self.mods.alt)?;
+        o.set("metaKey", self.mods.meta)?;
+        Ok(o)
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::{KeyEvent, Mods};
+
+    #[test]
+    fn key_codes_as_in_browsers() {
+        let k = |key, code| {
+            let e = KeyEvent::new(key, code, Mods::default());
+            (e.code, e.key_code)
+        };
+        assert_eq!(k("a", ""), ("KeyA".into(), 65));
+        assert_eq!(k("ф", "KeyA"), ("KeyA".into(), 65));
+        assert_eq!(k("!", "Digit1"), ("Digit1".into(), 49));
+        assert_eq!(k(" ", ""), ("Space".into(), 32));
+        assert_eq!(k("Enter", "Enter"), ("Enter".into(), 13));
+        assert_eq!(k("F5", ""), ("F5".into(), 116));
+        assert_eq!(k(".", "Period"), ("Period".into(), 190));
+    }
+}
+
 struct ScriptJob {
     node: NodeId,
     src: Option<Url>,
@@ -2310,26 +2431,31 @@ impl Content {
                 Task::Key { key, code, mods, text } => {
                     let allowed = Rc::new(Cell::new(true));
                     let a2 = allowed.clone();
-                    let k2 = key.clone();
+                    let ev = Rc::new(KeyEvent::new(&key, &code, mods));
+                    let e2 = ev.clone();
+                    // The character typed, for keypress.
+                    let ch = match key.as_str() {
+                        "Enter" => Some(13),
+                        _ if mods.ctrl || mods.meta => None,
+                        _ => text.as_deref().and_then(|t| t.chars().next()).filter(|c| !c.is_control()).map(|c| c as u32),
+                    };
                     self.call_js(move |ctx| {
                         let f: Function = hook(&ctx, "hookDispatch")?;
-                        let o = Object::new(ctx.clone())?;
-                        o.set("bubbles", true)?;
-                        o.set("cancelable", true)?;
-                        o.set("key", key.as_str())?;
-                        o.set("code", code.as_str())?;
-                        o.set("ctrlKey", mods.ctrl)?;
-                        o.set("shiftKey", mods.shift)?;
-                        o.set("altKey", mods.alt)?;
-                        o.set("metaKey", mods.meta)?;
-                        let ok: bool = f.call((-2, "keydown", o.clone()))?;
+                        let mut ok: bool = f.call((-2, "keydown", e2.init(ctx, 0)?))?;
+                        if let Some(c) = ch.filter(|_| ok) {
+                            ok = f.call((-2, "keypress", e2.init(ctx, c)?))?;
+                        }
                         a2.set(ok);
-                        f.call::<_, Value>((-2, "keyup", o))?;
                         Ok(())
                     });
                     if allowed.get() && self.js.is_some() {
-                        self.native_edit(&k2, text.as_deref(), mods);
+                        self.native_edit(&key, text.as_deref(), mods);
                     }
+                    self.call_js(move |ctx| {
+                        let f: Function = hook(&ctx, "hookDispatch")?;
+                        f.call::<_, Value>((-2, "keyup", ev.init(ctx, 0)?))?;
+                        Ok(())
+                    });
                 }
                 Task::PopState(state) => {
                     self.call_js(move |ctx| {
@@ -3444,6 +3570,31 @@ impl Content {
         }
         let new: String = v.iter().collect();
         let changed = new != old;
+        let input_event = {
+            let it = match key {
+                "Backspace" if word => "deleteWordBackward",
+                "Backspace" => "deleteContentBackward",
+                "Delete" if word => "deleteWordForward",
+                "Delete" => "deleteContentForward",
+                "Enter" => "insertLineBreak",
+                "" => "insertFromPaste",
+                _ => "insertText",
+            };
+            let data = match it {
+                "insertText" | "insertFromPaste" => text.map(|t| format!(",\"data\":{}", crate::idb::json_str(t))).unwrap_or_default(),
+                _ => String::new(),
+            };
+            format!("\"bubbles\":true,\"composed\":true,\"inputType\":\"{it}\"{data}")
+        };
+        if changed && self.js.is_some() {
+            // The page may refuse the edit, or make one of its own.
+            if !self.dispatch_now(n, "beforeinput", format!("{{{input_event},\"cancelable\":true}}")) {
+                return;
+            }
+            if field_value(&doc.borrow(), n) != old || doc.borrow().focus != Some(n) {
+                return;
+            }
+        }
         if changed {
             // Runs of typed characters (or of deletions) undo together.
             let kind = match key {
@@ -3479,21 +3630,21 @@ impl Content {
         }
         self.need_frame = true;
         if changed && self.js.is_some() {
-            let it = match key {
-                "Backspace" if word => "deleteWordBackward",
-                "Backspace" => "deleteContentBackward",
-                "Delete" if word => "deleteWordForward",
-                "Delete" => "deleteContentForward",
-                "Enter" => "insertLineBreak",
-                "" => "insertFromPaste",
-                _ => "insertText",
-            };
-            let data = match it {
-                "insertText" | "insertFromPaste" => text.map(|t| format!(",\"data\":{}", crate::idb::json_str(t))).unwrap_or_default(),
-                _ => String::new(),
-            };
-            self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "input".into(), init: format!("{{\"bubbles\":true,\"composed\":true,\"inputType\":\"{it}\"{data}}}") });
+            self.dispatch_now(n, "input", format!("{{{input_event}}}"));
         }
+    }
+
+    /// Dispatch an event at once; false if the page cancelled it.
+    fn dispatch_now(&mut self, target: NodeId, kind: &'static str, init: String) -> bool {
+        let ok = Rc::new(Cell::new(true));
+        let o2 = ok.clone();
+        self.call_js(move |ctx| {
+            let init: Value = ctx.json_parse(init)?;
+            let f: Function = hook(&ctx, "hookDispatch")?;
+            o2.set(f.call((target.0 as i64, kind, init))?);
+            Ok(())
+        });
+        ok.get()
     }
 
     /// Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y) in a text field.
@@ -4113,6 +4264,13 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
             }
             _ => "none".into(),
         },
+        "background-image" => {
+            let l: Vec<String> = s.background_image.iter().map(|b| match b {
+                raccoon_engine::style::BackgroundImage::Url(u) => format!("url(\"{u}\")"),
+                _ => "none".into(),
+            }).collect();
+            if l.is_empty() { "none".into() } else { l.join(", ") }
+        }
         "filter" | "clip-path" => "none".into(),
         "pointer-events" => (if s.pointer_events_none { "none" } else { "auto" }).into(),
         p if p.starts_with("animation-") || p.starts_with("transition-") => s.anim.as_deref().unwrap_or(&Default::default()).serialize(p).unwrap_or_default(),
@@ -4666,15 +4824,18 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("viewport", |d| -> Vec<f64> { vec![d.viewport.0 as f64, d.viewport.1 as f64] });
     def!("scroll", |d| -> Vec<f64> { vec![0.0, d.scroll_y as f64] });
     // Element scrolling: [scrollLeft, scrollTop, scrollWidth, scrollHeight,
-    // clientWidth, clientHeight]; the last four are 0 when the element is
-    // not a scroll container whose content overflows.
+    // clientWidth, clientHeight]. Without overflow the scrollable size is
+    // the client size; 0 if the element has no box.
     def!("scrollInfo", |d, id: i64| -> Vec<f64> {
         let Some(n) = d.valid(id) else { return vec![0.0; 6] };
         d.ensure_layout();
         let (x, y) = d.page.scroll_offset(n);
         match d.page.scroll_regions.iter().find(|r| r.node == n) {
             Some(r) => vec![x as f64, y as f64, (r.rect.w + r.max_x) as f64, (r.rect.h + r.max_y) as f64, r.rect.w as f64, r.rect.h as f64],
-            None => vec![x as f64, y as f64, 0.0, 0.0, 0.0, 0.0],
+            None => {
+                let (w, h) = d.page.client_size(n).map_or((0.0, 0.0), |s| (s.0 as f64, s.1 as f64));
+                vec![x as f64, y as f64, w, h, w, h]
+            }
         }
     });
     def!("scrollElementTo", |d, id: i64, x: f64, y: f64| -> () {

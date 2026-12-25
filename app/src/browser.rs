@@ -396,6 +396,8 @@ pub struct Browser {
     last_title: String,
     /// The atlas was too small for the last frame: when to clear it again.
     atlas_retry: Option<Instant>,
+    /// `code` of the key being handled ("KeyA").
+    key_position: String,
     renderer_logged: bool,
     #[cfg(not(target_os = "android"))]
     clipboard: Option<arboard::Clipboard>,
@@ -475,6 +477,7 @@ impl Browser {
             cursor: CursorIcon::Default,
             last_title: String::new(),
             atlas_retry: None,
+            key_position: String::new(),
             renderer_logged: false,
             #[cfg(not(target_os = "android"))]
             clipboard: arboard::Clipboard::new().ok(),
@@ -3001,7 +3004,7 @@ impl Browser {
             if let Some(k) = name {
                 let m = self.modifiers;
                 let mods = Mods { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() };
-                t.content.send(Cmd::Key { key: k, code: String::new(), mods, text: text.map(str::to_owned) });
+                t.content.send(Cmd::Key { key: k, code: self.key_position.clone(), mods, text: text.map(str::to_owned) });
             }
         }
         if editing {
@@ -3337,6 +3340,10 @@ impl ApplicationHandler<UserEvent> for Browser {
                         Key::Character(c) if c == "\n" || c == "\r" => Key::Named(NamedKey::Enter),
                         Key::Character(c) if c == "\t" => Key::Named(NamedKey::Tab),
                         k => k.clone(),
+                    };
+                    self.key_position = match event.physical_key {
+                        winit::keyboard::PhysicalKey::Code(c) => format!("{c:?}"),
+                        _ => String::new(),
                     };
                     self.key(&key, text.as_deref(), event_loop);
                 }

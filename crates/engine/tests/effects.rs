@@ -163,3 +163,26 @@ fn svg_proportions_come_from_the_view_box() {
     let w = l.iter().find_map(|i| if let DisplayItem::Rect { rect, color, .. } = i { (color.r == 7).then_some(rect.w) } else { None });
     assert_eq!(w, Some(40.0));
 }
+
+#[test]
+fn flex_sizes_images_and_leaves_form_controls_alone() {
+    let html = "<style>body{margin:0}.f{display:flex;width:500px}img{flex:0 1 200px;height:auto;min-width:0}textarea{display:flex;padding:0;border:0}\
+        button{position:relative;display:block;height:60px;padding:0;border:0}button div{position:absolute;inset:0;background:rgb(7,0,0)}</style>\
+        <div class=f><img src='x.png'></div><textarea>typed</textarea><button>b<div></div></button>";
+    let mut fonts = FontContext::new();
+    let mut page = Page::new(Url::parse("https://e.test/").unwrap(), html);
+    page.layout(&mut fonts, 800.0, 600.0);
+    page.set_image_size(&Url::parse("https://e.test/x.png").unwrap(), 400.0, 100.0);
+    page.layout(&mut fonts, 800.0, 600.0);
+    let node = |p: &Page, tag: &str| p.doc.elements_by_tag(tag)[0];
+    let (img, button) = (node(&page, "img"), node(&page, "button"));
+    let r = page.element_rect(img).unwrap();
+    assert_eq!((r.w, r.h), (200.0, 50.0));
+    let b = page.element_rect(button).unwrap();
+    let l = page.display_list(&fonts).unwrap();
+    // The box behind a button's text covers the button.
+    let back = l.items.iter().find_map(|i| if let DisplayItem::Rect { rect, color, .. } = i { (color.r == 7).then_some(*rect) } else { None }).unwrap();
+    assert_eq!((back.y, back.h), (b.y, b.h));
+    let glyphs = l.items.iter().filter(|i| matches!(i, DisplayItem::Glyphs { .. })).count();
+    assert!(glyphs >= 2, "the text of the textarea and of the button");
+}

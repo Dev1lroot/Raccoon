@@ -177,6 +177,20 @@ enum TextLayer {
 struct Clip {
     rect: Rect,
     radii: Radii,
+    /// Applies to `position: absolute` boxes below, too: the clipping box
+    /// is, or is around, their containing block.
+    abs: bool,
+}
+
+/// The clips that apply to `c`, of those that its parent is under. What is
+/// placed against a box further out is not clipped by the boxes between
+/// (CSS 2.1 §11.1.1); fixed boxes only by the viewport.
+fn clips_for(c: &LayoutBox, clips: &[Clip]) -> Vec<Clip> {
+    match c.style.position {
+        Position::Fixed => Vec::new(),
+        Position::Absolute => clips.iter().filter(|k| k.abs).copied().collect(),
+        _ => clips.to_vec(),
+    }
 }
 
 impl Clip {
@@ -229,6 +243,11 @@ struct Deferred<'a> {
 
 type DisplayList_ = Vec<DisplayItem>;
 
+/// The `clip` property, where it applies.
+fn clip_rect_of(s: &ComputedStyle) -> Option<&ClipPath> {
+    s.clip_rect.as_deref().filter(|_| matches!(s.position, Position::Absolute | Position::Fixed))
+}
+
 /// Whether a box forms its own stacking context (CSS 2.1 §9.9.1 plus the
 /// common modern triggers): positioned with a z-index, fixed or sticky,
 /// translucent, transformed, filtered, clipped or masked.
@@ -241,6 +260,7 @@ fn forms_stacking_context(b: &LayoutBox) -> bool {
         || s.translate.is_some()
         || matrix_of(b).is_some()
         || s.clip_path.is_some()
+        || clip_rect_of(s).is_some()
         || s.filter.is_some()
         || s.masked
         || s.isolate
@@ -731,7 +751,7 @@ impl<'a> Painter<'a> {
         let s = &b.style;
         let bb = b.border_box();
         let mut ends = Vec::new();
-        if let Some(cp) = s.clip_path.as_deref() {
+        for cp in [s.clip_path.as_deref(), clip_rect_of(s)].into_iter().flatten() {
             let at = |p: &(crate::values::Len, crate::values::Len)| (p.0.resolve(bb.w), p.1.resolve(bb.h));
             let oval = |(cx, cy): (f32, f32), rx: f32, ry: f32| {
                 let r = pack_radius(rx, ry);
@@ -740,11 +760,16 @@ impl<'a> Painter<'a> {
             let near = |(cx, cy): (f32, f32)| (cx.min(bb.w - cx).max(0.0), cy.min(bb.h - cy).max(0.0));
             let mask = |body: String| DisplayItem::PushMask { rect: bb, url: svg_mask(bb.w, bb.h, &body) };
             let item = match cp {
+                ClipPath::Rect(e) => {
+                    let at = |i: usize, own: f32| e[i].map_or(own, |l| l.resolve(0.0));
+                    let (t, r, b, l) = (at(0, 0.0), at(1, bb.w), at(2, bb.h), at(3, 0.0));
+                    DisplayItem::PushClip(Rect::new(bb.x + l, bb.y + t, (r - l).max(0.0), (b - t).max(0.0)))
+                }
                 ClipPath::Inset(i, r) => {
                     let (t, rt, bt, l) = (i[0].resolve(bb.h), i[1].resolve(bb.w), i[2].resolve(bb.h), i[3].resolve(bb.w));
                     let rect = Rect::new(bb.x + l, bb.y + t, (bb.w - l - rt).max(0.0), (bb.h - t - bt).max(0.0));
                     let lim = rect.w.min(rect.h) / 2.0;
-                    Clip { rect, radii: r.map(|x| x.resolve(bb.w).clamp(0.0, lim)) }.item()
+                    Clip { rect, radii: r.map(|x| x.resolve(bb.w).clamp(0.0, lim)), abs: false }.item()
                 }
                 ClipPath::Circle(r, p) => {
                     let c = at(p);
@@ -872,7 +897,7 @@ impl<'a> Painter<'a> {
             self.out.push(make(clip, radii));
             return;
         }
-        self.out.push(Clip { rect: clip, radii }.item());
+        self.out.push(Clip { rect: clip, radii, abs: false }.item());
         // The first tile touching the clip box, and where to stop.
         let range = |p: f32, lo: f32, hi: f32, t: f32, rep: bool| if rep { (p - ((p - lo) / t).ceil() * t, hi - 0.01) } else { (p, p + 0.1) };
         let (x_start, x_end) = range(ox, clip.x, clip.right(), tw, rx);
@@ -1286,7 +1311,7 @@ impl<'a> Painter<'a> {
                     let r = Rect::new(cr.x + px.resolve(cr.w - w), cr.y + py.resolve(cr.h - h), w, h);
                     let clip = cover || radii.iter().any(|r| *r != 0.0);
                     if clip {
-                        self.out.push(Clip { rect: cr, radii }.item());
+                        self.out.push(Clip { rect: cr, radii, abs: false }.item());
                     }
                     self.out.push(DisplayItem::Image { rect: r, url, radii: [0.0; 4], opacity });
                     if clip {
@@ -1315,7 +1340,7 @@ impl<'a> Painter<'a> {
         let clip = b.style.overflow != Overflow::Visible && !matches!(b.kind, BoxKind::Image { .. });
         if clip {
             let pb = b.padding_box();
-            let c = Clip { rect: pb, radii: BgArea::of(b).radii_for(&pb) };
+            let c = Clip { rect: pb, radii: BgArea::of(b).radii_for(&pb), abs: b.holds_absolute() };
             self.out.push(c.item());
             clips.push(c);
         }
@@ -1515,17 +1540,18 @@ impl<'a> Painter<'a> {
     /// Queue a positioned child for its stacking context's z-order pass.
     fn defer_positioned<'b>(&mut self, c: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Clip>) {
         let order = deferred.len();
+        let mut inner = clips_for(c, clips);
         if forms_stacking_context(c) {
-            deferred.push(Deferred { z: c.style.z_index.unwrap_or(0), order, b: c, opacity, clips: clips.clone(), painted: None });
+            deferred.push(Deferred { z: c.style.z_index.unwrap_or(0), order, b: c, opacity, clips: inner, painted: None });
             return;
         }
         // z-index: auto paints at layer 0 in tree order like a stacking
         // context would, but its positioned descendants take part in the
         // enclosing context (so they can rise above later siblings).
-        deferred.push(Deferred { z: 0, order, b: c, opacity, clips: clips.clone(), painted: None });
+        deferred.push(Deferred { z: 0, order, b: c, opacity, clips: inner.clone(), painted: None });
+        inner.iter_mut().for_each(|k| k.abs = true);
         let mut buf = Vec::new();
         std::mem::swap(&mut buf, &mut self.out);
-        let mut inner = clips.clone();
         self.paint_flow(c, opacity, deferred, &mut inner, false);
         std::mem::swap(&mut buf, &mut self.out);
         deferred[order].painted = Some(buf);
@@ -1750,7 +1776,7 @@ struct HitEntry<'a> {
     /// Sticky shift of this box for the current page scroll.
     sdy: f32,
     /// In page coordinates as shown (sticky shifts included).
-    clips: Vec<Rect>,
+    clips: Vec<Clip>,
 }
 
 /// Page scroll and viewport height, for sticky shifts.
@@ -1766,13 +1792,13 @@ struct HitDeferred<'a> {
     b: &'a LayoutBox,
     fixed: bool,
     sdy: f32,
-    clips: Vec<Rect>,
+    clips: Vec<Clip>,
     /// Entries of a `z-index: auto` positioned box, collected in place.
     collected: Option<Vec<HitEntry<'a>>>,
 }
 
 /// Boxes in the order `build_display_list` paints them (same stacking rules).
-fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &mut Vec<Rect>, out: &mut Vec<HitEntry<'a>>, deferred: &mut Vec<HitDeferred<'a>>) {
+fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &mut Vec<Clip>, out: &mut Vec<HitEntry<'a>>, deferred: &mut Vec<HitDeferred<'a>>) {
     let fixed = fixed || b.fixed;
     let sdy = match b.vsticky {
         Some(st) if !fixed => sdy + st.shift(port.scroll_y, port.h),
@@ -1783,7 +1809,7 @@ fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &
     if clip {
         let mut pb = b.padding_box();
         pb.y += sdy;
-        clips.push(pb);
+        clips.push(Clip { rect: pb, radii: [0.0; 4], abs: b.holds_absolute() });
     }
     let inline_children: Vec<usize> = match &b.ifc {
         Some(ifc) => ifc.atoms.iter().filter_map(|a| if let Atom::Box(i) = a { Some(*i as usize) } else { None }).collect(),
@@ -1794,10 +1820,11 @@ fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &
         if paints_deferred(c) {
             let order = deferred.len();
             let ctx = forms_stacking_context(c);
-            deferred.push(HitDeferred { z: if ctx { c.style.z_index.unwrap_or(0) } else { 0 }, order, b: c, fixed, sdy, clips: clips.clone(), collected: None });
+            let mut inner_clips = clips_for(c, clips);
+            deferred.push(HitDeferred { z: if ctx { c.style.z_index.unwrap_or(0) } else { 0 }, order, b: c, fixed, sdy, clips: inner_clips.clone(), collected: None });
             if !ctx {
                 let mut inner_out = Vec::new();
-                let mut inner_clips = clips.clone();
+                inner_clips.iter_mut().for_each(|k| k.abs = true);
                 hit_flow(c, fixed, sdy, port, &mut inner_clips, &mut inner_out, deferred);
                 deferred[order].collected = Some(inner_out);
             }
@@ -1815,10 +1842,11 @@ fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &
     }
 }
 
-fn hit_context<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &[Rect], out: &mut Vec<HitEntry<'a>>) {
+fn hit_context<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &[Clip], out: &mut Vec<HitEntry<'a>>) {
     let mut deferred = Vec::new();
     let mut flow = Vec::new();
-    let mut cl = clips.to_vec();
+    // The box is a containing block for all below, or handled its own.
+    let mut cl: Vec<Clip> = clips.iter().map(|k| Clip { abs: k.abs || b.holds_absolute(), ..*k }).collect();
     hit_flow(b, fixed, sdy, port, &mut cl, &mut flow, &mut deferred);
     deferred.sort_by(|a, b| a.z.cmp(&b.z).then(a.order.cmp(&b.order)));
     let (neg, pos): (Vec<_>, Vec<_>) = deferred.into_iter().partition(|d| d.z < 0);
@@ -1849,7 +1877,7 @@ pub fn hit_test(root: &LayoutBox, x: f32, y: f32, scroll_y: f32, viewport_h: f32
         let b = e.b;
         // Fixed boxes are laid out in viewport space.
         let (px, py) = if e.fixed { (x, y) } else { (x, y + scroll_y) };
-        if !e.clips.iter().all(|c| c.contains(px, py)) {
+        if !e.clips.iter().all(|c| c.rect.contains(px, py)) {
             continue;
         }
         // Sticky boxes are drawn shifted from where they were laid out.

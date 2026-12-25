@@ -45,7 +45,8 @@ fn is_container(b: &LayoutBox) -> bool {
 
 /// Right and bottom edges of what `b` holds in its scrollable area.
 /// Nested scroll containers count with their own box only.
-fn extent(b: &LayoutBox, right: &mut f32, bottom: &mut f32) {
+/// `holds`: absolutely positioned boxes in `b` belong to the container.
+fn extent(b: &LayoutBox, holds: bool, right: &mut f32, bottom: &mut f32) {
     for l in &b.lines {
         *right = right.max(l.rect.right());
         *bottom = bottom.max(l.rect.bottom());
@@ -60,7 +61,7 @@ fn extent(b: &LayoutBox, right: &mut f32, bottom: &mut f32) {
         }
     }
     for c in &b.children {
-        if c.fixed {
+        if c.fixed || (c.style.position == Position::Absolute && !holds) {
             continue;
         }
         let mb = c.margin_box();
@@ -69,7 +70,19 @@ fn extent(b: &LayoutBox, right: &mut f32, bottom: &mut f32) {
             *bottom = bottom.max(mb.bottom());
         }
         if !is_container(c) {
-            extent(c, right, bottom);
+            extent(c, holds || c.holds_absolute(), right, bottom);
+        }
+    }
+}
+
+/// The absolutely positioned boxes in `b` that belong to a box around it:
+/// they do not scroll with the content of `b`.
+fn outsiders(b: &mut LayoutBox, f: &mut dyn FnMut(&mut LayoutBox)) {
+    for c in &mut b.children {
+        if c.style.position == Position::Absolute {
+            f(c);
+        } else if !c.holds_absolute() {
+            outsiders(c, f);
         }
     }
 }
@@ -144,10 +157,9 @@ pub fn apply(root: &mut LayoutBox, offsets: &mut HashMap<NodeId, (f32, f32)>, fr
             let (ax, ay) = b.scroll_applied;
             // Extent of the content, in unscrolled positions.
             let (mut right, mut bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-            extent(b, &mut right, &mut bottom);
-            let (right, bottom) = ((right + ax).max(pb.right()), (bottom + ay).max(pb.bottom()));
-            let max_x = (right + b.padding.r - pb.right()).max(0.0);
-            let max_y = (bottom + b.padding.b - pb.bottom()).max(0.0);
+            extent(b, b.holds_absolute(), &mut right, &mut bottom);
+            let max_x = (right + ax + b.padding.r - pb.right()).max(0.0);
+            let max_y = (bottom + ay + b.padding.b - pb.bottom()).max(0.0);
             let want = offsets.get(&node).copied().unwrap_or((0.0, 0.0));
             let (x, y) = (want.0.clamp(0.0, max_x), want.1.clamp(0.0, max_y));
             if offsets.contains_key(&node) {
@@ -155,6 +167,9 @@ pub fn apply(root: &mut LayoutBox, offsets: &mut HashMap<NodeId, (f32, f32)>, fr
             }
             if (x, y) != (ax, ay) {
                 shift_content(b, ax - x, ay - y);
+                if !b.holds_absolute() {
+                    outsiders(b, &mut |c| c.translate(x - ax, y - ay));
+                }
                 b.scroll_applied = (x, y);
             }
             if max_x > 0.5 || max_y > 0.5 {

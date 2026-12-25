@@ -9,6 +9,7 @@
 pub mod avdec;
 pub mod demux;
 pub mod libs;
+pub mod mp3;
 pub mod mp4;
 pub mod player;
 pub mod webm;
@@ -87,6 +88,9 @@ impl MediaHost {
 pub fn supports(ty: &str, limits: &Limits, mse: bool) -> &'static str {
     let mut parts = ty.split(';');
     let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(mime.as_str(), "audio/mpeg" | "audio/mp3") {
+        return if !mse && libs::av_caps().mp3 { "maybe" } else { "" };
+    }
     let (video, audio, mp4) = match mime.as_str() {
         "video/webm" => (true, true, false),
         "audio/webm" => (false, true, false),
@@ -225,6 +229,7 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
             let mut src = Source {
                 feed: Feed::Both,
                 demux: demux::Demux::new(),
+                total: None,
                 offset: 0.0,
                 got_init: false,
             };
@@ -303,12 +308,19 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
                     }
                 };
                 let whole = resp.status == 200;
+                let range = resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-range")).map(|h| h.1.clone());
                 let body = if whole && offset > 0 {
                     // The server ignored the range: skip what we already have.
                     resp.body.get(offset as usize..).unwrap_or(&[]).to_vec()
                 } else {
                     resp.body
                 };
+                src.total = src.total.or_else(|| {
+                    if whole || (body.len() as u64) < CHUNK {
+                        return Some(offset + body.len() as u64);
+                    }
+                    range.as_deref().and_then(|r| r.rsplit('/').next()).and_then(|n| n.trim().parse().ok())
+                });
                 match player::feed(&shared, &limits, &mut src, &body) {
                     Ok(Some(jump)) => {
                         // The container asks for another part of the file

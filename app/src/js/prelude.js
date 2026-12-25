@@ -1225,7 +1225,23 @@
   reflectUrl(HTMLScriptElement, ["src"]);
   reflect(HTMLScriptElement, ["type", "charset", "crossOrigin", "integrity", "nonce", "referrerPolicy"]);
   reflectBool(HTMLScriptElement, ["async", "defer", "noModule"]);
-  class HTMLLinkElement extends HTMLElement { get relList() { return new DOMTokenList(this, "rel"); } get sheet() { return null; } }
+  class HTMLLinkElement extends HTMLElement { get relList() { return new DOMTokenList(this, "rel"); } 
+    get sheet() {
+      if (!this.isConnected || !/(^|\s)stylesheet(\s|$)/i.test(this.getAttribute("rel") || "") || !this.href) return null;
+      let s = SHEETS.get(this);
+      if (!s) {
+        // Rules added by scripts go into a sheet of their own after it.
+        s = new CSSStyleSheet(); s.href = this.href;
+        Object.defineProperty(s, "ownerNode", { value: this });
+        s.__rc_sync = () => {
+          if (!s.__rc_extra) { s.__rc_extra = G.document.createElement("style"); this.parentNode.insertBefore(s.__rc_extra, this.nextSibling); }
+          s.__rc_extra.textContent = s.__rc_rules.join("\n");
+        };
+        SHEETS.set(this, s);
+      }
+      return s;
+    }
+  }
   reflectUrl(HTMLLinkElement, ["href"]);
   reflect(HTMLLinkElement, ["rel", "media", "type", "as", "crossOrigin", "integrity", "sizes", "hreflang"]);
   const SHEETS = new WeakMap();
@@ -1258,7 +1274,8 @@
   function syncAdopted() { H.setAdoptedCss(ADOPTED.map(s => s.__rc_rules.join("\n")).join("\n")); }
   class HTMLStyleElement extends HTMLElement {
     get sheet() {
-      if (!this.isConnected) return null;
+      // Also for one in the document of a frame or of createHTMLDocument().
+      if (!this.isConnected && !this.parentNode) return null;
       let s = SHEETS.get(this);
       if (!s) { s = new CSSStyleSheet(); s.__rc_owner = this; SHEETS.set(this, s); }
       return s;

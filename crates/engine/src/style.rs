@@ -367,6 +367,12 @@ pub struct ComputedStyle {
     pub font_italic: bool,
     /// `font-variation-settings` ([`crate::font::intern_variations`]).
     pub font_variations: u16,
+    /// `font-feature-settings`, interned the same way.
+    pub font_features: u16,
+    /// `font-optical-sizing: auto`.
+    pub optical_sizing: bool,
+    /// `text-wrap: balance`.
+    pub text_balance: bool,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     /// `direction: rtl` (inherited).
@@ -534,6 +540,9 @@ impl Default for ComputedStyle {
             font_weight: 400,
             font_italic: false,
             font_variations: 0,
+            font_features: 0,
+            optical_sizing: true,
+            text_balance: false,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             rtl: false,
@@ -669,6 +678,9 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             font_italic: parent.font_italic,
             font_variations: parent.font_variations,
+            font_features: parent.font_features,
+            optical_sizing: parent.optical_sizing,
+            text_balance: parent.text_balance,
             line_height: parent.line_height,
             text_align: parent.text_align,
             center_blocks: parent.center_blocks,
@@ -1345,6 +1357,15 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
         if let Some(h) = el.attr("height").and_then(dim) {
             if name != "hr" {
                 push("height", &h);
+            }
+        }
+    }
+    if name == "svg" {
+        // The proportions are known before the drawing is decoded.
+        let vb: Vec<f32> = el.attr("viewbox").or(el.attr("viewBox")).unwrap_or("").split([' ', ',']).filter_map(|n| n.trim().parse().ok()).collect();
+        if let [_, _, w, h] = vb[..] {
+            if w > 0.0 && h > 0.0 {
+                push("aspect-ratio", &format!("{w} / {h}"));
             }
         }
     }
@@ -3016,6 +3037,26 @@ impl<'a> Applier<'a> {
                     .collect();
                 s.font_variations = if v.is_empty() { 0 } else { crate::font::intern_variations(v) };
             }
+            "font-feature-settings" => {
+                let v: Vec<crate::font::Variation> = comma_split(v)
+                    .into_iter()
+                    .filter_map(|l| {
+                        let w = words(l);
+                        let Some(Cv::T(Token::Str(t))) = w.first() else { return None };
+                        let on = match w.get(1) {
+                            None => 1.0,
+                            Some(c) => match c.ident() {
+                                Some("on") => 1.0,
+                                Some("off") => 0.0,
+                                _ => parse_number(c, &lctx)?,
+                            },
+                        };
+                        Some((<[u8; 4]>::try_from(t.as_bytes()).ok()?, on))
+                    })
+                    .collect();
+                s.font_features = if v.is_empty() { 0 } else { crate::font::intern_variations(v) };
+            }
+            "font-optical-sizing" => s.optical_sizing = id != "none",
             "font-weight" => {
                 s.font_weight = match id {
                     "normal" => 400,
@@ -3115,7 +3156,10 @@ impl<'a> Applier<'a> {
                 s.wrap_anywhere = id == "break-word" || (s.wrap_anywhere && id != "normal" && id != "keep-all");
             }
             "overflow-wrap" | "word-wrap" => s.wrap_anywhere = matches!(id, "anywhere" | "break-word"),
-            "text-wrap" | "text-wrap-mode" => {
+            "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+                if name != "text-wrap-mode" {
+                    s.text_balance = w.iter().any(|c| c.ident() == Some("balance"));
+                }
                 if id == "nowrap" {
                     s.white_space = WhiteSpace::NoWrap;
                 }
@@ -3384,7 +3428,8 @@ impl<'a> Applier<'a> {
 fn is_inherited(name: &str) -> bool {
     matches!(
         name,
-        "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "font-variation-settings" | "line-height" | "text-align" | "direction"
+        "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "font-variation-settings" | "font-feature-settings" | "font-optical-sizing"
+            | "text-wrap" | "text-wrap-style" | "line-height" | "text-align" | "direction"
             | "text-indent" | "text-transform" | "letter-spacing" | "word-spacing" | "white-space"
             | "word-break" | "overflow-wrap" | "word-wrap"
             | "list-style-type" | "list-style-position" | "list-style-image" | "visibility" | "pointer-events"
@@ -3477,6 +3522,9 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "font-family" => s.font_family = src.font_family.clone(),
         "font-weight" => s.font_weight = src.font_weight,
         "font-variation-settings" => s.font_variations = src.font_variations,
+        "font-feature-settings" => s.font_features = src.font_features,
+        "font-optical-sizing" => s.optical_sizing = src.optical_sizing,
+        "text-wrap" | "text-wrap-style" => s.text_balance = src.text_balance,
         "font-style" => s.font_italic = src.font_italic,
         "line-height" => s.line_height = src.line_height,
         "text-align" => {

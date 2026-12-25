@@ -872,13 +872,13 @@ fn supports_decl(name: &str, value: &[Cv]) -> bool {
     let text: String = value.iter().map(|c| c.to_string()).collect::<String>().to_ascii_lowercase();
     const NO_VALUES: &[&str] = &[
         "anchor(", "anchor-size(", "(from ", "subgrid", "masonry", "if(", "attr(", "round(", "mod(", "rem(",
-        "sibling-", "progress(", "calc-size(", "contrast-color(", "text-wrap: balance",
+        "sibling-", "progress(", "calc-size(", "contrast-color(",
     ];
     if NO_VALUES.iter().any(|v| text.contains(v)) {
         return false;
     }
     if name == "text-wrap" || name == "text-wrap-style" {
-        return text.trim() == "wrap" || text.trim() == "nowrap";
+        return matches!(text.trim(), "wrap" | "nowrap" | "balance");
     }
     true
 }

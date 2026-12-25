@@ -136,3 +136,30 @@ fn custom_property_initial_values() {
     let reg = "@property --c { syntax: '*'; inherits: false; initial-value: rgb(3,0,0) }";
     assert_eq!(one(&format!("{reg} .o {{ --c: rgb(1,0,0) }} .c {{ background: var(--c) }}"), div), (3, 0, 0));
 }
+
+#[test]
+fn balanced_text_has_even_lines() {
+    let ends = |css: &str| {
+        let l = items(&format!("<p style='width:200px;height:auto;margin:0;font-size:20px;{css}'>aaaa aaaa aaaa aaaa aaaa</p>"));
+        let mut rows: Vec<(i32, f32)> = Vec::new();
+        for i in &l {
+            if let DisplayItem::Glyphs { x, y, .. } = i {
+                match rows.last_mut() {
+                    Some(r) if r.0 == *y as i32 => r.1 = *x,
+                    _ => rows.push((*y as i32, *x)),
+                }
+            }
+        }
+        rows
+    };
+    let (plain, balanced) = (ends(""), ends("text-wrap:balance"));
+    assert_eq!(plain.len(), balanced.len());
+    assert!(balanced[0].1 < plain[0].1, "{plain:?} {balanced:?}");
+}
+
+#[test]
+fn svg_proportions_come_from_the_view_box() {
+    let l = items("<div style='float:left;width:auto;height:auto;background:rgb(7,0,0)'><svg viewBox='0 0 80 20' style='display:block;height:10px;width:auto;max-width:100%'></svg></div>");
+    let w = l.iter().find_map(|i| if let DisplayItem::Rect { rect, color, .. } = i { (color.r == 7).then_some(rect.w) } else { None });
+    assert_eq!(w, Some(40.0));
+}

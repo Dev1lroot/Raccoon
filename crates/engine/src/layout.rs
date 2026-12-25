@@ -149,6 +149,59 @@ pub enum Atom {
     Break,
 }
 
+/// The smallest width that breaks `atoms` into as many lines as `width`
+/// does. Long texts and those with floats or forced breaks are left alone.
+fn balanced_width(atoms: &[Atom], width: f32, w: impl Fn(&Atom) -> f32) -> f32 {
+    // Unbreakable pieces and the space before each.
+    let mut pieces: Vec<(f32, f32)> = Vec::new();
+    let (mut gap, mut open) = (0.0, false);
+    for (i, a) in atoms.iter().enumerate() {
+        match a {
+            Atom::Break | Atom::Float(_) => return width,
+            Atom::Space { .. } => {
+                gap += w(a);
+                open = false;
+                continue;
+            }
+            Atom::Word { break_before: true, .. } => open = false,
+            _ if i > 0 && atomic_break(atoms, 0, i) => open = false,
+            _ => {}
+        }
+        match pieces.last_mut() {
+            Some(p) if open => p.1 += w(a),
+            _ => pieces.push((std::mem::take(&mut gap), w(a))),
+        }
+        open = true;
+    }
+    let lines = |max: f32| {
+        let (mut n, mut x) = (1, 0.0);
+        for (i, (gap, w)) in pieces.iter().enumerate() {
+            if i > 0 && x + gap + w > max + 0.01 {
+                n += 1;
+                x = *w;
+            } else {
+                x += if i > 0 { gap + w } else { *w };
+            }
+        }
+        n
+    };
+    let count = lines(width);
+    if !(2..=10).contains(&count) {
+        return width;
+    }
+    let mut lo = pieces.iter().map(|p| p.1).fold(0.0, f32::max).min(width);
+    let mut hi = width;
+    while hi - lo > 0.5 {
+        let mid = (lo + hi) / 2.0;
+        if lines(mid) <= count {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Ifc {
     pub atoms: Vec<Atom>,
@@ -1110,6 +1163,8 @@ impl LayoutBox {
         let mut open_spans: Vec<u32> = Vec::new();
         let indent = s.text_indent.resolve(width);
         let est_h = strut_a + strut_d;
+        // `text-wrap: balance`: break as if the box were narrower.
+        let spare = if s.text_balance && wraps && indent == 0.0 { width - balanced_width(&ifc.atoms, width, |a| atom_w(a, &ifc, &box_size)) } else { 0.0 };
 
         while i < n {
             // Skip leading collapsible spaces.
@@ -1170,7 +1225,7 @@ impl LayoutBox {
                 }
                 let aw = atom_w(a, &ifc, &box_size);
                 let is_space = matches!(a, Atom::Space { .. });
-                if !is_space && w + aw > avail + 0.01 && has_content && wraps {
+                if !is_space && w + aw > avail - spare + 0.01 && has_content && wraps {
                     if let Some(p) = last_opp {
                         j = p;
                         break;

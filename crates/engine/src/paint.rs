@@ -390,7 +390,7 @@ fn resolve_gradient(kind: &GradientKind, stops: &[(Color, Option<crate::values::
 /// together when neighbours overlap (CSS Backgrounds §5.5).
 fn style_radii(s: &ComputedStyle, rect: &Rect) -> Radii {
     let mut r: [(f32, f32); 4] = std::array::from_fn(|i| {
-        let (x, y) = (s.border_radius[i].resolve(rect.w).max(0.0), s.border_radius_y[i].resolve(rect.h).max(0.0));
+        let (x, y) = (s.border_radius[i].resolve(rect.w).clamp(0.0, 1e6), s.border_radius_y[i].resolve(rect.h).clamp(0.0, 1e6));
         if x <= 0.0 || y <= 0.0 { (0.0, 0.0) } else { (x, y) }
     });
     let mut f = 1.0f32;

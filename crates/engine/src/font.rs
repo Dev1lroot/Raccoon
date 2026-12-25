@@ -19,14 +19,18 @@ pub struct FaceStyle {
     pub weight: u16,
     /// `font-variation-settings` (see [`intern_variations`]; 0: none).
     pub vars: u16,
+    /// `font-feature-settings`, interned the same way.
+    pub feats: u16,
+    /// Size in px for fonts with an optical size axis (0: not wanted).
+    pub opsz: u16,
 }
 
 impl FaceStyle {
     pub fn new(bold: bool, italic: bool) -> FaceStyle {
-        FaceStyle { bold, italic, weight: 0, vars: 0 }
+        FaceStyle { bold, italic, weight: 0, vars: 0, feats: 0, opsz: 0 }
     }
     pub fn of(s: &crate::style::ComputedStyle) -> FaceStyle {
-        FaceStyle { bold: s.bold(), italic: s.font_italic, weight: s.font_weight as u16, vars: s.font_variations }
+        FaceStyle { bold: s.bold(), italic: s.font_italic, weight: s.font_weight as u16, vars: s.font_variations, feats: s.font_features, opsz: if s.optical_sizing { s.font_size.round().clamp(1.0, 2000.0) as u16 } else { 0 } }
     }
     /// What matters to system fonts, which come in regular and bold.
     fn basic(self) -> FaceStyle {
@@ -80,6 +84,10 @@ pub struct Face {
     /// The face is a regular weight used for bold text, so it should be emboldened.
     pub synthetic_bold: bool,
     pub synthetic_italic: bool,
+    /// OpenType features asked for by the page.
+    features: Vec<Variation>,
+    /// Range of the optical size axis.
+    opsz: Option<(f32, f32)>,
     /// Shaped with OpenType ligatures even in simple scripts.
     ligatures: bool,
 }
@@ -501,10 +509,19 @@ fn web_face_of(data: &Arc<Vec<u8>>, path: &PathBuf, style: FaceStyle, real_bold:
     let parsed = rustybuzz::ttf_parser::Face::parse(data, 0).ok()?;
     let ligatures = parsed.tables().gsub.is_some_and(|g| g.features.into_iter().any(|f| matches!(&f.tag.to_bytes(), b"liga" | b"rlig" | b"clig" | b"calt" | b"ccmp")));
     let axes: Vec<(rustybuzz::ttf_parser::Tag, f32, f32)> = parsed.variation_axes().into_iter().map(|a| (a.tag, a.min_value, a.max_value)).collect();
+    let features = variations(style.feats);
+    let ligatures = ligatures || !features.is_empty();
+    let opsz = axes.iter().find(|a| a.0.to_bytes() == *b"opsz").map(|a| (a.1, a.2));
+    if axes.is_empty() && !features.is_empty() {
+        // Substituted glyphs have no character of their own, and those are
+        // all that the other form keeps.
+        let glyphs = Glyphs::Raw { data: data.clone(), vars: Vec::new(), color: false };
+        return Some(Face { glyphs, path: path.clone(), synthetic_bold: style.bold, synthetic_italic: style.italic, features, opsz: None, ligatures });
+    }
     if axes.is_empty() {
         let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
         let font = fontdue::Font::from_bytes(&data[..], settings).ok()?;
-        return Some(Face { glyphs: Glyphs::Static(font), path: path.clone(), synthetic_bold: style.bold, synthetic_italic: style.italic, ligatures });
+        return Some(Face { glyphs: Glyphs::Static(font), path: path.clone(), synthetic_bold: style.bold, synthetic_italic: style.italic, features, opsz: None, ligatures });
     }
     let given = variations(style.vars);
     let mut vars = Vec::new();
@@ -516,6 +533,7 @@ fn web_face_of(data: &Arc<Vec<u8>>, path: &PathBuf, style: FaceStyle, real_bold:
                 bold = false;
                 Some(style.wanted_weight() as f32)
             }
+            b"opsz" if style.opsz > 0 => Some(style.opsz as f32),
             b"slnt" if style.italic => {
                 italic = false;
                 Some(-14.0)
@@ -529,7 +547,7 @@ fn web_face_of(data: &Arc<Vec<u8>>, path: &PathBuf, style: FaceStyle, real_bold:
         let v = given.iter().find(|g| g.0 == tag).map(|g| g.1).or(v);
         vars.extend(v.map(|v| (tag, v.clamp(lo, hi))));
     }
-    Some(Face { glyphs: Glyphs::Raw { data: data.clone(), vars, color: false }, path: path.clone(), synthetic_bold: bold, synthetic_italic: italic, ligatures })
+    Some(Face { glyphs: Glyphs::Raw { data: data.clone(), vars, color: false }, path: path.clone(), synthetic_bold: bold, synthetic_italic: italic, features, opsz, ligatures })
 }
 
 /// One `@font-face` the page has loaded, for [`FontContext::set_web_fonts`].
@@ -755,8 +773,13 @@ impl FontContext {
     fn web_variant(&mut self, base: FaceId, style: FaceStyle, real_bold: bool) -> Option<FaceId> {
         let path = self.face(base).path.clone();
         let variable = matches!(self.face(base).glyphs, Glyphs::Raw { .. });
-        let key = if variable { style } else { FaceStyle::new(style.bold && !real_bold, style.italic) };
-        if !variable && !key.bold && !key.italic {
+        let mut key = if variable { style } else { FaceStyle { feats: style.feats, ..FaceStyle::new(style.bold && !real_bold, style.italic) } };
+        // Sizes past the ends of the axis look the same.
+        key.opsz = match self.face(base).opsz {
+            Some((lo, hi)) if variable && key.opsz > 0 => (key.opsz as f32).clamp(lo, hi) as u16,
+            _ => 0,
+        };
+        if !variable && !key.bold && !key.italic && key.feats == 0 {
             return Some(base);
         }
         let id = {
@@ -842,7 +865,7 @@ impl FontContext {
                         let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
                         Glyphs::Static(fontdue::Font::from_bytes(&mapped[..], settings).ok()?)
                     };
-                    let face = Face { glyphs, path: path.clone(), synthetic_bold: synthetic.bold, synthetic_italic: synthetic.italic, ligatures: false };
+                    let face = Face { glyphs, path: path.clone(), synthetic_bold: synthetic.bold, synthetic_italic: synthetic.italic, features: Vec::new(), opsz: None, ligatures: false };
                     reg.add(face, (path.clone(), synthetic))?
                 }
             }
@@ -1177,7 +1200,9 @@ impl FontContext {
             buf.guess_segment_properties();
             // Numbers stay left-to-right even in Arabic script.
             buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
-            let shaped = rustybuzz::shape(&hb, &[], buf);
+            let features: Vec<rustybuzz::Feature> =
+                self.face(f).features.iter().map(|(t, v)| rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(t), *v as u32, ..)).collect();
+            let shaped = rustybuzz::shape(&hb, &features, buf);
             let bold = self.face(f).synthetic_bold;
             for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
                 let gid = info.glyph_id as u16;
@@ -1222,7 +1247,7 @@ impl FontContext {
         if text.chars().any(needs_shaping) {
             return self.shape_complex(face, size, text, out);
         }
-        if self.face(face).ligatures && text.is_ascii() && text.len() > 1 {
+        if self.face(face).ligatures && text.is_ascii() && (text.len() > 1 || !self.face(face).features.is_empty()) {
             return self.shape_ligatures(face, size, text, out);
         }
         let mut x = 0.0;

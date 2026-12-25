@@ -1599,8 +1599,43 @@ fn inline_svgs(doc: &Document, styles: &Styles) -> HashMap<NodeId, String> {
         if doc.tag_name(n) == Some("svg") {
             if let Some(st) = styles.get(n) {
                 let c = st.color;
-                let color = format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0);
-                let mut markup = doc.serialize(n, true);
+                let rgba = |c: crate::values::Color| format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0);
+                let color = rgba(c);
+                let mut markup = doc.serialize_styled(n, &|id| {
+                    let el = doc.element(id)?;
+                    let Some(s) = styles.get(id) else {
+                        // `display: none` elements have no style.
+                        let drawn = matches!(
+                            el.name.as_str(),
+                            "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "g" | "text" | "tspan" | "image" | "use" | "a" | "svg"
+                        );
+                        let top = doc.parent_element(id).map_or(false, |p| styles.get(p).is_some());
+                        return (drawn && top).then(|| "display:none;".to_owned());
+                    };
+                    let mut out = String::new();
+                    for (name, value, own) in s.svg_props.iter() {
+                        // What the `<svg>` inherits counts unless it has the
+                        // attribute; further down the drawing inherits by itself.
+                        if (s.svg_own && *own) || (id == n && el.attr(name).is_none()) {
+                            let value = if value == "currentColor" { rgba(s.color) } else { value.clone() };
+                            out.push_str(&format!("{name}:{value};"));
+                        }
+                    }
+                    if id != n {
+                        if s.color != c {
+                            for name in ["fill", "stroke"] {
+                                let current = el.attr(name).map_or(false, |v| v.eq_ignore_ascii_case("currentcolor"));
+                                if current && !(s.svg_own && s.svg_props.iter().any(|p| p.2 && p.0 == name)) {
+                                    out.push_str(&format!("{name}:{};", rgba(s.color)));
+                                }
+                            }
+                        }
+                        if s.opacity != 1.0 {
+                            out.push_str(&format!("opacity:{};", s.opacity));
+                        }
+                    }
+                    (!out.is_empty()).then_some(out)
+                });
                 // Resolve currentColor and make sure the namespace is declared.
                 markup = replace_ci(&markup, "currentcolor", &color);
                 if !markup.starts_with("<svg xmlns") && !markup[..markup.find('>').unwrap_or(0)].contains("xmlns=") {
@@ -1645,4 +1680,20 @@ fn url_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod svg_tests {
+    #[test]
+    fn stylesheets_reach_svg_shapes() {
+        let html = "<style>.r{fill:rgb(1,2,3)} .g{stroke:currentColor;color:rgb(4,5,6)} svg{stroke-width:3px} .h{display:none}</style>\
+            <svg viewBox='0 0 9 9'><path class=r fill=blue /><path class=g /><path id=p fill=red /><path class=h /></svg>";
+        let mut p = super::Page::new(url::Url::parse("https://a.test/").unwrap(), html);
+        let mut fonts = crate::font::FontContext::new();
+        p.layout(&mut fonts, 300.0, 200.0);
+        let u = p.svg_urls.values().next().unwrap().replace("%20", " ").replace("%22", "'");
+        for want in ["fill:rgba(1,2,3,1.000);", "stroke:rgba(4,5,6,1.000);", "stroke-width:3;", "display:none;"] {
+            assert_eq!(u.matches(want).count(), 1, "{want} in {u}");
+        }
+    }
 }

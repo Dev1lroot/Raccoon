@@ -522,13 +522,21 @@ impl Document {
     pub fn serialize(&self, id: NodeId, include_self: bool) -> String {
         let mut out = String::new();
         if include_self {
-            self.serialize_into(id, &mut out, false);
+            self.serialize_into(id, &mut out, false, &|_| None);
         } else {
             let svg = self.in_svg(id);
             for &c in &self.nodes[id.idx()].children {
-                self.serialize_into(c, &mut out, svg);
+                self.serialize_into(c, &mut out, svg, &|_| None);
             }
         }
+        out
+    }
+
+    /// Markup of an `<svg>` with declarations from the page's stylesheets
+    /// added to the elements' `style`.
+    pub fn serialize_styled(&self, id: NodeId, css: &dyn Fn(NodeId) -> Option<String>) -> String {
+        let mut out = String::new();
+        self.serialize_into(id, &mut out, false, css);
         out
     }
 
@@ -543,11 +551,11 @@ impl Document {
         false
     }
 
-    fn serialize_into(&self, id: NodeId, out: &mut String, svg: bool) {
+    fn serialize_into(&self, id: NodeId, out: &mut String, svg: bool, css: &dyn Fn(NodeId) -> Option<String>) {
         match &self.nodes[id.idx()].data {
             NodeData::Document => {
                 for &c in &self.nodes[id.idx()].children {
-                    self.serialize_into(c, out, false);
+                    self.serialize_into(c, out, false, css);
                 }
             }
             NodeData::Doctype(d) => {
@@ -576,7 +584,17 @@ impl Document {
                 let name = if svg { svg_tag_case(&e.name) } else { &e.name };
                 out.push('<');
                 out.push_str(name);
-                for a in &e.attrs {
+                let extra = css(id);
+                if let Some(x) = &extra {
+                    out.push_str(" style=\"");
+                    if let Some(own) = e.attr("style") {
+                        escape(own, true, out);
+                        out.push(';');
+                    }
+                    escape(x, true, out);
+                    out.push('"');
+                }
+                for a in e.attrs.iter().filter(|a| extra.is_none() || a.name != "style") {
                     out.push(' ');
                     out.push_str(if svg { svg_attr_case(&a.name) } else { &a.name });
                     out.push_str("=\"");
@@ -593,7 +611,7 @@ impl Document {
                     return;
                 }
                 for &c in kids {
-                    self.serialize_into(c, out, svg);
+                    self.serialize_into(c, out, svg, css);
                 }
                 out.push_str("</");
                 out.push_str(name);

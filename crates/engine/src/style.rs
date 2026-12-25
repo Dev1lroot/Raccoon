@@ -349,6 +349,11 @@ pub struct ComputedStyle {
     pub background_clip: Vec<BgBox>,
     pub background_origin: Vec<BgBox>,
     pub opacity: f32,
+    /// SVG painting properties set by CSS here or on an ancestor, for
+    /// drawing `<svg>`; `true`: set on this very element.
+    pub svg_props: Arc<Vec<(&'static str, String, bool)>>,
+    /// Whether `svg_props` has any of this element's own.
+    pub svg_own: bool,
     pub visibility_hidden: bool,
     /// `pointer-events: none`: the box is not a target for the mouse.
     pub pointer_events_none: bool,
@@ -598,6 +603,8 @@ impl Default for ComputedStyle {
             text_shadow: None,
             text_fill: None,
             isolate: false,
+            svg_props: Arc::new(Vec::new()),
+            svg_own: false,
             contain_inline: false,
             clip_path: None,
             filter: None,
@@ -683,6 +690,7 @@ impl ComputedStyle {
             text_balance: parent.text_balance,
             line_height: parent.line_height,
             text_align: parent.text_align,
+            svg_props: parent.svg_props.clone(),
             center_blocks: parent.center_blocks,
             rtl: parent.rtl,
             text_indent: parent.text_indent,
@@ -2961,6 +2969,33 @@ impl<'a> Applier<'a> {
             }
             "mask-composite" | "-webkit-mask-composite" => s.mask_exclude = matches!(id, "exclude" | "xor"),
             "clip-path" | "-webkit-clip-path" => s.clip_path = w.iter().find_map(|c| parse_clip_path(c, &lctx)).map(Arc::new),
+            _ if svg_prop(name).is_some() => {
+                let prop = svg_prop(name).unwrap();
+                if matches!(id, "inherit" | "unset" | "currentcolor") && prop != "fill" && prop != "stroke" {
+                    return;
+                }
+                let value = if id.eq_ignore_ascii_case("currentcolor") {
+                    // Resolved when drawn: `color` may still change.
+                    "currentColor".to_owned()
+                } else if matches!(id, "inherit" | "unset" | "revert" | "revert-layer") {
+                    return;
+                } else if let Some(Some(c)) = parse_color(first).filter(|_| prop.ends_with("color") || prop == "fill" || prop == "stroke") {
+                    format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0)
+                } else if let Some(l) = len(first).filter(|l| !l.has_pct() && w.len() == 1) {
+                    format!("{}", l.px)
+                } else if let Some(n) = parse_number(first, &lctx).filter(|_| w.len() == 1) {
+                    format!("{n}")
+                } else {
+                    v.iter().map(|c| c.to_string()).collect::<String>().trim().to_owned()
+                };
+                let own = std::mem::replace(&mut s.svg_own, true);
+                let list = Arc::make_mut(&mut s.svg_props);
+                if !own {
+                    list.iter_mut().for_each(|p| p.2 = false);
+                }
+                list.retain(|p| p.0 != prop);
+                list.push((prop, value, true));
+            }
             "isolation" => s.isolate = id == "isolate",
             "container-type" | "contain" | "container" => {
                 // `container: name / type`
@@ -3436,6 +3471,15 @@ fn is_inherited(name: &str) -> bool {
             | "border-spacing" | "border-collapse" | "cursor" | "text-decoration-line" | "text-shadow" | "-webkit-text-fill-color"
             | "user-select" | "-webkit-user-select" | "-moz-user-select" | "accent-color"
     )
+}
+
+/// Properties that only matter to drawing SVG.
+fn svg_prop(name: &str) -> Option<&'static str> {
+    const PROPS: &[&str] = &[
+        "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset",
+        "stroke-miterlimit", "fill-opacity", "stroke-opacity", "fill-rule", "clip-rule", "paint-order", "stop-color", "stop-opacity",
+    ];
+    PROPS.iter().find(|p| **p == name).copied()
 }
 
 fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {

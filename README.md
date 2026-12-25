@@ -127,8 +127,9 @@ trust the new version.
 `<video>`, `<audio>` and Media Source Extensions play **WebM** (VP8/VP9 video,
 Opus audio) and **MP4** (H.264, HEVC and AAC, plus AV1 at the Ultra render
 level): plain files with the index at either end, fragmented MP4, and MSE
-buffers carrying audio and video separately or together. VP9 and Opus come
-from libvpx and libopus; the MP4 codecs from the system's libavcodec
+buffers carrying audio and video separately or together; **MP3** files play
+too. VP9 and Opus come
+from libvpx and libopus; MP3 and the MP4 codecs from the system's libavcodec
 (FFmpeg, LGPL) when it is installed, and are reported as unsupported
 otherwise, so sites fall back to WebM.
 
@@ -298,6 +299,15 @@ Working: HTML parsing, most of CSS 2.1 plus modern selectors, `var()`,
 `calc()`, media queries, flexbox, tables, floats, positioning, web fonts from
 the system, PNG/JPEG/GIF/WebP images, tabs, history and links.
 
+CSS animations and transitions, `element.animate()` and their events. What
+only changes how a box is painted (`transform`, `opacity`, colours, shadows,
+filters) is updated in the existing boxes without a new layout; other
+properties go through restyling and layout. Nothing is repainted for
+animations outside the viewport, background tabs do not animate, and frames
+are spaced so that animations take at most half of the tab's thread.
+Filtered images change in small steps, and the insides of inline SVG do not
+animate.
+
 JavaScript runs in a per-page QuickJS sandbox with a DOM, events, timers,
 `fetch`/XHR (binary-safe), `Intl` (English), `TextEncoder`/`TextDecoder`,
 `Blob`/`FileReader`, `crypto.subtle.digest`, custom elements and observers.
@@ -305,7 +315,8 @@ JavaScript runs in a per-page QuickJS sandbox with a DOM, events, timers,
 Media: `<video>`/`<audio>` and Media Source Extensions with WebM (VP8, VP9,
 Opus); see *Video and audio*.
 
-Not yet: YouTube's attestation token (playback stops after ~40 s), H.264/AAC
+Not yet: the contents of `<iframe>` (embedded widgets and reCAPTCHA stay
+empty), YouTube's attestation token (playback stops after ~40 s), H.264/AAC
 and AV1, a native media control bar, seeking in plain files beyond what has
 downloaded, WebSocket, IndexedDB, workers, full CSS Grid, parent/child margin
 collapsing, text selection in pages, a caret inside page text fields.

@@ -32,6 +32,8 @@ pub struct CanvasHost {
     /// WebGL contexts, by the same numbers as `canvases`.
     #[cfg(feature = "gl")]
     pub gl: HashMap<i64, raccoon_gfx::webgl::WebGl>,
+    #[cfg(feature = "webgpu")]
+    pub gpu: raccoon_gfx::webgpu::Gpu,
 }
 
 /// Most WebGL contexts one page may have.
@@ -300,6 +302,13 @@ impl CanvasHost {
             waiting |= g.waiting();
             i.map(|i| (*id, i))
         }));
+        #[cfg(feature = "webgpu")]
+        for id in self.gpu.canvases() {
+            if shown(id) {
+                out.extend(self.gpu.present(id).map(|i| (id, i)));
+                waiting |= self.gpu.waiting(id);
+            }
+        }
         self.waiting = waiting;
         out
     }
@@ -319,7 +328,10 @@ impl CanvasHost {
 
     /// Copy a WebGL canvas' pixels to where 2D drawing reads them.
     pub fn gl_copy(&mut self, id: i64) {
-        let Some(img) = self.gl.get_mut(&id).and_then(|g| g.pixels()) else { return };
+        let img = self.gl.get_mut(&id).and_then(|g| g.pixels());
+        #[cfg(feature = "webgpu")]
+        let img = img.or_else(|| self.gpu.pixels(id));
+        let Some(img) = img else { return };
         self.size(id, img.width, img.height);
         if let Some(c) = self.get(id) {
             c.put(&img.pixels, img.width, img.height, 0, 0, [0, 0, img.width as i32, img.height as i32]);

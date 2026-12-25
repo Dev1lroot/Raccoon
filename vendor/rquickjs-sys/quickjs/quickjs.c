@@ -45750,9 +45750,22 @@ static JSValue js_array_toString(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* Raccoon: arrays being joined right now, innermost first. An array inside
+   itself joins to an empty string, as in every browser. */
+typedef struct JoinFrame {
+    struct JoinFrame *prev;
+    void *obj;
+} JoinFrame;
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) JoinFrame *join_frames;
+#else
+static __thread JoinFrame *join_frames;
+#endif
+
 static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv, int toLocaleString)
 {
+    JoinFrame frame, *f;
     JSValue obj, sep = JS_UNDEFINED, el;
     StringBuffer b_s, *b = &b_s;
     JSString *p = NULL;
@@ -45762,6 +45775,12 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &n, obj))
         goto exception;
+    for (f = join_frames; f; f = f->prev) {
+        if (f->obj == JS_VALUE_GET_OBJ(obj)) {
+            JS_FreeValue(ctx, obj);
+            return js_empty_string(ctx->rt);
+        }
+    }
 
     c = ',';    /* default separator */
     if (!toLocaleString && argc > 0 && !JS_IsUndefined(argv[0])) {
@@ -45775,6 +45794,9 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
             c = -1;
     }
     string_buffer_init(ctx, b, 0);
+    frame.prev = join_frames;
+    frame.obj = JS_VALUE_GET_OBJ(obj);
+    join_frames = &frame;
 
     for(i = 0; i < n; i++) {
         if (i > 0) {
@@ -45795,11 +45817,13 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
                 goto fail;
         }
     }
+    join_frames = frame.prev;
     JS_FreeValue(ctx, sep);
     JS_FreeValue(ctx, obj);
     return string_buffer_end(b);
 
 fail:
+    join_frames = frame.prev;
     string_buffer_free(b);
     JS_FreeValue(ctx, sep);
 exception:

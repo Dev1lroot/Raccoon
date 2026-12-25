@@ -19,6 +19,8 @@ pub mod soft;
 mod glctx;
 #[cfg(feature = "gl")]
 pub mod webgl;
+#[cfg(feature = "webgpu")]
+pub mod webgpu;
 #[cfg(feature = "gl")]
 pub mod gl;
 #[cfg(feature = "vulkan")]

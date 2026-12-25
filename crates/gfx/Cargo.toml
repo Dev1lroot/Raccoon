@@ -6,8 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["vulkan", "gl"]
+default = ["vulkan", "gl", "webgpu"]
 vulkan = ["dep:ash", "dep:ash-window"]
+webgpu = ["dep:wgpu", "dep:serde", "dep:serde_json"]
 gl = ["dep:glow", "dep:glutin", "dep:libloading"]
 
 [dependencies]
@@ -19,5 +20,9 @@ ash = { version = "0.38", optional = true, default-features = false, features = 
 ash-window = { version = "0.13", optional = true }
 glow = { version = "0.16", optional = true }
 glutin = { version = "0.32", optional = true, default-features = false, features = ["egl", "glx", "wgl", "x11", "wayland"] }
+# MIT or Apache-2.0. Loads the Vulkan driver when a page uses WebGPU.
+wgpu = { version = "31", optional = true, default-features = false, features = ["std", "wgsl", "vulkan", "serde"] }
+serde_json = { version = "1", optional = true }
+serde = { version = "1", optional = true }
 resvg = "0.45"
 libloading = { version = "0.8", optional = true }

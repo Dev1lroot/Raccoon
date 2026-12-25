@@ -33,6 +33,11 @@ Firefox names it: `<caller file> line <caller line> > eval` (or
 `> Function`), instead of `<input>`. The prelude also removes V8's
 `Error.stackTraceLimit` and `Error.prepareStackTrace`, which Firefox lacks.
 
+### Arrays that contain themselves
+
+`join`, `toString` and `toLocaleString` of an array give an empty string for
+an array that is being joined already, as in browsers, instead of recursing.
+
 ### Atoms added at the end
 
 `fileName`, `lineNumber` and `columnNumber` (error positions, as Firefox

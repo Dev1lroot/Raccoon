@@ -1886,8 +1886,43 @@
     for (const n of GL_NAMES) if (n === "WebGLObject" || !H.glScript) delete G[n];
       else Object.defineProperty(G, n, { get() { return loadGl().classes[n]; }, set(v) { Object.defineProperty(G, n, { value: v, writable: true, enumerable: false, configurable: true }); }, enumerable: false, configurable: true });
   };
+  // WebGPU: js/webgpu.js, in the same way. Only over secure connections.
+  let GPU = null;
+  const GPU_NAMES = ("GPU GPUAdapter GPUAdapterInfo GPUBindGroup GPUBindGroupLayout GPUBuffer GPUBufferUsage GPUCanvasContext GPUColorWrite GPUCommandBuffer GPUCommandEncoder GPUCompilationInfo GPUCompilationMessage "
+    + "GPUComputePassEncoder GPUComputePipeline GPUDevice GPUDeviceLostInfo GPUError GPUInternalError GPUMapMode GPUOutOfMemoryError GPUPipelineError GPUPipelineLayout GPUQuerySet GPUQueue GPURenderBundle "
+    + "GPURenderBundleEncoder GPURenderPassEncoder GPURenderPipeline GPUSampler GPUShaderModule GPUShaderStage GPUSupportedFeatures GPUSupportedLimits GPUTexture GPUTextureUsage GPUTextureView GPUUncapturedErrorEvent GPUValidationError WGSLLanguageFeatures").split(" ");
+  function loadGpu() {
+    if (GPU) return GPU;
+    GPU = new Function("H", "P", H.gpuScript())(H, { G, hidden, illegal, DOMException, Event, EventTarget, cvSource, setTimeout, permit, warn: t => consoleImpl.warn(t) });
+    for (const n of Object.keys(GPU.classes)) markNatives(GPU.classes[n]);
+    return GPU;
+  }
+  const lazyGpu = () => {
+    if (!H.gpuScript || !G.isSecureContext) return;
+    for (const n of GPU_NAMES) Object.defineProperty(G, n, { get() { const g = loadGpu(); return g.classes[n] || g.consts[n]; }, set(v) { Object.defineProperty(G, n, { value: v, writable: true, enumerable: false, configurable: true }); }, enumerable: false, configurable: true });
+    Object.defineProperty(Object.getPrototypeOf(G.navigator), "gpu", { get() { return loadGpu().gpu; }, enumerable: true, configurable: true });
+  };
+  // WebXR: js/webxr.js. Drawn with WebGL.
+  let XR = null;
+  const loadXr = () => {
+    if (XR) return XR;
+    XR = new Function("H", "P", H.xrScript())(H, { G, hidden, illegal, DOMException, Event, EventTarget, DOMPointReadOnly: G.DOMPointReadOnly, permit, permissionState });
+    for (const n of Object.keys(XR.classes)) markNatives(XR.classes[n]);
+    return XR;
+  };
+  const lazyXr = () => {
+    if (!H.xrScript || !G.isSecureContext) return;
+    for (const n of "XRFrame XRInputSourceArray XRPose XRReferenceSpace XRRenderState XRRigidTransform XRSession XRSessionEvent XRSpace XRSystem XRView XRViewerPose XRViewport XRWebGLLayer".split(" "))
+      Object.defineProperty(G, n, { get() { return loadXr().classes[n]; }, set(v) { Object.defineProperty(G, n, { value: v, writable: true, enumerable: false, configurable: true }); }, enumerable: false, configurable: true });
+    Object.defineProperty(Object.getPrototypeOf(G.navigator), "xr", { get() { return loadXr().xr; }, enumerable: true, configurable: true });
+  };
   const GLCTX = new WeakMap();
   const glOf = (el, id, kind, o) => {
+    if (kind === "webgpu") {
+      if (!H.gpuScript || !G.isSecureContext || !(el instanceof HTMLCanvasElement)) return null;
+      const c = GLCTX.get(el); if (c) return c.gpu ? c.gl : null;
+      const gl = loadGpu().context(el, id); GLCTX.set(el, { version: 0, gpu: true, gl }); return gl;
+    }
     const version = kind === "webgl2" ? 2 : kind === "webgl" || kind === "experimental-webgl" ? 1 : 0, c = GLCTX.get(el);
     if (!version || !H.glScript) return null;
     if (c) return c.version === version ? c.gl : null;
@@ -1896,7 +1931,7 @@
   // Make a canvas' pixels available to H.cv* (and give it some).
   const toRead = (el, id) => { if (GLCTX.has(el)) H.glCopy(id); else if (el instanceof HTMLCanvasElement) ctxOf(el, true); };
   const side = (v, d) => { const n = parseInt(v, 10); return n >= 0 ? n : d; };
-  const cvResize = el => { const c = CTX2D.get(el), g = GLCTX.get(el); if (c) cvReset(c.__rc_ctx); if (g) GL.resize(g.gl); };
+  const cvResize = el => { const c = CTX2D.get(el), g = GLCTX.get(el); if (c) cvReset(c.__rc_ctx); if (g && !g.gpu) GL.resize(g.gl); };
   class HTMLCanvasElement extends HTMLElement {
     getContext(kind, o) { kind = String(kind); return kind === "2d" ? GLCTX.has(this) ? null : ctxOf(this, true) : CTX2D.has(this) ? null : glOf(this, this.__rc_id, kind, o); }
     toBlob(cb) { H.used("canvas"); toRead(this, this.__rc_id); const b = pngBytes(this.__rc_id, this.width, this.height); setTimeout(() => cb(b.length ? new Blob([b], { type: "image/png" }) : null), 0); }
@@ -5636,6 +5671,8 @@
     shapeWindow();
     if (!GECKO) shapeIdentity();
     lazyGl();
+    lazyGpu();
+    lazyXr();
     PLATFORM_GLOBALS = Reflect.ownKeys(G).filter(k => typeof k === "string" && !k.startsWith("__rc"));
     markNatives(G);
     markNatives(IS_TRUSTED);

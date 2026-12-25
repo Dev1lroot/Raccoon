@@ -49,6 +49,9 @@ const MEDIA_JS: &str = include_str!("js/media.js");
 const IDB_JS: &str = include_str!("js/idb.js");
 #[cfg(feature = "gl")]
 const WEBGL_JS: &str = include_str!("js/webgl.js");
+const WEBXR_JS: &str = include_str!("js/webxr.js");
+#[cfg(feature = "webgpu")]
+const WEBGPU_JS: &str = include_str!("js/webgpu.js");
 /// How often players report to the page.
 const MEDIA_POLL: Duration = Duration::from_millis(100);
 /// How long to wait for stylesheets before showing an unstyled page.
@@ -926,6 +929,7 @@ impl ModLoader for UrlLoader {
 
 /// Declare a module and set its `import.meta.url`.
 fn declare_module<'js>(ctx: &Ctx<'js>, name: &str, src: String) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+    offer_ids(ctx);
     let m = Module::declare(ctx.clone(), name, src)?;
     let meta = m.meta()?;
     meta.set("url", name.split("#inline-").next().unwrap_or(name))?;
@@ -4175,6 +4179,13 @@ fn push_dev_log(log: &Rc<RefCell<Vec<crate::devtools::ConsoleEntry>>>, e: crate:
     l.push(e);
 }
 
+/// Named access on Window: elements with an id become globals.
+fn offer_ids(ctx: &Ctx<'_>) {
+    if let Ok(f) = hook(ctx, "hookNamedAccess") {
+        let _ = f.call::<_, ()>(());
+    }
+}
+
 fn eval_classic<'js>(ctx: &Ctx<'js>, src: String, name: &str) -> rquickjs::Result<Value<'js>> {
     // Debugging aid: RACCOON_DUMP_SCRIPTS=DIR saves every script run.
     if let Some(dir) = std::env::var_os("RACCOON_DUMP_SCRIPTS") {
@@ -4199,10 +4210,7 @@ fn eval_classic<'js>(ctx: &Ctx<'js>, src: String, name: &str) -> rquickjs::Resul
         }
         None => src,
     };
-    // Named access on Window: elements with an id become globals.
-    if let Ok(f) = hook(ctx, "hookNamedAccess") {
-        let _ = f.call::<_, ()>(());
-    }
+    offer_ids(ctx);
     let src = std::ffi::CString::new(src)?;
     let name = std::ffi::CString::new(name.replace('\0', "")).unwrap_or_default();
     let len = src.as_bytes().len();
@@ -5647,6 +5655,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             (r.len() > 0).then(|| unsafe { &mut *r.as_ptr() })
         }
         type Bytes<'js> = Option<rquickjs::TypedArray<'js, u8>>;
+        h.set("xrScript", Function::new(ctx.clone(), || -> String { WEBXR_JS.to_owned() })?)?;
         h.set("glScript", Function::new(ctx.clone(), || -> String { WEBGL_JS.to_owned() })?)?;
         def!("glCalls", |_d| -> Vec<String> { CALLS.iter().map(|(n, a, r)| format!("{n}|{a}|{}", if *r { "r" } else { "" })).collect() });
         def!("glNew", |d, id: i64, version: u8, w: u32, h: u32, flags: u32| -> String {
@@ -5734,6 +5743,78 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         gl!("glUni", |g, kind: u32, at: i32, transpose: bool, data: Bytes<'js>| -> () { g.uniform(kind, at, transpose, mem(&data).unwrap_or_default()) });
         gl!("glClearB", |g, kind: u32, buffer: u32, i: i32, v: Vec<f64>| -> () { g.clear_buffer(kind, buffer, i, &v) });
         gl!("glDrawB", |g, v: Vec<u32>| -> () { g.draw_buffers(&v) });
+    }
+    #[cfg(feature = "webgpu")]
+    if webgl_enabled() {
+        type Bytes<'js> = rquickjs::TypedArray<'js, u8>;
+        /// Memory of a typed array.
+        fn mem<'a, T>(a: &'a rquickjs::TypedArray<'_, T>) -> &'a [T] {
+            // SAFETY: no JavaScript runs while a native has the slice.
+            match a.as_raw().filter(|r| r.len() > 0) {
+                Some(r) => unsafe { std::slice::from_raw_parts(r.as_ptr().cast(), r.len() / std::mem::size_of::<T>()) },
+                None => &[],
+            }
+        }
+        h.set("gpuScript", Function::new(ctx.clone(), || -> String { WEBGPU_JS.to_owned() })?)?;
+        def!("gpuAdapter", |d, low: bool| -> String {
+            if d.frames.place.report.allowed(Feature::WebGpu) != Some(true) {
+                return String::new();
+            }
+            let detailed = raccoon_net::privacy::level() == raccoon_net::privacy::Level::Regular;
+            d.canvas.gpu.adapter(detailed, low).unwrap_or_default()
+        });
+        def!("gpuDevice", |d, id: u32, desc: String| -> String { d.canvas.gpu.device(id, &desc).unwrap_or_else(|e| e) });
+        def!("gpuDestroyDevice", |d, dev: u32| -> () { d.canvas.gpu.destroy_device(dev) });
+        def!("gpuMake", |d, dev: u32, id: u32, kind: String, desc: String| -> String { d.canvas.gpu.make(dev, id, &kind, &desc) });
+        // Called by the collector, possibly while something else is borrowed.
+        let dd = doc.clone();
+        h.set("gpuDrop", Function::new(ctx.clone(), move |id: u32| {
+            if let Ok(mut d) = dd.try_borrow_mut() {
+                d.canvas.gpu.drop_object(id);
+            }
+        })?)?;
+        def!("gpuDestroy", |d, id: u32| -> () { d.canvas.gpu.destroy(id) });
+        def!("gpuRecord", |d, dev: u32, id: u32, c: rquickjs::TypedArray<'js, f64>, json: String| -> String { d.canvas.gpu.record(dev, id, mem(&c), &json) });
+        def!("gpuBundle", |d, dev: u32, id: u32, c: rquickjs::TypedArray<'js, f64>, json: String| -> String { d.canvas.gpu.record_bundle(dev, id, mem(&c), &json) });
+        def!("gpuSubmit", |d, dev: u32, ids: Vec<u32>| -> String { d.canvas.gpu.submit(dev, &ids) });
+        def!("gpuWriteBuffer", |d, dev: u32, id: u32, at: f64, data: Bytes<'js>| -> String { d.canvas.gpu.write_buffer(dev, id, at, mem(&data)) });
+        def!("gpuWriteTexture", |d, dev: u32, desc: String, data: Bytes<'js>| -> String { d.canvas.gpu.write_texture(dev, &desc, mem(&data)) });
+        def!("gpuWriteImage", |d, dev: u32, desc: String, data: Bytes<'js>, w: u32, h: u32| -> String { d.canvas.gpu.write_image(dev, &desc, mem(&data), w, h) });
+        // "s:" if the page may not read the image.
+        def!("gpuCopyImage", |d, dev: u32, desc: String, src: i64, is_canvas: bool, w: u32, h: u32| -> String {
+            let from = if is_canvas {
+                if !d.canvas.readable(src) {
+                    return "s:".into();
+                }
+                Ok(src)
+            } else {
+                let Some((n, u)) = d.valid(src).and_then(|n| Some((n, d.page.image_url(n)?))) else { return String::new() };
+                if !may_read(&d, n, &u) {
+                    return "s:".into();
+                }
+                Err(u.to_string())
+            };
+            if w as u64 * h as u64 > raccoon_gfx::canvas::MAX_AREA {
+                return "o:the image is too large".into();
+            }
+            match d.canvas.rgba(from, w, h) {
+                Some(px) => d.canvas.gpu.write_image(dev, &desc, &px, w, h),
+                None => String::new(),
+            }
+        });
+        def!("gpuMap", |d, dev: u32, id: u32, write: bool, from: f64, size: f64, done: u32| -> String { d.canvas.gpu.map(dev, id, write, from, size, done) });
+        def!("gpuWhenDone", |d, dev: u32, done: u32| -> () { d.canvas.gpu.when_done(dev, done) });
+        def!("gpuPoll", |d, dev: u32, done: u32| -> u8 { d.canvas.gpu.poll(dev, done) });
+        def!("gpuRead", |d, id: u32, from: f64, out: Bytes<'js>| -> bool {
+            let Some(r) = out.as_raw().filter(|r| r.len() > 0) else { return true };
+            // SAFETY: as in `mem`, and nothing else refers to the bytes.
+            d.canvas.gpu.read(id, from, unsafe { &mut *r.as_ptr() })
+        });
+        def!("gpuWrite", |d, id: u32, from: f64, data: Bytes<'js>| -> bool { d.canvas.gpu.write(id, from, mem(&data)) });
+        def!("gpuUnmap", |d, dev: u32, id: u32| -> String { d.canvas.gpu.unmap(dev, id) });
+        def!("gpuConfigure", |d, id: i64, dev: u32, desc: String| -> String { d.canvas.gpu.configure(id, dev, &desc) });
+        def!("gpuUnconfigure", |d, id: i64| -> () { d.canvas.gpu.unconfigure(id) });
+        def!("gpuCurrent", |d, id: i64, tex: u32, w: u32, h: u32| -> u32 { d.canvas.gpu.current(id, tex, w, h) });
     }
     def!("rafRequest", |d| -> () { d.raf = true });
     def!("idleRequest", |d| -> () { d.idle = true });

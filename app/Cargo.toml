@@ -16,9 +16,10 @@ name = "raccoon"
 path = "src/main.rs"
 
 [features]
-default = ["vulkan", "gl"]
+default = ["vulkan", "gl", "webgpu"]
 vulkan = ["raccoon-gfx/vulkan"]
 gl = ["raccoon-gfx/gl"]
+webgpu = ["raccoon-gfx/webgpu"]
 
 [dependencies]
 raccoon-engine = { path = "../crates/engine" }

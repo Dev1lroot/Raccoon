@@ -41,6 +41,8 @@ const PRELUDE: &str = include_str!("js/prelude.js");
 const INTL: &str = include_str!("js/intl.js");
 const MEDIA_JS: &str = include_str!("js/media.js");
 const IDB_JS: &str = include_str!("js/idb.js");
+#[cfg(feature = "gl")]
+const WEBGL_JS: &str = include_str!("js/webgl.js");
 /// How often players report to the page.
 const MEDIA_POLL: Duration = Duration::from_millis(100);
 /// How long to wait for stylesheets before showing an unstyled page.
@@ -630,6 +632,18 @@ macro_rules! mlog {
     };
 }
 
+/// Whether scripts may read the pixels of image element `n`.
+fn may_read(d: &Doc, n: NodeId, u: &Url) -> bool {
+    matches!(u.scheme(), "data" | "blob")
+        || u.origin() == d.page.url.origin()
+        || (d.canvas.shared.contains(u.as_str()) && d.page.doc.element(n).map_or(false, |e| e.attr("crossorigin").is_some()))
+}
+
+#[cfg(feature = "gl")]
+fn webgl_enabled() -> bool {
+    crate::settings::WEBGL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn js_log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RACCOON_JS_LOG").is_some())
@@ -1143,7 +1157,7 @@ impl Content {
                 self.loading = true;
                 self.anchor = None;
                 self.referrer = None;
-                let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes() };
+                let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), shared: false };
                 self.commit(url, Ok(resp));
             }
             Cmd::Autofill { site, logins, fields } => self.autofill(&site, &logins, &fields),
@@ -1448,7 +1462,7 @@ impl Content {
                     });
                 }
             }
-            LoadEvent::Image { id, url, image } => {
+            LoadEvent::Image { id, url, image, shared } => {
                 if id.nav != self.nav {
                     return;
                 }
@@ -1460,7 +1474,7 @@ impl Content {
                 }
                 let ok = image.is_some();
                 if let Some(img) = &image {
-                    doc.borrow_mut().canvas.add_image(url.as_str(), img);
+                    doc.borrow_mut().canvas.add_image(url.as_str(), img, shared);
                 }
                 match image {
                     Some(img) => doc.borrow_mut().page.set_image_size(&url, img.natural.0, img.natural.1),
@@ -4987,7 +5001,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             let Some(n) = d.valid(src) else { return };
             let (Some(u), Some(size)) = (d.page.image_url(n), d.page.natural_image_size(n)) else { return };
             // Pixels of other sites may be shown but not read back.
-            let own = matches!(u.scheme(), "data" | "blob") || u.origin() == d.page.url.origin();
+            let own = may_read(&d, n, &u);
             Err((u.to_string(), size, own))
         };
         d.canvas.draw(id, from, &nums(&r), &nums(&st));
@@ -5032,6 +5046,109 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             let v = if d.canvas.readable(id) { d.canvas.get(id).map(|c| c.png()) } else { None };
             rquickjs::ArrayBuffer::new(ctx, v.unwrap_or_default())
         })?)?;
+    }
+    #[cfg(feature = "gl")]
+    if webgl_enabled() {
+        use raccoon_gfx::webgl::{Options, Pixels, CALLS};
+        /// Memory of a typed array.
+        fn mem<'a>(a: &'a Option<rquickjs::TypedArray<'_, u8>>) -> Option<&'a [u8]> {
+            // SAFETY: no JavaScript runs while a native has the slice.
+            a.as_ref().and_then(|a| unsafe { a.as_bytes() })
+        }
+        /// The same for writing.
+        fn mem_mut<'a>(a: &'a Option<rquickjs::TypedArray<'_, u8>>) -> Option<&'a mut [u8]> {
+            let r = a.as_ref()?.as_raw()?;
+            // SAFETY: as above, and nothing else refers to the bytes.
+            (r.len() > 0).then(|| unsafe { &mut *r.as_ptr() })
+        }
+        type Bytes<'js> = Option<rquickjs::TypedArray<'js, u8>>;
+        h.set("glScript", Function::new(ctx.clone(), || -> String { WEBGL_JS.to_owned() })?)?;
+        def!("glCalls", |_d| -> Vec<String> { CALLS.iter().map(|(n, a, r)| format!("{n}|{a}|{}", if *r { "r" } else { "" })).collect() });
+        def!("glNew", |d, id: i64, version: u8, w: u32, h: u32, flags: u32| -> String {
+            let on = |i: u32| flags >> i & 1 != 0;
+            let opt = Options { version, alpha: on(0), depth: on(1), stencil: on(2), antialias: on(3), premultiplied: on(4), preserve: on(5) };
+            let r = d.canvas.gl_new(id, w, h, opt);
+            if js_log_enabled() {
+                match &r {
+                    Ok(()) => eprintln!("raccoon: WebGL {version} context, ES {}, robust: {}", if d.canvas.gl[&id].es3 { 3 } else { 2 }, d.canvas.gl[&id].is_robust()),
+                    Err(e) => eprintln!("raccoon: WebGL: {e}"),
+                }
+            }
+            r.err().unwrap_or_default()
+        });
+        /// A native that works on context `id`.
+        macro_rules! gl {
+            ($name:literal, |$g:ident $(, $a:ident : $t:ty)*| -> $ret:ty $body:block) => {
+                def!($name, |d, id: i64 $(, $a: $t)*| -> $ret {
+                    match d.canvas.gl.get_mut(&id) {
+                        #[allow(unused_variables)]
+                        Some($g) => $body,
+                        None => Default::default(),
+                    }
+                });
+            };
+        }
+        def!("glDrop", |d, id: i64| -> () { d.canvas.gl.remove(&id); });
+        def!("glCopy", |d, id: i64| -> () { d.canvas.gl_copy(id) });
+        gl!("glSize", |g, w: u32, h: u32| -> Vec<u32> { g.resize(w, h); vec![g.size().0, g.size().1] });
+        gl!("glInfo", |g| -> Vec<String> { [g.size().0.to_string(), g.size().1.to_string()].into_iter().chain(g.extensions().iter().cloned()).collect() });
+        gl!("glEs3", |g| -> bool { g.es3 });
+        gl!("glLost", |g| -> bool { g.is_lost() });
+        gl!("glCall", |g, n: usize, a: Vec<f64>| -> f64 { g.call(n, &a) });
+        gl!("glErr", |g| -> u32 { g.get_error() });
+        gl!("glFail", |g, e: u32| -> () { g.fail(e) });
+        gl!("glMake", |g, kind: String, arg: u32| -> u32 { g.create(&kind, arg) });
+        gl!("glDel", |g, kind: String, n: u32| -> () { g.delete(&kind, n) });
+        gl!("glFence", |g, n: u32, flags: u32, wait: f64| -> u32 { g.sync(n, flags, wait) });
+        gl!("glSource", |g, n: u32, src: String| -> () { g.shader_source(n, &src) });
+        gl!("glLoc", |g, what: String, p: u32, name: String, n: u32| -> f64 { g.locate(&what, p, &name, n) });
+        gl!("glVary", |g, p: u32, names: Vec<String>, mode: u32| -> () { g.varyings(p, &names, mode) });
+        gl!("glText", |g, what: String, n: u32, i: u32| -> String { g.text(&what, n, i) });
+        gl!("glActive", |g, what: String, p: u32, i: u32| -> Vec<String> {
+            g.active(&what, p, i).map_or(Vec::new(), |(n, s, t)| vec![n, s.to_string(), t.to_string()])
+        });
+        gl!("glGet", |g, what: String, a: u32, b: u32, c: u32| -> Vec<f64> { g.get(&what, a, b, c) });
+        gl!("glBufData", |g, t: u32, size: f64, data: Bytes<'js>, usage: u32| -> () { g.buffer_data(t, if data.is_some() { Ok(mem(&data).unwrap_or_default()) } else { Err(size) }, usage) });
+        gl!("glBufSub", |g, t: u32, at: f64, data: Bytes<'js>| -> () { g.buffer_sub_data(t, at, mem(&data).unwrap_or_default()) });
+        gl!("glReadBuf", |g, t: u32, at: f64, data: Bytes<'js>| -> () { g.read_buffer(t, at, mem_mut(&data).unwrap_or_default()) });
+        gl!("glRead", |g, a: Vec<f64>, data: Bytes<'js>, at: f64| -> () { g.read_pixels(&a, if data.is_some() { Ok(mem_mut(&data).unwrap_or_default()) } else { Err(at as isize) }) });
+        // `mode`: 1 replaces a part, 2 is three-dimensional, 4 compressed.
+        gl!("glTexIm", |g, mode: u32, a: Vec<f64>, data: Bytes<'js>, at: f64| -> () {
+            let (sub, three) = (mode & 1 != 0, mode & 2 != 0);
+            match mem(&data).or(data.is_some().then_some(&[])) {
+                Some(b) if mode & 4 != 0 => g.tex_compressed(&a, sub, three, b),
+                Some(b) => g.tex_image(&a, sub, three, Pixels::Bytes(b)),
+                None if at >= 0.0 => g.tex_image(&a, sub, three, Pixels::Offset(at as isize)),
+                None => g.tex_image(&a, sub, three, Pixels::None),
+            }
+        });
+        gl!("glTexPx", |g, mode: u32, a: Vec<f64>, data: Bytes<'js>, w: u32, h: u32| -> () { g.tex_pixels(&a, mode & 1 != 0, mode & 2 != 0, mem(&data).unwrap_or_default(), w, h) });
+        def!("glTexSrc", |d, id: i64, mode: u32, a: Vec<f64>, src: i64, is_canvas: bool, w: u32, h: u32| -> bool {
+            let from = if is_canvas {
+                if !d.canvas.readable(src) {
+                    return false;
+                }
+                Ok(src)
+            } else {
+                let Some((n, u)) = d.valid(src).and_then(|n| Some((n, d.page.image_url(n)?))) else { return true };
+                if !may_read(&d, n, &u) {
+                    return false;
+                }
+                Err(u.to_string())
+            };
+            if w as u64 * h as u64 > raccoon_gfx::canvas::MAX_AREA {
+                return true;
+            }
+            if let Some(px) = d.canvas.rgba(from, w, h) {
+                if let Some(g) = d.canvas.gl.get_mut(&id) {
+                    g.tex_pixels(&a, mode & 1 != 0, mode & 2 != 0, &px, w, h);
+                }
+            }
+            true
+        });
+        gl!("glUni", |g, kind: u32, at: i32, transpose: bool, data: Bytes<'js>| -> () { g.uniform(kind, at, transpose, mem(&data).unwrap_or_default()) });
+        gl!("glClearB", |g, kind: u32, buffer: u32, i: i32, v: Vec<f64>| -> () { g.clear_buffer(kind, buffer, i, &v) });
+        gl!("glDrawB", |g, v: Vec<u32>| -> () { g.draw_buffers(&v) });
     }
     def!("rafRequest", |d| -> () { d.raf = true });
     def!("idleRequest", |d| -> () { d.idle = true });

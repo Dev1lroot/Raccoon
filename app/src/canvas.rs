@@ -21,11 +21,20 @@ pub struct CanvasHost {
     canvases: HashMap<i64, Entry>,
     /// Decoded images of the page (owned by the window).
     images: HashMap<String, Weak<RgbaImage>>,
+    /// Images of other sites that anyone may read.
+    pub shared: std::collections::HashSet<String>,
     /// Images converted for drawing: full size and halved versions.
     sources: HashMap<String, Vec<Rc<CanvasImage>>>,
     /// Glyph outlines in ems.
     glyphs: HashMap<(u16, u16), Rc<Vec<f32>>>,
+    /// WebGL contexts, by the same numbers as `canvases`.
+    #[cfg(feature = "gl")]
+    pub gl: HashMap<i64, raccoon_gfx::webgl::WebGl>,
 }
+
+/// Most WebGL contexts one page may have.
+#[cfg(feature = "gl")]
+const MAX_GL: usize = 16;
 
 struct Entry {
     canvas: Canvas,
@@ -82,7 +91,12 @@ pub fn parse_font(s: &str) -> Option<Font> {
 }
 
 impl CanvasHost {
-    pub fn add_image(&mut self, url: &str, img: &Arc<RgbaImage>) {
+    pub fn add_image(&mut self, url: &str, img: &Arc<RgbaImage>, shared: bool) {
+        if shared {
+            self.shared.insert(url.to_owned());
+        } else {
+            self.shared.remove(url);
+        }
         self.images.retain(|_, w| w.strong_count() > 0);
         self.images.insert(url.to_owned(), Arc::downgrade(img));
         self.sources.remove(url);
@@ -101,6 +115,8 @@ impl CanvasHost {
     }
 
     pub fn drop_canvas(&mut self, id: i64) {
+        #[cfg(feature = "gl")]
+        self.gl.remove(&id);
         self.canvases.remove(&id);
     }
 
@@ -261,7 +277,58 @@ impl CanvasHost {
 
     /// Canvases drawn on since they were last asked for and got.
     pub fn changed(&mut self, shown: &dyn Fn(i64) -> bool) -> Vec<(i64, RgbaImage)> {
-        self.canvases.iter_mut().filter(|(id, e)| **id < OFFSCREEN && e.canvas.dirty && shown(**id)).filter_map(|(id, e)| e.canvas.snapshot().map(|i| (*id, i))).collect()
+        #[allow(unused_mut)]
+        let mut out: Vec<(i64, RgbaImage)> =
+            self.canvases.iter_mut().filter(|(id, e)| **id < OFFSCREEN && e.canvas.dirty && shown(**id)).filter_map(|(id, e)| e.canvas.snapshot().map(|i| (*id, i))).collect();
+        #[cfg(feature = "gl")]
+        out.extend(self.gl.iter_mut().filter(|(id, _)| **id < OFFSCREEN && shown(**id)).filter_map(|(id, g)| g.present().map(|i| (*id, i))));
+        out
+    }
+}
+
+#[cfg(feature = "gl")]
+impl CanvasHost {
+    /// Create a WebGL context; the error is for the page's developer.
+    pub fn gl_new(&mut self, id: i64, w: u32, h: u32, opt: raccoon_gfx::webgl::Options) -> Result<(), String> {
+        self.gl.remove(&id);
+        if self.gl.len() >= MAX_GL {
+            return Err("too many WebGL contexts".into());
+        }
+        self.gl.insert(id, raccoon_gfx::webgl::WebGl::new(w, h, opt)?);
+        Ok(())
+    }
+
+    /// Copy a WebGL canvas' pixels to where 2D drawing reads them.
+    pub fn gl_copy(&mut self, id: i64) {
+        let Some(img) = self.gl.get_mut(&id).and_then(|g| g.pixels()) else { return };
+        self.size(id, img.width, img.height);
+        if let Some(c) = self.get(id) {
+            c.put(&img.pixels, img.width, img.height, 0, 0, [0, 0, img.width as i32, img.height as i32]);
+            c.dirty = false;
+        }
+    }
+
+    /// `w` x `h` straight RGBA pixels of a canvas or an image of the page,
+    /// scaled if it was decoded at another size.
+    pub fn rgba(&mut self, src: Result<i64, String>, w: u32, h: u32) -> Option<Vec<u8>> {
+        let c = match src {
+            Ok(id) => self.get(id)?,
+            Err(url) => {
+                let img = self.images.get(&url)?.upgrade()?;
+                if (img.width, img.height) == (w, h) {
+                    return Some(img.pixels.clone());
+                }
+                const TEMP: i64 = -1;
+                self.size(TEMP, w, h);
+                let r = [0.0, 0.0, w as f32, h as f32, 0.0, 0.0, w as f32, h as f32];
+                let st = [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                self.draw(TEMP, Err((url, (w as f32, h as f32), true)), &r, &st);
+                let v = self.get(TEMP).map(|c| c.get(0, 0, w, h));
+                self.canvases.remove(&TEMP);
+                return v;
+            }
+        };
+        Some(c.get(0, 0, w, h))
     }
 }
 

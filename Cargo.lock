@@ -2151,6 +2151,7 @@ dependencies = [
  "glow",
  "glutin",
  "image",
+ "libloading",
  "raccoon-engine",
  "raw-window-handle",
  "resvg",

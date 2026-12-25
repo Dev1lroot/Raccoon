@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["vulkan", "gl"]
 vulkan = ["dep:ash", "dep:ash-window"]
-gl = ["dep:glow", "dep:glutin"]
+gl = ["dep:glow", "dep:glutin", "dep:libloading"]
 
 [dependencies]
 raccoon-engine = { path = "../engine" }
@@ -20,3 +20,4 @@ ash-window = { version = "0.13", optional = true }
 glow = { version = "0.16", optional = true }
 glutin = { version = "0.32", optional = true, default-features = false, features = ["egl", "glx", "wgl", "x11", "wayland"] }
 resvg = "0.45"
+libloading = { version = "0.8", optional = true }

@@ -21,7 +21,8 @@ pub struct NavId {
 pub enum LoadEvent {
     Document { id: NavId, requested: Url, result: Result<Response, String> },
     Stylesheet { id: NavId, url: Url, text: Option<String> },
-    Image { id: NavId, url: Url, image: Option<Arc<RgbaImage>> },
+    /// `shared`: any site may read its pixels.
+    Image { id: NavId, url: Url, image: Option<Arc<RgbaImage>>, shared: bool },
     Script { id: NavId, url: Url, text: Option<String> },
     /// A web font, already decoded to sfnt bytes.
     Font { id: NavId, url: Url, data: Option<Vec<u8>> },
@@ -180,17 +181,18 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                 sink(net);
             }
             Kind::Image if !raccoon_gfx::quality::images() => {
-                sink(LoadEvent::Image { id, url, image: None });
+                sink(LoadEvent::Image { id, url, image: None, shared: false });
             }
             Kind::Image => {
                 let res = fetch_as(&url, Dest::Image, r);
                 let net = record("GET", "img", &url, &res);
+                let shared = res.as_ref().map_or(false, |r| r.shared);
                 let image = res
                     .ok()
                     .filter(|r| r.status < 400)
                     .and_then(|r| raccoon_gfx::decode_image_typed(&r.body, &r.content_type, url.as_str()))
                     .map(Arc::new);
-                sink(LoadEvent::Image { id, url, image });
+                sink(LoadEvent::Image { id, url, image, shared });
                 sink(net);
             }
             Kind::Font => {

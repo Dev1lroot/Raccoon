@@ -178,7 +178,7 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
         let wait = Duration::from_millis(50);
         match rx.recv_timeout(wait) {
             Ok(Ev::Load(ev)) => {
-                if let LoadEvent::Image { id, url, image: Some(img) } = &ev {
+                if let LoadEvent::Image { id, url, image: Some(img), .. } = &ev {
                     if id.nav == nav {
                         images.insert(url.to_string(), img.clone());
                         last_change = Instant::now();

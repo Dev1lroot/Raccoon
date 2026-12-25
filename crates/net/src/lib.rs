@@ -31,6 +31,9 @@ pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// Every server on the way lets all sites read this (`*`), and none
+    /// was told who is asking.
+    pub shared: bool,
 }
 
 impl Response {
@@ -167,7 +170,7 @@ fn data_url(url: &Url) -> Result<Response, String> {
     } else {
         decoded
     };
-    Ok(Response { url: url.clone(), status: 200, content_type: mime.to_owned(), body })
+    Ok(Response { url: url.clone(), status: 200, content_type: mime.to_owned(), body, shared: false })
 }
 
 fn percent_decode(s: &str) -> Vec<u8> {
@@ -212,7 +215,7 @@ fn file_url(url: &Url) -> Result<Response, String> {
         if !u.path().ends_with('/') {
             u.set_path(&format!("{}/", u.path()));
         }
-        return Ok(Response { url: u, status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes() });
+        return Ok(Response { url: u, status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), shared: false });
     }
     let body = std::fs::read(&path).map_err(|e| e.to_string())?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -229,7 +232,7 @@ fn file_url(url: &Url) -> Result<Response, String> {
         "txt" | "md" | "rs" | "toml" | "c" | "h" | "cpp" | "py" | "json" | "log" | "sh" => "text/plain",
         _ => "application/octet-stream",
     };
-    Ok(Response { url: url.clone(), status: 200, content_type: ct.into(), body })
+    Ok(Response { url: url.clone(), status: 200, content_type: ct.into(), body, shared: false })
 }
 
 /// What a request is for; sets the Accept and Sec-Fetch-* headers like a
@@ -349,7 +352,7 @@ pub fn request(r: &Request) -> Result<Response, String> {
     match url.scheme() {
         "about" => {
             let html = about_page(url.path()).ok_or_else(|| format!("unknown page about:{}", url.path()))?;
-            Ok(Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.as_bytes().to_vec() })
+            Ok(Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.as_bytes().to_vec(), shared: false })
         }
         // Page source: the inner URL fetched like a navigation, handed back
         // as `application/x-raccoon-source` for the source viewer. Web pages
@@ -373,6 +376,7 @@ pub fn request(r: &Request) -> Result<Response, String> {
                 status: resp.status,
                 content_type: format!("application/x-raccoon-source; type={}", if mime.is_empty() { "text/html" } else { &mime }),
                 body: resp.body,
+                shared: false,
             })
         }
         "data" => data_url(url),
@@ -401,6 +405,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
     let mut method = r.method.to_ascii_uppercase();
     let mut body = r.body.clone();
     let mut referrer = r.referrer.clone();
+    let mut shared = true;
     for _ in 0..=MAX_REDIRECTS {
         let site = match &referrer {
             None => "none",
@@ -468,6 +473,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
             Err(ureq::Error::Status(_, x)) => x,
             Err(e) => return Err(e.to_string()),
         };
+        shared &= cookies.is_empty() && resp.header("access-control-allow-origin").map_or(false, |v| v.trim() == "*");
         // Keep cookies from every hop, including redirects.
         if cookies_ok {
             let mut jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
@@ -492,7 +498,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
         let ct = resp.header("content-type").unwrap_or("").to_owned();
         let mut data = Vec::new();
         resp.into_reader().take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
-        return Ok(Response { url, status, content_type: ct, body: data });
+        return Ok(Response { url, status, content_type: ct, body: data, shared });
     }
     Err("too many redirects".into())
 }

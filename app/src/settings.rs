@@ -201,7 +201,12 @@ pub struct Settings {
     pub save_form_data: bool,
     /// When free memory runs low, move background tabs to disk.
     pub memory_saver: bool,
+    /// Let pages draw 3D graphics with WebGL.
+    pub webgl: bool,
 }
+
+/// The `webgl` setting, for the pages' threads.
+pub static WEBGL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -216,6 +221,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             save_form_data: true,
             memory_saver: true,
+            webgl: true,
         }
     }
 }
@@ -276,6 +282,7 @@ impl Settings {
                 "appearance" => s.appearance = Appearance::from_key(v).unwrap_or(s.appearance),
                 "save_form_data" => s.save_form_data = flag,
                 "memory_saver" => s.memory_saver = flag,
+                "webgl" => s.webgl = flag,
                 _ => {}
             }
         }
@@ -290,7 +297,7 @@ impl Settings {
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
-             render = {}\nprivacy = {}\nappearance = {}\nsave_form_data = {}\nmemory_saver = {}\n",
+             render = {}\nprivacy = {}\nappearance = {}\nsave_form_data = {}\nmemory_saver = {}\nwebgl = {}\n",
             self.javascript,
             self.js_memory_mb,
             self.js_time_limit_s,
@@ -299,7 +306,8 @@ impl Settings {
             self.privacy.key(),
             self.appearance.key(),
             self.save_form_data,
-            self.memory_saver
+            self.memory_saver,
+            self.webgl
         );
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
@@ -310,6 +318,7 @@ impl Settings {
     /// network and graphics layers.
     pub fn apply_global(&self) {
         raccoon_net::privacy::set_level(self.privacy);
+        WEBGL.store(self.webgl, std::sync::atomic::Ordering::Relaxed);
         raccoon_gfx::quality::set(&self.render.gfx());
     }
 

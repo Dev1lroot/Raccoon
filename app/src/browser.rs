@@ -234,6 +234,7 @@ enum SettingsAction {
     Appearance(settings::Appearance),
     ToggleSaveForms,
     ToggleMemorySaver,
+    ToggleWebGl,
     ClearHistory,
     ClearForms,
     OpenHistory,
@@ -1414,6 +1415,10 @@ impl Browser {
                 s.apply_global();
             }
             SettingsAction::ToggleSaveForms => s.save_form_data = !s.save_form_data,
+            SettingsAction::ToggleWebGl => {
+                s.webgl = !s.webgl;
+                s.apply_global();
+            }
             SettingsAction::ToggleMemorySaver => s.memory_saver = !s.memory_saver,
             SettingsAction::ClearHistory => {
                 if let Some(p) = self.profile.as_mut() {
@@ -2026,11 +2031,12 @@ impl Browser {
 
         // --- JavaScript -------------------------------------------------
         y += self.heading(x0, y, "JavaScript");
-        let card = Rect::new(x0, y, col_w, sc(4.0 * 64.0 + 16.0));
+        let card = Rect::new(x0, y, col_w, sc(5.0 * 64.0 + 16.0));
         self.card(card);
         let mut ry = y + pad;
-        let rows: [(&str, &str, Option<SettingsAction>, Option<(SettingsAction, SettingsAction, String)>, bool); 4] = [
+        let rows: [(&str, &str, Option<SettingsAction>, Option<(SettingsAction, SettingsAction, String)>, bool); 5] = [
             ("Enable JavaScript", "Runs page scripts in a separate sandbox for each page. Applies to pages you open or reload.", Some(SettingsAction::ToggleJs), None, self.settings.javascript),
+            ("3D graphics (WebGL)", "Lets pages draw with the graphics card, in games and maps for example. Applies to pages you open or reload.", Some(SettingsAction::ToggleWebGl), None, self.settings.webgl),
             ("Memory limit per page", "A page whose scripts need more than this has its scripts stopped.", None, Some((SettingsAction::MemoryDown, SettingsAction::MemoryUp, format_mb(self.settings.js_memory_mb))), false),
             ("Time limit per script task", "A script, timer or event handler that runs longer than this is interrupted.", None, Some((SettingsAction::TimeDown, SettingsAction::TimeUp, format!("{} s", self.settings.js_time_limit_s))), false),
             ("Freeze tabs that are not open", "Pauses all scripts, timers and animations in background tabs until you switch to them.", Some(SettingsAction::ToggleFreeze), None, self.settings.freeze_background_tabs),

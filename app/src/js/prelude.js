@@ -1695,8 +1695,8 @@
   // The drawing source behind an image argument: [id, is canvas, w, h], or
   // null if there is nothing to draw yet.
   function cvSource(i) {
-    if (i instanceof HTMLCanvasElement) { ctxOf(i, true); return [i.__rc_id, true, i.width, i.height]; }
-    if (i && i.__rc_off !== undefined) return i.__rc_off < 0 ? null : [i.__rc_off, true, i.width, i.height];
+    if (i instanceof HTMLCanvasElement) { toRead(i, i.__rc_id); return [i.__rc_id, true, i.width, i.height]; }
+    if (i && i.__rc_off !== undefined) return i.__rc_off < 0 ? null : (toRead(i, i.__rc_off), [i.__rc_off, true, i.width, i.height]);
     if (i instanceof HTMLImageElement) {
       const st = H.imageState(i.__rc_id); if (st === 1) return null;
       const [w, h] = H.imageSize(i.__rc_id);
@@ -1827,29 +1827,53 @@
     if (!H.cvReadable(id)) throw new DOMException("The operation is insecure.", "SecurityError");
     return w && h ? new Uint8Array(H.cvPng(id)) : new Uint8Array(0);
   };
+  // WebGL: js/webgl.js is evaluated the first time a page touches it.
+  let GL = null;
+  const GL_NAMES = ["WebGLRenderingContext", "WebGL2RenderingContext", "WebGLActiveInfo", "WebGLBuffer", "WebGLContextEvent", "WebGLFramebuffer", "WebGLObject", "WebGLProgram", "WebGLQuery",
+    "WebGLRenderbuffer", "WebGLSampler", "WebGLShader", "WebGLShaderPrecisionFormat", "WebGLSync", "WebGLTexture", "WebGLTransformFeedback", "WebGLUniformLocation", "WebGLVertexArrayObject"];
+  function loadGl() {
+    if (GL) return GL;
+    GL = new Function("H", "P", H.glScript())(H, { G, hidden, illegal, DOMException, Event, cvSource, setTimeout });
+    for (const n of GL_NAMES) { markNatives(GL.classes[n]); if (Object.getOwnPropertyDescriptor(G, n)?.get) Object.defineProperty(G, n, { value: GL.classes[n], writable: true, enumerable: false, configurable: true }); }
+    return GL;
+  }
+  const lazyGl = () => {
+    for (const n of GL_NAMES) if (n === "WebGLObject" || !H.glScript) delete G[n];
+      else Object.defineProperty(G, n, { get() { return loadGl().classes[n]; }, set(v) { Object.defineProperty(G, n, { value: v, writable: true, enumerable: false, configurable: true }); }, enumerable: false, configurable: true });
+  };
+  const GLCTX = new WeakMap();
+  const glOf = (el, id, kind, o) => {
+    const version = kind === "webgl2" ? 2 : kind === "webgl" || kind === "experimental-webgl" ? 1 : 0, c = GLCTX.get(el);
+    if (!version || !H.glScript) return null;
+    if (c) return c.version === version ? c.gl : null;
+    const gl = loadGl().create(el, id, version, o); if (gl) GLCTX.set(el, { version, gl }); return gl;
+  };
+  // Make a canvas' pixels available to H.cv* (and give it some).
+  const toRead = (el, id) => { if (GLCTX.has(el)) H.glCopy(id); else if (el instanceof HTMLCanvasElement) ctxOf(el, true); };
   const side = (v, d) => { const n = parseInt(v, 10); return n >= 0 ? n : d; };
+  const cvResize = el => { const c = CTX2D.get(el), g = GLCTX.get(el); if (c) cvReset(c.__rc_ctx); if (g) GL.resize(g.gl); };
   class HTMLCanvasElement extends HTMLElement {
-    getContext(kind) { return kind === "2d" ? ctxOf(this, true) : null; }
-    toBlob(cb) { ctxOf(this, true); const b = pngBytes(this.__rc_id, this.width, this.height); setTimeout(() => cb(b.length ? new Blob([b], { type: "image/png" }) : null), 0); }
+    getContext(kind, o) { kind = String(kind); return kind === "2d" ? GLCTX.has(this) ? null : ctxOf(this, true) : CTX2D.has(this) ? null : glOf(this, this.__rc_id, kind, o); }
+    toBlob(cb) { toRead(this, this.__rc_id); const b = pngBytes(this.__rc_id, this.width, this.height); setTimeout(() => cb(b.length ? new Blob([b], { type: "image/png" }) : null), 0); }
     captureStream() { return null; }
     transferControlToOffscreen() { throw new DOMException("not supported", "NotSupportedError"); }
     toDataURL() {
-      ctxOf(this, true); const b = pngBytes(this.__rc_id, this.width, this.height); if (!b.length) return "data:,";
+      toRead(this, this.__rc_id); const b = pngBytes(this.__rc_id, this.width, this.height); if (!b.length) return "data:,";
       let s = ""; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
       return "data:image/png;base64," + btoa(s);
     }
     // Setting either side, even to the same value, clears the canvas.
-    get width() { return side(this.getAttribute("width"), 300); } set width(v) { this.setAttribute("width", side(v, 300)); const c = CTX2D.get(this); if (c) cvReset(c.__rc_ctx); }
-    get height() { return side(this.getAttribute("height"), 150); } set height(v) { this.setAttribute("height", side(v, 150)); const c = CTX2D.get(this); if (c) cvReset(c.__rc_ctx); }
+    get width() { return side(this.getAttribute("width"), 300); } set width(v) { this.setAttribute("width", side(v, 300)); cvResize(this); }
+    get height() { return side(this.getAttribute("height"), 150); } set height(v) { this.setAttribute("height", side(v, 150)); cvResize(this); }
   }
   class OffscreenCanvas extends EventTarget {
     constructor(w, h) { super(); hidden(this, "__rc_dim", [side(w, 0), side(h, 0)]); hidden(this, "__rc_off", newOff(this, ...this.__rc_dim)); hidden(this, "__rc_c", null); }
-    getContext(kind) { if (kind !== "2d") return null; if (!this.__rc_c) this.__rc_c = new OffscreenCanvasRenderingContext2D(CV_KEY, this, this.__rc_off); return this.__rc_c; }
+    getContext(kind, o) { kind = String(kind); if (kind !== "2d") return this.__rc_c ? null : glOf(this, this.__rc_off, kind, o); if (GLCTX.has(this)) return null; if (!this.__rc_c) this.__rc_c = new OffscreenCanvasRenderingContext2D(CV_KEY, this, this.__rc_off); return this.__rc_c; }
     get width() { return this.__rc_dim[0]; } set width(v) { this.__rc_dim[0] = side(v, 0); this.__rc_size(); }
     get height() { return this.__rc_dim[1]; } set height(v) { this.__rc_dim[1] = side(v, 0); this.__rc_size(); }
-    __rc_size() { if (this.__rc_c) cvReset(this.__rc_c.__rc_ctx); else H.cvSize(this.__rc_off, ...this.__rc_dim); }
-    convertToBlob() { try { return Promise.resolve(new Blob([pngBytes(this.__rc_off, ...this.__rc_dim)], { type: "image/png" })); } catch (e) { return Promise.reject(e); } }
-    transferToImageBitmap() { const b = bitmapOf([this.__rc_off, true, this.width, this.height], 0, 0, this.width, this.height); this.__rc_size(); return b; }
+    __rc_size() { if (GLCTX.has(this)) return GL.resize(GLCTX.get(this).gl); if (this.__rc_c) cvReset(this.__rc_c.__rc_ctx); else H.cvSize(this.__rc_off, ...this.__rc_dim); }
+    convertToBlob() { try { toRead(this, this.__rc_off); return Promise.resolve(new Blob([pngBytes(this.__rc_off, ...this.__rc_dim)], { type: "image/png" })); } catch (e) { return Promise.reject(e); } }
+    transferToImageBitmap() { toRead(this, this.__rc_off); const b = bitmapOf([this.__rc_off, true, this.width, this.height], 0, 0, this.width, this.height); this.__rc_size(); return b; }
   }
   class ImageBitmap {
     constructor(key, w, h) { if (key !== CV_KEY) illegal(); hidden(this, "__rc_dim", [w, h]); hidden(this, "__rc_off", newOff(this, w, h)); }
@@ -3092,18 +3116,79 @@
     entries() { return this.__rc_h.entries(); } keys() { return this.__rc_h.keys(); } values() { return this.__rc_h.values(); }
     [Symbol.iterator]() { return this.__rc_h.entries(); }
   }
+  // Streams of chunks, without byte readers.
+  class ReadableStreamDefaultController {
+    constructor(k, s) { if (k !== CV_KEY) illegal(); hidden(this, "__rc_s", s); }
+    get desiredSize() { const s = this.__rc_s; return s.state === "errored" ? null : s.state === "closed" ? 0 : s.high - s.queue.length; }
+    enqueue(v) { const s = this.__rc_s; if (s.state !== "readable" || s.closing) throw new TypeError("Cannot enqueue a chunk into a closed stream"); if (s.waiting.length) s.waiting.shift().resolve({ done: false, value: v }); else s.queue.push(v); streamPull(s); }
+    close() { const s = this.__rc_s; if (s.state !== "readable" || s.closing) throw new TypeError("The stream is already closed"); s.closing = true; if (!s.queue.length) streamEnd(s); }
+    error(e) { const s = this.__rc_s; if (s.state !== "readable") return; s.state = "errored"; s.error = e; s.queue = []; for (const w of s.waiting.splice(0)) w.reject(e); s.fail(e); }
+  }
+  const streamEnd = s => { s.state = "closed"; for (const w of s.waiting.splice(0)) w.resolve({ done: true, value: undefined }); s.finish(); };
+  const streamPull = s => {
+    if (!s.started || s.state !== "readable" || s.closing || !s.source.pull || (!s.waiting.length && s.queue.length >= s.high)) return;
+    if (s.pulling) { s.again = true; return; }
+    s.pulling = true;
+    new Promise(r => r(s.source.pull(s.controller))).then(() => { s.pulling = false; if (s.again) { s.again = false; streamPull(s); } }, e => s.controller.error(e));
+  };
+  const streamCancel = (s, why) => { if (s.state === "errored") return Promise.reject(s.error); if (s.state === "closed") return Promise.resolve(); s.queue = []; streamEnd(s); return new Promise(r => r(s.source.cancel && s.source.cancel(why))).then(() => undefined); };
+  class ReadableStreamDefaultReader {
+    constructor(stream) { const s = stream.__rc_s; if (s.reader) throw new TypeError("The stream is already locked"); s.reader = this; hidden(this, "__rc_s", s); }
+    get closed() { return this.__rc_s ? this.__rc_s.closed : Promise.reject(new TypeError("The reader was released")); }
+    read() {
+      const s = this.__rc_s; if (!s) return Promise.reject(new TypeError("The reader was released"));
+      if (s.queue.length) { const value = s.queue.shift(); if (s.closing && !s.queue.length) streamEnd(s); else streamPull(s); return Promise.resolve({ done: false, value }); }
+      if (s.state === "closed") return Promise.resolve({ done: true, value: undefined }); if (s.state === "errored") return Promise.reject(s.error);
+      return new Promise((resolve, reject) => { s.waiting.push({ resolve, reject }); streamPull(s); });
+    }
+    releaseLock() { const s = this.__rc_s; if (!s) return; s.reader = null; for (const w of s.waiting.splice(0)) w.reject(new TypeError("The reader was released")); this.__rc_s = null; }
+    cancel(why) { return this.__rc_s ? streamCancel(this.__rc_s, why) : Promise.reject(new TypeError("The reader was released")); }
+  }
+  class ReadableStream {
+    constructor(source, strategy) {
+      const s = { source: source || {}, high: strategy && strategy.highWaterMark !== undefined ? +strategy.highWaterMark : 1, queue: [], waiting: [], state: "readable", closing: false, started: false, pulling: false, again: false, reader: null, error: undefined };
+      s.closed = new Promise((a, b) => { s.finish = a; s.fail = b; }); s.closed.catch(() => {});
+      hidden(this, "__rc_s", s); s.controller = new ReadableStreamDefaultController(CV_KEY, s);
+      const r = s.source.start ? s.source.start(s.controller) : undefined;
+      Promise.resolve(r).then(() => { s.started = true; streamPull(s); }, e => s.controller.error(e));
+    }
+    get locked() { return !!this.__rc_s.reader; }
+    getReader() { return new ReadableStreamDefaultReader(this); }
+    cancel(why) { return this.locked ? Promise.reject(new TypeError("The stream is locked")) : streamCancel(this.__rc_s, why); }
+    tee() {
+      const rd = this.getReader(), out = []; let busy = false, dropped = 0;
+      const pull = () => { if (busy) return; busy = true; return rd.read().then(({ done, value }) => { busy = false; for (const c of out) try { if (done) c.close(); else c.enqueue(value); } catch (e) {} }, e => { for (const c of out) c.error(e); }); };
+      const make = () => new ReadableStream({ start(c) { out.push(c); }, pull, cancel(why) { if (++dropped === 2) return rd.cancel(why); } });
+      return [make(), make()];
+    }
+    async pipeTo(to) { const rd = this.getReader(), w = to.getWriter(); for (;;) { const { done, value } = await rd.read(); if (done) break; await w.write(value); } await w.close(); }
+    pipeThrough(t) { this.pipeTo(t.writable).catch(() => {}); return t.readable; }
+    async *values() { const rd = this.getReader(); try { for (;;) { const { done, value } = await rd.read(); if (done) return; yield value; } } finally { rd.releaseLock(); } }
+    [Symbol.asyncIterator]() { return this.values(); }
+  }
+  // The bytes as a stream of one chunk.
+  const streamOf = b => new ReadableStream({ start(c) { if (b.length) c.enqueue(b); c.close(); } });
   class Response {
     // __rc_body is a string (text responses) or a Uint8Array (binary ones).
-    constructor(body, init) { init = init || {}; this.__rc_body = body == null ? "" : body instanceof ArrayBuffer || ArrayBuffer.isView(body) || body instanceof Blob ? toBytes(body).slice() : String(body); this.status = init.status === undefined ? 200 : init.status; this.statusText = init.statusText || ""; this.headers = new Headers(init.headers); this.url = init.url || ""; this.ok = this.status >= 200 && this.status < 300; this.redirected = false; this.type = "basic"; this.bodyUsed = false; }
+    constructor(body, init) { init = init || {}; const stream = body && typeof body.getReader === "function" ? body : null; hidden(this, "__rc_stream", stream); this.__rc_body = body == null || stream ? "" : body instanceof ArrayBuffer || ArrayBuffer.isView(body) || body instanceof Blob ? toBytes(body).slice() : String(body); this.status = init.status === undefined ? 200 : init.status; this.statusText = init.statusText || ""; this.headers = new Headers(init.headers); this.url = init.url || ""; this.ok = this.status >= 200 && this.status < 300; this.redirected = false; this.type = "basic"; this.bodyUsed = false; }
     __rc_text() { return typeof this.__rc_body === "string" ? this.__rc_body : utf8Decode(this.__rc_body); }
     __rc_bytes() { return typeof this.__rc_body === "string" ? utf8Encode(this.__rc_body) : this.__rc_body; }
-    text() { this.bodyUsed = true; return Promise.resolve(this.__rc_text()); }
-    json() { this.bodyUsed = true; return Promise.resolve().then(() => JSON.parse(this.__rc_text())); }
-    arrayBuffer() { this.bodyUsed = true; return Promise.resolve(this.__rc_bytes().slice().buffer); }
-    bytes() { this.bodyUsed = true; return Promise.resolve(this.__rc_bytes().slice()); }
-    blob() { this.bodyUsed = true; return Promise.resolve(new Blob([this.__rc_bytes()], { type: this.headers.get("content-type") || "" })); }
-    get body() { const b = this.__rc_bytes(); let done = false; return { getReader: () => ({ read: () => Promise.resolve(done ? { done: true, value: undefined } : (done = true, { done: false, value: b })), releaseLock() {}, cancel: () => Promise.resolve() }), locked: false, cancel: () => Promise.resolve() }; }
-    clone() { return new Response(this.__rc_body, { status: this.status, headers: this.headers, url: this.url }); }
+    // Read a stream body to its end; the rest then works on the bytes.
+    async __rc_all() {
+      if (this.bodyUsed) throw new TypeError("Response body is already used");
+      this.bodyUsed = true; const st = this.__rc_stream; if (!st) return;
+      const parts = []; let n = 0;
+      for (const rd = st.getReader(); ;) { const { done, value } = await rd.read(); if (done) break; const b = toBytes(value); parts.push(b); n += b.length; }
+      const all = new Uint8Array(n); n = 0; for (const b of parts) { all.set(b, n); n += b.length; }
+      this.__rc_body = all; hidden(this, "__rc_stream", null);
+    }
+    async text() { await this.__rc_all(); return this.__rc_text(); }
+    async json() { await this.__rc_all(); return JSON.parse(this.__rc_text()); }
+    async arrayBuffer() { await this.__rc_all(); return this.__rc_bytes().slice().buffer; }
+    async bytes() { await this.__rc_all(); return this.__rc_bytes().slice(); }
+    async blob() { await this.__rc_all(); return new Blob([this.__rc_bytes()], { type: this.headers.get("content-type") || "" }); }
+    get body() { if (!this.__rc_stream) hidden(this, "__rc_stream", streamOf(this.__rc_bytes())); return this.__rc_stream; }
+    clone() { let b = this.__rc_body; if (this.__rc_stream) { const [x, y] = this.__rc_stream.tee(); hidden(this, "__rc_stream", x); b = y; } return new Response(b, { status: this.status, headers: this.headers, url: this.url }); }
     static json(d, i) { return new Response(JSON.stringify(d), Object.assign({ headers: { "content-type": "application/json" } }, i)); }
     static error() { return new Response("", { status: 0 }); }
   }
@@ -4359,6 +4444,7 @@
   Object.assign(extraInterfaces, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming,
     PerformanceTiming, PerformanceNavigation, EventCounts, Performance });
   extraInterfaces.ShadowRoot = ShadowRoot;
+  Object.assign(extraInterfaces, { ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController });
   Object.assign(extraInterfaces, { TreeWalker, NodeIterator, CustomStateSet });
   Object.assign(extraInterfaces, { CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, TextMetrics, Path2D, ImageData,
     ImageBitmap, OffscreenCanvas, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly });
@@ -4842,6 +4928,7 @@
     shapeInterfaces();
     SHAPED = true;
     shapeWindow();
+    lazyGl();
     PLATFORM_GLOBALS = Reflect.ownKeys(G).filter(k => typeof k === "string" && !k.startsWith("__rc"));
     markNatives(G);
     markNatives(IS_TRUSTED);

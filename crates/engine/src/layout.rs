@@ -644,6 +644,10 @@ impl LayoutBox {
             BoxKind::Image { url: Some(u) } => ctx.images.image_size(u),
             _ => None,
         };
+        // An inline `<svg>` has no size of its own: `width` and `height`
+        // are styles, and `viewBox` only gives the proportions.
+        let svg = matches!(&self.kind, BoxKind::Image { url: Some(u) } if u.starts_with(crate::page::INLINE_SVG));
+        let natural = natural.filter(|_| !svg);
         let ratio = self.style.aspect_ratio.or(natural.map(|(w, h)| if h > 0.0 { w / h } else { 1.0 }));
         // NaN cb_w: unknown (intrinsic sizing); clamp_width needs to know.
         let unknown_cb = cb_w;
@@ -652,9 +656,14 @@ impl LayoutBox {
         let sh = self.specified_height(cb_h);
         let (dw, dh) = match self.kind {
             BoxKind::Replaced => (300.0, 150.0),
+            _ if svg => (300.0, 150.0),
             _ => (0.0, 0.0),
         };
         let (w, h) = match (sw, sh) {
+            (None, None) if svg && ratio.map_or(false, |r| r > 0.0) => {
+                let w = if cb_w > 0.0 { (cb_w - self.margin.h() - self.padding.h() - self.border.h()).max(0.0) } else { dw };
+                (w, w / ratio.unwrap())
+            }
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, ratio.map_or(natural.map_or(dh, |n| n.1), |r| if r > 0.0 { w / r } else { 0.0 })),
             (None, Some(h)) => (ratio.map_or(natural.map_or(dw, |n| n.0), |r| h * r), h),

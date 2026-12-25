@@ -1586,6 +1586,10 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// How the image URL of an `<svg>` element starts. The parameter keeps it
+/// apart from what pages write themselves.
+pub(crate) const INLINE_SVG: &str = "data:image/svg+xml;charset=utf-8;inline,";
+
 /// Serialize every outermost rendered `<svg>` into a `data:` URL so it goes
 /// through the image pipeline. `currentColor` is resolved from CSS `color`.
 fn inline_svgs(doc: &Document, styles: &Styles) -> HashMap<NodeId, String> {
@@ -1605,7 +1609,7 @@ fn inline_svgs(doc: &Document, styles: &Styles) -> HashMap<NodeId, String> {
                 if !markup.contains("xmlns:xlink") && markup.contains("xlink:") {
                     markup = format!("<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"{}", &markup[4..]);
                 }
-                out.insert(n, format!("data:image/svg+xml;charset=utf-8,{}", url_escape(&markup)));
+                out.insert(n, format!("{INLINE_SVG}{}", url_escape(&markup)));
             }
             continue; // nested svgs are part of this one
         }

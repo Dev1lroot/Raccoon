@@ -159,7 +159,7 @@ fn balanced_text_has_even_lines() {
 
 #[test]
 fn svg_proportions_come_from_the_view_box() {
-    let l = items("<div style='float:left;width:auto;height:auto;background:rgb(7,0,0)'><svg viewBox='0 0 80 20' style='display:block;height:10px;width:auto;max-width:100%'></svg></div>");
+    let l = items("<div style='float:left;width:auto;height:auto;background:rgb(7,0,0)'><svg viewBox='0 0 80 20' style='display:block;height:10px;max-width:100%'></svg></div>");
     let w = l.iter().find_map(|i| if let DisplayItem::Rect { rect, color, .. } = i { (color.r == 7).then_some(rect.w) } else { None });
     assert_eq!(w, Some(40.0));
 }

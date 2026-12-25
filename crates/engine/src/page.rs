@@ -329,35 +329,54 @@ impl Page {
             return;
         }
         let families: HashSet<&str> = faces.iter().map(|f| f.family.as_str()).collect();
-        let mut used: HashSet<(String, bool, bool)> = HashSet::new();
+        let mut used: HashSet<(String, i32, bool)> = HashSet::new();
         let mut seen: HashSet<*const style::ComputedStyle> = HashSet::new();
+        // Characters outside ASCII on the page: a part of a family split
+        // by `unicode-range` is only fetched if something needs it.
+        let mut chars: HashSet<char> = HashSet::new();
         for s in styles.nodes.iter().flatten().chain(styles.before.values()).chain(styles.after.values()).chain(styles.placeholder.values()) {
             // Many nodes share family lists; skip repeats cheaply.
             if !seen.insert(Arc::as_ptr(s)) {
                 continue;
             }
+            for c in s.content.iter().flatten() {
+                if let style::ContentItem::Text(t) = c {
+                    chars.extend(t.chars().filter(|c| !c.is_ascii()));
+                }
+            }
             if let Some(f) = s.font_family.iter().map(|f| f.to_ascii_lowercase()).find(|f| families.contains(f.as_str())) {
-                used.insert((f, s.bold(), s.font_italic));
+                used.insert((f, s.font_weight as i32, s.font_italic));
             }
         }
+        if faces.iter().any(|f| !f.ranges.is_empty()) {
+            for n in &self.doc.nodes {
+                if let crate::dom::NodeData::Text(t) = &n.data {
+                    if !t.is_ascii() {
+                        chars.extend(t.chars().filter(|c| !c.is_ascii()));
+                    }
+                }
+            }
+        }
+        let needed = |r: &[(u32, u32)]| crate::font::in_ranges(r, 'a') || r.iter().any(|&(lo, hi)| lo <= 0x7E && hi >= 0x21) || chars.iter().any(|c| crate::font::in_ranges(r, *c));
         let mut out: Vec<(crate::font::WebFont, String)> = Vec::new();
-        for (fam, bold, italic) in used {
-            let want: i32 = if bold { 700 } else { 400 };
+        for (fam, want, italic) in used {
             let dist = |f: &css::FontFaceRule| {
-                let (lo, hi) = (f.weight.0 as i32, f.weight.1 as i32);
-                let d = if want < lo { lo - want } else if want > hi { want - hi } else { 0 };
-                ((f.italic != italic) as i32) * 10_000 + d
+                let (lo, hi) = (f.weight.0.min(f.weight.1) as i32, f.weight.0.max(f.weight.1) as i32);
+                let off = want.clamp(lo, hi) - want;
+                ((f.italic != italic) as i32) * 10_000 + off.abs() * 2 + (off > 0) as i32
             };
-            let Some(rule) = faces.iter().filter(|f| f.family == fam).min_by_key(|f| dist(f)) else { continue };
-            let Some(url) = rule.src.first() else { continue };
-            let weight = (want as u16).clamp(rule.weight.0.min(rule.weight.1), rule.weight.1.max(rule.weight.0));
-            let wf = crate::font::WebFont { family: fam.clone(), weight, italic: rule.italic, face: 0 };
-            if !out.iter().any(|(w, u)| u == url && w.family == wf.family && w.weight == wf.weight && w.italic == wf.italic) {
-                out.push((wf, url.clone()));
+            let Some(best) = faces.iter().filter(|f| f.family == fam).map(|f| dist(f)).min() else { continue };
+            for rule in faces.iter().filter(|f| f.family == fam && dist(f) == best && needed(&f.ranges)) {
+                let Some(url) = rule.src.first() else { continue };
+                let weight = (rule.weight.0.min(rule.weight.1), rule.weight.0.max(rule.weight.1));
+                let wf = crate::font::WebFont { family: fam.clone(), weight, italic: rule.italic, ranges: rule.ranges.clone(), face: 0 };
+                if !out.iter().any(|(w, u)| u == url && *w == wf) {
+                    out.push((wf, url.clone()));
+                }
             }
         }
         // Regular faces first, so a capped budget goes to body text.
-        out.sort_by_key(|(w, _)| (w.italic, (w.weight as i32 - 400).abs()));
+        out.sort_by_key(|(w, u)| (w.italic, !crate::font::in_ranges(&w.ranges, 'a'), (400.clamp(w.weight.0 as i32, w.weight.1 as i32) - 400).abs(), u.clone()));
         self.font_wanted = out;
     }
 

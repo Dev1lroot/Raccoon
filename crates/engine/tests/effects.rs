@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Display items of CSS effects: layered shadows, gradients, clips, masks,
+//! transforms and gradient text.
+
+use raccoon_engine::paint::{unpack_radius, DisplayItem, GradShape};
+use raccoon_engine::{FontContext, Page, Url};
+
+fn items(body: &str) -> Vec<DisplayItem> {
+    let html = format!("<style>body{{margin:0}}div{{width:100px;height:50px}}</style>{body}");
+    let mut fonts = FontContext::new();
+    let mut page = Page::new(Url::parse("about:effects").unwrap(), &html);
+    page.layout(&mut fonts, 800.0, 600.0);
+    page.display_list(&fonts).unwrap().items.clone()
+}
+
+#[test]
+fn shadows_paint_bottom_layer_first_and_inset_last() {
+    let l = items("<div style='box-shadow:0 0 0 4px rgb(1,0,0),0 8px 16px rgb(2,0,0),inset 0 0 5px rgb(3,0,0)'></div>");
+    let got: Vec<(u8, bool, f32)> = l.iter().filter_map(|i| if let DisplayItem::Shadow { color, inset, rect, .. } = i { Some((color.r, *inset, rect.w)) } else { None }).collect();
+    assert_eq!(got, vec![(2, false, 100.0), (1, false, 108.0), (3, true, 100.0)]);
+}
+
+#[test]
+fn radial_and_conic_gradients() {
+    let l = items("<div style='background:radial-gradient(circle 20px at 30px 10px,red,blue)'></div><div style='background:conic-gradient(from 90deg,red,blue)'></div>");
+    let shapes: Vec<GradShape> = l.iter().filter_map(|i| if let DisplayItem::Gradient { shape, .. } = i { Some(*shape) } else { None }).collect();
+    assert!(matches!(shapes[0], GradShape::Radial { cx, cy, rx, ry } if cx == 30.0 && cy == 10.0 && rx == ry));
+    assert_eq!(shapes[1], GradShape::Conic { cx: 50.0, cy: 25.0, from: 90.0 });
+}
+
+#[test]
+fn rounded_overflow_clips_and_ellipses() {
+    let l = items("<div style='overflow:hidden;border-radius:50%'>x</div>");
+    let r = l.iter().find_map(|i| if let DisplayItem::PushRoundClip { radii, .. } = i { Some(radii[0]) } else { None }).unwrap();
+    assert_eq!(unpack_radius(r), (50.0, 25.0));
+}
+
+#[test]
+fn gradient_text_and_text_shadow() {
+    let l = items("<div style='background:linear-gradient(red,blue);background-clip:text;color:transparent;text-shadow:1px 1px 2px red'>x</div>");
+    assert!(!l.iter().any(|i| matches!(i, DisplayItem::Gradient { .. })), "the box itself is not painted");
+    let g: Vec<(bool, f32)> = l.iter().filter_map(|i| if let DisplayItem::Glyphs { fill, blur, .. } = i { Some((fill.is_some(), *blur)) } else { None }).collect();
+    assert_eq!(g, vec![(false, 2.0), (true, 0.0)]);
+}
+
+#[test]
+fn transforms_wrap_positioned_descendants() {
+    let l = items("<div style='transform:rotate(90deg)'><div style='position:absolute;background:rgb(9,0,0)'></div></div>");
+    let at = |f: &dyn Fn(&DisplayItem) -> bool| l.iter().position(|i| f(i)).unwrap();
+    let push = at(&|i| matches!(i, DisplayItem::PushTransform(_)));
+    let child = at(&|i| matches!(i, DisplayItem::Rect { color, .. } if color.r == 9));
+    let pop = at(&|i| matches!(i, DisplayItem::PopTransform));
+    assert!(push < child && child < pop);
+}
+
+#[test]
+fn clip_path_and_mask_are_balanced() {
+    let l = items("<div style='clip-path:polygon(0 0,100% 0,50% 100%);mask:linear-gradient(#000,transparent);background:red'>x</div>");
+    let n = |f: &dyn Fn(&DisplayItem) -> bool| l.iter().filter(|i| f(i)).count();
+    assert_eq!(n(&|i| matches!(i, DisplayItem::PushMask { .. })), 2);
+    assert_eq!(n(&|i| matches!(i, DisplayItem::PopMask)), 2);
+}
+
+#[test]
+fn font_faces_are_picked_by_unicode_range() {
+    let html = "<style>@font-face{font-family:F;src:url(cyr.woff2);unicode-range:U+400-45F,U+1E00-1E9F}\
+        @font-face{font-family:F;src:url(lat.woff2);unicode-range:U+??,U+131}\
+        body{font-family:F}</style>";
+    let wanted = |text: &str| {
+        let mut fonts = FontContext::new();
+        let mut page = Page::new(Url::parse("https://t.example/").unwrap(), &format!("{html}{text}"));
+        page.layout(&mut fonts, 800.0, 600.0);
+        page.take_font_requests(9).iter().map(|u| u.path().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(wanted("abc"), ["/lat.woff2"]);
+    assert_eq!(wanted("abc \u{1E01}"), ["/lat.woff2", "/cyr.woff2"]);
+}

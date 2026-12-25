@@ -219,8 +219,68 @@ pub enum BackgroundImage {
     None,
     Url(String),
     /// Stop positions are lengths along the gradient line (percentages of
-    /// its length); missing ones are spread out when painting.
-    LinearGradient { angle_deg: f32, stops: Vec<(Color, Option<Len>)>, repeating: bool },
+    /// its length; for conic gradients, of a turn); missing ones are spread
+    /// out when painting.
+    Gradient { kind: GradientKind, stops: Vec<(Color, Option<Len>)>, repeating: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientKind {
+    /// Angle in degrees. `corner` (x, y: -1, 1) is set for `to top left`
+    /// and friends, whose angle depends on the box.
+    Linear { angle_deg: f32, corner: Option<(f32, f32)> },
+    Radial { circle: bool, size: RadialSize, pos: (Len, Len) },
+    Conic { from_deg: f32, pos: (Len, Len) },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RadialSize {
+    ClosestSide,
+    ClosestCorner,
+    FarthestSide,
+    FarthestCorner,
+    Explicit(Len, Len),
+}
+
+/// The box a background layer is positioned in or clipped to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgBox {
+    Border,
+    Padding,
+    Content,
+    /// `background-clip: text`.
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxShadow {
+    pub color: Color,
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub inset: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipPath {
+    /// Insets (top, right, bottom, left) and corner radii.
+    Inset([Len; 4], [Len; 4]),
+    /// Radii (None: closest-side) and centre.
+    Circle(Option<Len>, (Len, Len)),
+    Ellipse(Option<(Len, Len)>, (Len, Len)),
+    Polygon(Vec<(Len, Len)>),
+    /// SVG path data in px from the box's top left corner.
+    Path(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Filter {
+    Blur(f32),
+    DropShadow(Color, f32, f32, f32),
+    /// A colour matrix: 3 rows of (r, g, b, offset).
+    Matrix([f32; 12]),
+    Opacity(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +336,8 @@ pub struct ComputedStyle {
     pub border_style: [BorderStyle; 4],
     pub border_color: [Option<Color>; 4],
     pub border_radius: [Len; 4], // tl tr br bl
+    /// Vertical radii (percentages of the height).
+    pub border_radius_y: [Len; 4],
     pub color: Color,
     pub background_color: Color,
     /// Background layers, top-most first. The repeat/size/position lists
@@ -284,6 +346,8 @@ pub struct ComputedStyle {
     pub background_repeat: Vec<BackgroundRepeat>,
     pub background_size: Vec<BackgroundSize>,
     pub background_position: Vec<(Len, Len)>,
+    pub background_clip: Vec<BgBox>,
+    pub background_origin: Vec<BgBox>,
     pub opacity: f32,
     pub visibility_hidden: bool,
     /// `pointer-events: none`: the box is not a target for the mouse.
@@ -301,6 +365,8 @@ pub struct ComputedStyle {
     pub font_size: f32,
     pub font_weight: u16,
     pub font_italic: bool,
+    /// `font-variation-settings` ([`crate::font::intern_variations`]).
+    pub font_variations: u16,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     /// `direction: rtl` (inherited).
@@ -341,6 +407,7 @@ pub struct ComputedStyle {
     pub text_overflow_ellipsis: bool,
     pub object_fit_cover: bool,
     pub object_fit_contain: bool,
+    pub object_position: (Len, Len),
     /// `outline`: width, style (`auto` paints as solid), colour (None =
     /// currentColor) and offset.
     pub outline_width: f32,
@@ -369,7 +436,22 @@ pub struct ComputedStyle {
     pub scale_prop: (f32, f32),
     /// `transform-origin` (x, y) against the border box.
     pub transform_origin: (Len, Len),
-    pub box_shadow: Option<(Color, f32, f32, f32)>,
+    /// Top-most first.
+    pub box_shadow: Vec<BoxShadow>,
+    /// (colour, x, y, blur), top-most first; inherited.
+    /// `-webkit-text-fill-color` (None: the text colour); inherited.
+    pub text_fill: Option<Color>,
+    pub text_shadow: Option<Arc<Vec<(Color, f32, f32, f32)>>>,
+    /// `isolation: isolate` and other reasons for a stacking context.
+    pub isolate: bool,
+    pub clip_path: Option<Arc<ClipPath>>,
+    pub filter: Option<Arc<Vec<Filter>>>,
+    /// skewX / skewY of `transform`, in degrees.
+    pub transform_skew: (f32, f32),
+    /// Translation from `transform` and from the `translate` property;
+    /// combined into `translate`.
+    pub transform_translate: Option<(Len, Len)>,
+    pub translate_prop: Option<(Len, Len)>,
     /// Grid container template (None: all initial values).
     pub grid: Option<Arc<crate::grid::GridTemplate>>,
     /// Grid item placement (None: auto everywhere).
@@ -396,6 +478,11 @@ pub struct ComputedStyle {
     pub mask_size: BackgroundSize,
     pub mask_position: (Len, Len),
     pub mask_repeat: BackgroundRepeat,
+    /// Two mask layers that differ only in their box, combined with
+    /// `exclude`: only the padding ring stays (gradient borders).
+    pub mask_ring: bool,
+    pub mask_clip: Vec<BgBox>,
+    pub mask_exclude: bool,
 }
 
 impl Default for ComputedStyle {
@@ -422,12 +509,15 @@ impl Default for ComputedStyle {
             border_style: [BorderStyle::None; 4],
             border_color: [None; 4],
             border_radius: [Len::ZERO; 4],
+            border_radius_y: [Len::ZERO; 4],
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             background_image: Vec::new(),
             background_repeat: vec![BackgroundRepeat::Repeat],
             background_size: vec![BackgroundSize::Auto],
             background_position: vec![(Len::ZERO, Len::ZERO)],
+            background_clip: vec![BgBox::Border],
+            background_origin: vec![BgBox::Padding],
             opacity: 1.0,
             visibility_hidden: false,
             pointer_events_none: false,
@@ -440,6 +530,7 @@ impl Default for ComputedStyle {
             font_size: 16.0,
             font_weight: 400,
             font_italic: false,
+            font_variations: 0,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             rtl: false,
@@ -476,6 +567,7 @@ impl Default for ComputedStyle {
             text_overflow_ellipsis: false,
             object_fit_cover: false,
             object_fit_contain: false,
+            object_position: (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 }),
             outline_width: 3.0,
             outline_style: BorderStyle::None,
             outline_auto: false,
@@ -490,7 +582,15 @@ impl Default for ComputedStyle {
             scale_prop: (1.0, 1.0),
             transform_origin: (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 }),
             translate: None,
-            box_shadow: None,
+            box_shadow: Vec::new(),
+            text_shadow: None,
+            text_fill: None,
+            isolate: false,
+            clip_path: None,
+            filter: None,
+            transform_skew: (0.0, 0.0),
+            transform_translate: None,
+            translate_prop: None,
             grid: None,
             grid_place: None,
             justify_items: Align::Auto,
@@ -505,6 +605,9 @@ impl Default for ComputedStyle {
             mask_size: BackgroundSize::Auto,
             mask_position: (Len::ZERO, Len::ZERO),
             mask_repeat: BackgroundRepeat::Repeat,
+            mask_ring: false,
+            mask_clip: vec![BgBox::Border],
+            mask_exclude: false,
         }
     }
 }
@@ -515,6 +618,8 @@ pub struct BgLayer<'a> {
     pub repeat: BackgroundRepeat,
     pub size: BackgroundSize,
     pub position: (Len, Len),
+    pub clip: BgBox,
+    pub origin: BgBox,
 }
 
 impl ComputedStyle {
@@ -545,6 +650,8 @@ impl ComputedStyle {
                 repeat: self.background_repeat.get(pick(self.background_repeat.len())).copied().unwrap_or(BackgroundRepeat::Repeat),
                 size: self.background_size.get(pick(self.background_size.len())).copied().unwrap_or(BackgroundSize::Auto),
                 position: self.background_position.get(pick(self.background_position.len())).copied().unwrap_or((Len::ZERO, Len::ZERO)),
+                clip: self.background_clip.get(pick(self.background_clip.len())).copied().unwrap_or(BgBox::Border),
+                origin: self.background_origin.get(pick(self.background_origin.len())).copied().unwrap_or(BgBox::Padding),
             })
         })
     }
@@ -557,6 +664,7 @@ impl ComputedStyle {
             font_size: parent.font_size,
             font_weight: parent.font_weight,
             font_italic: parent.font_italic,
+            font_variations: parent.font_variations,
             line_height: parent.line_height,
             text_align: parent.text_align,
             center_blocks: parent.center_blocks,
@@ -579,6 +687,8 @@ impl ComputedStyle {
             user_select_none: parent.user_select_none,
             accent_color: parent.accent_color,
             custom: parent.custom.clone(),
+            text_shadow: parent.text_shadow.clone(),
+            text_fill: parent.text_fill,
             // text-decoration propagates to descendants' text.
             text_decoration: parent.text_decoration,
             text_decoration_color: parent.text_decoration_color,
@@ -1493,13 +1603,48 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
             }
         }
         "border-radius" => {
-            // Ignore the elliptical part after '/'.
-            let before_slash: Vec<&Cv> = w.iter().take_while(|c| !matches!(c, Cv::T(Token::Delim('/')))).copied().collect();
-            if let Some(vals) = four(&before_slash) {
+            let slash = w.iter().position(|c| matches!(c, Cv::T(Token::Delim('/'))));
+            let x = four(&w[..slash.unwrap_or(w.len())]);
+            let y = slash.and_then(|k| four(&w[k + 1..]));
+            if let Some(x) = x {
                 for (i, c) in ["top-left", "top-right", "bottom-right", "bottom-left"].iter().enumerate() {
-                    out.push((format!("border-{c}-radius"), vec![vals[i].clone()]));
+                    let mut val = vec![x[i].clone()];
+                    if let Some(y) = &y {
+                        val.push(Cv::T(Token::Whitespace));
+                        val.push(y[i].clone());
+                    }
+                    out.push((format!("border-{c}-radius"), val));
                 }
             }
+        }
+        "border-start-start-radius" => out.push(("border-top-left-radius".into(), v.to_vec())),
+        "border-start-end-radius" => out.push(("border-top-right-radius".into(), v.to_vec())),
+        "border-end-end-radius" => out.push(("border-bottom-right-radius".into(), v.to_vec())),
+        "border-end-start-radius" => out.push(("border-bottom-left-radius".into(), v.to_vec())),
+        "inset-block-start" => out.push(("top".into(), v.to_vec())),
+        "inset-block-end" => out.push(("bottom".into(), v.to_vec())),
+        "inset-inline-start" => out.push(("left".into(), v.to_vec())),
+        "inset-inline-end" => out.push(("right".into(), v.to_vec())),
+        "overflow-inline" => out.push(("overflow-x".into(), v.to_vec())),
+        "overflow-block" => out.push(("overflow-y".into(), v.to_vec())),
+        "border-block-width" | "border-block-style" | "border-block-color" | "border-inline-width" | "border-inline-style" | "border-inline-color" => {
+            let (a, b) = if name.starts_with("border-block") { ("top", "bottom") } else { ("left", "right") };
+            let prop = name.rsplit('-').next().unwrap_or("");
+            if let Some(f) = w.first() {
+                out.push((format!("border-{a}-{prop}"), vec![(*f).clone()]));
+                out.push((format!("border-{b}-{prop}"), vec![(*w.get(1).unwrap_or(f)).clone()]));
+            }
+        }
+        "border-block-start-width" | "border-block-start-style" | "border-block-start-color" | "border-block-end-width" | "border-block-end-style"
+        | "border-block-end-color" | "border-inline-start-width" | "border-inline-start-style" | "border-inline-start-color"
+        | "border-inline-end-width" | "border-inline-end-style" | "border-inline-end-color" => {
+            let side = match (name.contains("block"), name.contains("-start-")) {
+                (true, true) => "top",
+                (true, false) => "bottom",
+                (false, true) => "left",
+                (false, false) => "right",
+            };
+            out.push((format!("border-{side}-{}", name.rsplit('-').next().unwrap_or("")), v.to_vec()));
         }
         "mask" | "-webkit-mask" => {
             // Same grammar as background (minus colour): expand as one and
@@ -1519,16 +1664,17 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
             let layers = comma_split(v);
             let mut color = Cv::T(Token::Ident("transparent".into()));
             if is_global {
-                for p in ["background-color", "background-image", "background-repeat", "background-size", "background-position"] {
+                for p in ["background-color", "background-image", "background-repeat", "background-size", "background-position", "background-clip", "background-origin"] {
                     out.push((p.into(), vec![w[0].clone()]));
                 }
                 return;
             }
             let (mut images, mut repeats, mut sizes, mut positions): (Vec<Cv>, Vec<Cv>, Vec<Cv>, Vec<Cv>) = Default::default();
+            let (mut clips, mut origins): (Vec<Cv>, Vec<Cv>) = Default::default();
             let ws = || Cv::T(Token::Whitespace);
             for (li, layer) in layers.iter().enumerate() {
                 if li > 0 {
-                    for list in [&mut images, &mut repeats, &mut sizes, &mut positions] {
+                    for list in [&mut images, &mut repeats, &mut sizes, &mut positions, &mut clips, &mut origins] {
                         list.push(Cv::T(Token::Comma));
                     }
                 }
@@ -1538,6 +1684,7 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
                 let mut size: Vec<Cv> = Vec::new();
                 let mut position: Vec<Cv> = Vec::new();
                 let mut after_slash = false;
+                let mut boxes: Vec<String> = Vec::new();
                 for c in &lw {
                     match c {
                         Cv::T(Token::Url(_)) => image = (*c).clone(),
@@ -1561,7 +1708,11 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
                                     position.push(ws());
                                     continue;
                                 }
-                                if matches!(l.as_str(), "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "text") {
+                                if matches!(l.as_str(), "border-box" | "padding-box" | "content-box" | "text") {
+                                    boxes.push(l);
+                                    continue;
+                                }
+                                if matches!(l.as_str(), "scroll" | "fixed" | "local") {
                                     continue;
                                 }
                             }
@@ -1578,6 +1729,13 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
                     }
                 }
                 images.push(image);
+                // One box sets the origin and the clip; two, each in turn.
+                let is_text = |b: &String| b == "text";
+                let word = |s: &str| Cv::T(Token::Ident(s.into()));
+                let origin = boxes.iter().find(|b| !is_text(b)).map_or(if name == "background" { "padding-box" } else { "border-box" }, |b| b.as_str());
+                let clip = if boxes.iter().any(is_text) { "text" } else { boxes.get(1).or(boxes.first()).map_or("border-box", |b| b.as_str()) };
+                origins.push(word(origin));
+                clips.push(word(clip));
                 repeats.extend(if repeat.is_empty() { vec![Cv::T(Token::Ident("repeat".into()))] } else { repeat });
                 sizes.extend(if size.is_empty() { vec![Cv::T(Token::Ident("auto".into()))] } else { size });
                 positions.extend(if position.is_empty() { vec![Cv::T(Token::Number(0.0)), ws(), Cv::T(Token::Number(0.0))] } else { position });
@@ -1587,6 +1745,8 @@ fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
             out.push(("background-repeat".into(), repeats));
             out.push(("background-size".into(), sizes));
             out.push(("background-position".into(), positions));
+            out.push(("background-clip".into(), clips));
+            out.push(("background-origin".into(), origins));
         }
         "font" => {
             if is_global {
@@ -1904,52 +2064,175 @@ fn url_of(c: &Cv) -> Option<String> {
     }
 }
 
+fn is_gradient(name: &str) -> bool {
+    name.contains("linear-gradient") || name.contains("radial-gradient") || name.contains("conic-gradient")
+}
+
+/// `<position>` as (x, y): keywords, lengths, and edge offsets
+/// ("right 10px bottom 20%").
+fn parse_position(lw: &[&Cv], lctx: &LenCtx) -> (Len, Len) {
+    let kw = |c: &Cv| -> Option<(Option<bool>, Len)> {
+        // (is_horizontal?, value)
+        match c.ident().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("left") => Some((Some(true), Len::pct(0.0))),
+            Some("right") => Some((Some(true), Len::pct(100.0))),
+            Some("top") => Some((Some(false), Len::pct(0.0))),
+            Some("bottom") => Some((Some(false), Len::pct(100.0))),
+            Some("center") => Some((None, Len::pct(50.0))),
+            _ => parse_len(c, lctx).map(|l| (None, l)),
+        }
+    };
+    let mut vals: Vec<(Option<bool>, Len)> = Vec::new();
+    let mut k = 0;
+    while k < lw.len() {
+        let Some((h, l)) = kw(lw[k]) else {
+            k += 1;
+            continue;
+        };
+        let edge = lw[k].ident().map(|s| s.to_ascii_lowercase());
+        if let (Some(e), Some(off)) = (edge.as_deref(), lw.get(k + 1).and_then(|c| if c.ident().is_none() { parse_len(c, lctx) } else { None })) {
+            if lw.len() >= 3 {
+                let v = match e {
+                    "right" | "bottom" => Len { px: -off.px, pct: 100.0 - off.pct },
+                    _ => off,
+                };
+                vals.push((h, v));
+                k += 2;
+                continue;
+            }
+        }
+        vals.push((h, l));
+        k += 1;
+    }
+    let (mut x, mut y) = (Len::pct(50.0), Len::pct(50.0));
+    match vals.as_slice() {
+        [(h, a)] => {
+            if *h == Some(false) {
+                y = *a;
+            } else {
+                x = *a;
+            }
+        }
+        [(h1, a), (h2, b), ..] => {
+            if *h1 == Some(false) || *h2 == Some(true) {
+                x = *b;
+                y = *a;
+            } else {
+                x = *a;
+                y = *b;
+            }
+        }
+        _ => {}
+    }
+    (x, y)
+}
+
 fn parse_gradient(name: &str, args: &[Cv], current: Color, lctx: &LenCtx) -> Option<BackgroundImage> {
-    if !name.contains("linear-gradient") && !name.contains("radial-gradient") {
+    if !is_gradient(name) {
         return None;
     }
+    let (radial, conic) = (name.contains("radial"), name.contains("conic"));
     let parts = comma_split(args);
-    let mut angle = 180.0;
-    let mut stops = Vec::new();
+    let center = (Len::pct(50.0), Len::pct(50.0));
+    let mut kind = if radial {
+        GradientKind::Radial { circle: false, size: RadialSize::FarthestCorner, pos: center }
+    } else if conic {
+        GradientKind::Conic { from_deg: 0.0, pos: center }
+    } else {
+        GradientKind::Linear { angle_deg: 180.0, corner: None }
+    };
+    let mut stops: Vec<(Color, Option<Len>)> = Vec::new();
+    // Interpolation hints: (index of the stop after the hint, position).
+    let mut hints: Vec<(usize, Len)> = Vec::new();
     for (i, p) in parts.iter().enumerate() {
-        let w = words(p);
+        let mut w = words(p);
+        if i == 0 {
+            // `in <colour space> [<hue> hue]` is accepted and ignored.
+            if let Some(k) = w.iter().position(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case("in"))) {
+                let hue = w.iter().position(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case("hue")));
+                w.drain(k..hue.map_or(k + 2, |h| h + 1).min(w.len()));
+                if w.is_empty() {
+                    continue;
+                }
+            }
+        }
         if w.is_empty() {
             continue;
         }
-        if i == 0 {
-            match w[0] {
-                Cv::T(Token::Dimension(v, u)) => {
-                    angle = match u.as_str() {
-                        "deg" => *v,
-                        "rad" => v.to_degrees(),
-                        "turn" => v * 360.0,
-                        "grad" => v * 0.9,
-                        _ => 180.0,
-                    };
+        if i == 0 && !w.iter().any(|c| parse_color(c).is_some()) {
+            match &mut kind {
+                GradientKind::Linear { angle_deg: angle, corner } => {
+                    if let Some(a) = angle_deg(w[0]) {
+                        *angle = a;
+                        continue;
+                    }
+                    if w[0].ident().map_or(false, |t| t.eq_ignore_ascii_case("to")) || name.starts_with('-') {
+                        let dirs: Vec<String> = w.iter().filter_map(|c| c.ident()).map(|s| s.to_ascii_lowercase()).collect();
+                        let has = |d: &str| dirs.iter().any(|x| x == d);
+                        let (mut dx, mut dy) = (has("right") as i32 - has("left") as i32, has("bottom") as i32 - has("top") as i32);
+                        if !has("to") {
+                            // -webkit-linear-gradient names the start side.
+                            dx = -dx;
+                            dy = -dy;
+                        }
+                        *angle = match (dx, dy) {
+                            (0, -1) => 0.0,
+                            (1, 0) => 90.0,
+                            (-1, 0) => 270.0,
+                            (1, -1) => 45.0,
+                            (1, 1) => 135.0,
+                            (-1, 1) => 225.0,
+                            (-1, -1) => 315.0,
+                            _ => 180.0,
+                        };
+                        if dx != 0 && dy != 0 {
+                            *corner = Some((dx as f32, dy as f32));
+                        }
+                        continue;
+                    }
+                }
+                GradientKind::Radial { circle, size, pos } => {
+                    let at = w.iter().position(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case("at")));
+                    if let Some(k) = at {
+                        *pos = parse_position(&w[k + 1..], lctx);
+                    }
+                    let mut lens = Vec::new();
+                    let mut named = false;
+                    for c in &w[..at.unwrap_or(w.len())] {
+                        match c.ident().map(|s| s.to_ascii_lowercase()).as_deref() {
+                            Some("circle") => {
+                                *circle = true;
+                                named = true;
+                            }
+                            Some("ellipse") => named = true,
+                            Some("closest-side") | Some("contain") => *size = RadialSize::ClosestSide,
+                            Some("closest-corner") => *size = RadialSize::ClosestCorner,
+                            Some("farthest-side") => *size = RadialSize::FarthestSide,
+                            Some("farthest-corner") | Some("cover") => *size = RadialSize::FarthestCorner,
+                            _ => lens.extend(parse_len(c, lctx)),
+                        }
+                    }
+                    if let Some(&a) = lens.first() {
+                        *size = RadialSize::Explicit(a, lens.get(1).copied().unwrap_or(a));
+                        if lens.len() == 1 && !named {
+                            *circle = true;
+                        }
+                    }
                     continue;
                 }
-                Cv::T(Token::Ident(t)) if t.eq_ignore_ascii_case("to") => {
-                    let dirs: Vec<String> = w[1..].iter().filter_map(|c| c.ident()).map(|s| s.to_ascii_lowercase()).collect();
-                    let has = |d: &str| dirs.iter().any(|x| x == d);
-                    angle = match (has("top"), has("bottom"), has("left"), has("right")) {
-                        (true, _, true, _) => 315.0,
-                        (true, _, _, true) => 45.0,
-                        (_, true, true, _) => 225.0,
-                        (_, true, _, true) => 135.0,
-                        (true, _, _, _) => 0.0,
-                        (_, true, _, _) => 180.0,
-                        (_, _, true, _) => 270.0,
-                        (_, _, _, true) => 90.0,
-                        _ => 180.0,
-                    };
+                GradientKind::Conic { from_deg, pos } => {
+                    let word = |t: &str| w.iter().position(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case(t)));
+                    if let Some(a) = word("from").and_then(|k| w.get(k + 1)).and_then(|c| angle_deg(c)) {
+                        *from_deg = a;
+                    }
+                    if let Some(k) = word("at") {
+                        *pos = parse_position(&w[k + 1..], lctx);
+                    }
                     continue;
                 }
-                Cv::T(Token::Ident(_)) if name.contains("radial") && parse_color(w[0]).is_none() => continue,
-                _ => {}
             }
         }
-        // <color> <length-percentage>{0,2}, in either order. A lone
-        // position is an interpolation hint (approximated as midway).
+        // <color> <length-percentage>{0,2}, in either order.
         let mut color = None;
         let mut pos = Vec::new();
         for c in &w {
@@ -1959,35 +2242,164 @@ fn parse_gradient(name: &str, args: &[Cv], current: Color, lctx: &LenCtx) -> Opt
                     continue;
                 }
             }
-            if let Some(l) = crate::values::parse_len(c, lctx) {
+            if let Some(a) = angle_deg(c).filter(|_| conic) {
+                pos.push(Len::pct(a / 3.6));
+            } else if let Some(l) = parse_len(c, lctx) {
                 pos.push(l);
             }
         }
-        if let Some(c) = color {
-            match pos.len() {
-                0 => stops.push((c, None)),
-                1 => stops.push((c, Some(pos[0]))),
-                _ => {
-                    stops.push((c, Some(pos[0])));
-                    stops.push((c, Some(pos[1])));
-                }
+        match (color, pos.as_slice()) {
+            (Some(c), []) => stops.push((c, None)),
+            (Some(c), [a]) => stops.push((c, Some(*a))),
+            (Some(c), [a, b, ..]) => {
+                stops.push((c, Some(*a)));
+                stops.push((c, Some(*b)));
             }
+            (None, [a, ..]) => hints.push((stops.len(), *a)),
+            _ => {}
         }
     }
     if stops.is_empty() {
         return None;
     }
-    if name.contains("radial") {
-        // Approximate radial gradients by their average colour.
-        let n = stops.len() as u32;
-        let sum = stops.iter().fold([0u32; 4], |a, (c, _)| [a[0] + c.r as u32, a[1] + c.g as u32, a[2] + c.b as u32, a[3] + c.a as u32]);
-        let avg = Color::rgba((sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, (sum[3] / n) as u8);
-        return Some(BackgroundImage::LinearGradient { angle_deg: 180.0, stops: vec![(avg, None), (avg, None)], repeating: false });
+    // A hint is where the colour is halfway: a stop with the mean colour.
+    for (k, l) in hints.into_iter().rev() {
+        if k > 0 && k < stops.len() {
+            let mid = mix_premultiplied(stops[k - 1].0, stops[k].0);
+            stops.insert(k, (mid, Some(l)));
+        }
     }
     if stops.len() == 1 {
         stops.push(stops[0]);
     }
-    Some(BackgroundImage::LinearGradient { angle_deg: angle, stops, repeating: name.contains("repeating") })
+    Some(BackgroundImage::Gradient { kind, stops, repeating: name.contains("repeating") })
+}
+
+fn mix_premultiplied(a: Color, b: Color) -> Color {
+    let (aa, ba) = (a.a as f32, b.a as f32);
+    let f = |x: u8, y: u8| ((x as f32 * aa + y as f32 * ba) / (aa + ba).max(1.0)).round() as u8;
+    Color::rgba(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b), ((aa + ba) / 2.0).round() as u8)
+}
+
+/// Offsets, blur and colour of one shadow layer: (lengths, colour, inset).
+fn parse_shadow(layer: &[&Cv], lctx: &LenCtx, current: Color) -> Option<(Vec<f32>, Color, bool)> {
+    let (mut lens, mut color, mut inset) = (Vec::new(), None, false);
+    for c in layer {
+        if c.ident().map_or(false, |i| i.eq_ignore_ascii_case("inset")) {
+            inset = true;
+        } else if let Some(col) = parse_color(c) {
+            color = Some(col.unwrap_or(current));
+        } else {
+            lens.push(parse_len(c, lctx)?.px);
+        }
+    }
+    (lens.len() >= 2).then(|| (lens, color.unwrap_or(current), inset))
+}
+
+fn parse_clip_path(c: &Cv, lctx: &LenCtx) -> Option<ClipPath> {
+    let Cv::Func(name, args) = c else { return None };
+    let w = words(args);
+    let len = |c: &Cv| parse_len(c, lctx);
+    let word = |t: &str| w.iter().position(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case(t)));
+    let four = |v: &[Len]| -> Option<[Len; 4]> {
+        Some(match *v {
+            [a] => [a; 4],
+            [a, b] => [a, b, a, b],
+            [a, b, c] => [a, b, c, b],
+            [a, b, c, d, ..] => [a, b, c, d],
+            [] => return None,
+        })
+    };
+    let at = word("at");
+    let pos = at.map_or((Len::pct(50.0), Len::pct(50.0)), |k| parse_position(&w[k + 1..], lctx));
+    let head = &w[..at.unwrap_or(w.len())];
+    match name.to_ascii_lowercase().as_str() {
+        "inset" => {
+            let round = word("round");
+            let sides: Vec<Len> = w[..round.unwrap_or(w.len())].iter().filter_map(|c| len(c)).collect();
+            let radii: Vec<Len> = round.map_or(Vec::new(), |k| w[k + 1..].iter().take_while(|c| !matches!(c, Cv::T(Token::Delim('/')))).filter_map(|c| len(c)).collect());
+            Some(ClipPath::Inset(four(&sides)?, four(&radii).unwrap_or([Len::ZERO; 4])))
+        }
+        "circle" => Some(ClipPath::Circle(head.first().and_then(|c| len(c)), pos)),
+        "ellipse" => {
+            let r: Vec<Len> = head.iter().filter_map(|c| len(c)).collect();
+            Some(ClipPath::Ellipse((r.len() >= 2).then(|| (r[0], r[1])), pos))
+        }
+        "polygon" => {
+            let pts: Vec<(Len, Len)> = comma_split(args)
+                .into_iter()
+                .filter_map(|p| {
+                    let l: Vec<Len> = words(p).iter().filter_map(|c| len(c)).collect();
+                    (l.len() == 2).then(|| (l[0], l[1]))
+                })
+                .collect();
+            (pts.len() >= 3).then(|| ClipPath::Polygon(pts))
+        }
+        "path" => args.iter().find_map(|a| if let Cv::T(Token::Str(s)) = a { Some(ClipPath::Path(s.clone())) } else { None }),
+        _ => None,
+    }
+}
+
+fn parse_filters(v: &[Cv], lctx: &LenCtx, current: Color) -> Vec<Filter> {
+    let mut out = Vec::new();
+    for c in v {
+        let Cv::Func(name, args) = c else { continue };
+        let w = words(args);
+        let amount = |d: f32| w.first().and_then(|c| scale_factor(c).or_else(|| parse_number(c, lctx))).unwrap_or(d);
+        // Luminance-preserving matrices of the Filter Effects spec.
+        let sat = |s: f32| {
+            [
+                0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0,
+                0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0,
+                0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0,
+            ]
+        };
+        let linear = |k: f32, o: f32| [k, 0.0, 0.0, o, 0.0, k, 0.0, o, 0.0, 0.0, k, o];
+        out.push(match name.to_ascii_lowercase().as_str() {
+            "blur" => Filter::Blur(w.first().and_then(|c| parse_len(c, lctx)).map_or(0.0, |l| l.px.max(0.0))),
+            "drop-shadow" => match parse_shadow(&w, lctx, current) {
+                Some((l, c, _)) => Filter::DropShadow(c, l[0], l[1], l.get(2).copied().unwrap_or(0.0).max(0.0)),
+                None => continue,
+            },
+            "opacity" => Filter::Opacity(amount(1.0).clamp(0.0, 1.0)),
+            "brightness" => Filter::Matrix(linear(amount(1.0).max(0.0), 0.0)),
+            "contrast" => {
+                let k = amount(1.0).max(0.0);
+                Filter::Matrix(linear(k, 0.5 - 0.5 * k))
+            }
+            "invert" => {
+                let k = amount(1.0).clamp(0.0, 1.0);
+                Filter::Matrix(linear(1.0 - 2.0 * k, k))
+            }
+            "saturate" => Filter::Matrix(sat(amount(1.0).max(0.0))),
+            "grayscale" => {
+                let k = 1.0 - amount(1.0).clamp(0.0, 1.0);
+                Filter::Matrix([
+                    0.2126 + 0.7874 * k, 0.7152 - 0.7152 * k, 0.0722 - 0.0722 * k, 0.0,
+                    0.2126 - 0.2126 * k, 0.7152 + 0.2848 * k, 0.0722 - 0.0722 * k, 0.0,
+                    0.2126 - 0.2126 * k, 0.7152 - 0.7152 * k, 0.0722 + 0.9278 * k, 0.0,
+                ])
+            }
+            "sepia" => {
+                let k = 1.0 - amount(1.0).clamp(0.0, 1.0);
+                Filter::Matrix([
+                    0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k, 0.0,
+                    0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k, 0.0,
+                    0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k, 0.0,
+                ])
+            }
+            "hue-rotate" => {
+                let (s, c) = w.first().and_then(|c| angle_deg(c)).unwrap_or(0.0).to_radians().sin_cos();
+                Filter::Matrix([
+                    0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0,
+                    0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0,
+                    0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0,
+                ])
+            }
+            _ => continue,
+        });
+    }
+    out
 }
 
 struct Applier<'a> {
@@ -2157,86 +2569,95 @@ impl<'a> Applier<'a> {
                 }
                 s.transform_origin = o;
             }
-            "transform" | "translate" => {
-                if name == "transform" {
-                    s.transform_rotate = 0.0;
-                    s.transform_scale = (1.0, 1.0);
-                    for c in v {
-                        if let Cv::Func(f, args) = c {
-                            let nums = || -> Vec<f32> { args.iter().filter_map(scale_factor).collect() };
-                            let sc = &mut s.transform_scale;
-                            match f.to_ascii_lowercase().as_str() {
-                                "rotate" | "rotatez" => s.transform_rotate += args.iter().find_map(angle_deg).unwrap_or(0.0),
-                                "scale" | "scale3d" => {
-                                    let n = nums();
-                                    if let Some(&x) = n.first() {
-                                        sc.0 *= x;
-                                        sc.1 *= if f.eq_ignore_ascii_case("scale") { *n.get(1).unwrap_or(&x) } else { *n.get(1).unwrap_or(&1.0) };
-                                    }
-                                }
-                                "scalex" => sc.0 *= nums().first().copied().unwrap_or(1.0),
-                                "scaley" => sc.1 *= nums().first().copied().unwrap_or(1.0),
-                                "matrix" => {
-                                    let n: Vec<f32> = args.iter().filter_map(|a| match a { Cv::T(Token::Number(n)) => Some(*n), _ => None }).collect();
-                                    if n.len() == 6 {
-                                        s.transform_rotate += n[1].atan2(n[0]).to_degrees();
-                                        // Column lengths are the scale factors
-                                        // (the sign of the determinant flips x).
-                                        let (sx, sy) = ((n[0] * n[0] + n[1] * n[1]).sqrt(), (n[2] * n[2] + n[3] * n[3]).sqrt());
-                                        let det = n[0] * n[3] - n[1] * n[2];
-                                        sc.0 *= if det < 0.0 { -sx } else { sx };
-                                        sc.1 *= sy;
-                                    }
-                                }
-                                _ => {}
+            "translate" => {
+                let l: Vec<Len> = w.iter().filter_map(|c| len(c)).collect();
+                s.translate_prop = if id == "none" { None } else { l.first().map(|x| (*x, l.get(1).copied().unwrap_or(Len::ZERO))) };
+            }
+            "transform" | "-webkit-transform" => {
+                // The functions multiply left to right; the product is kept
+                // as translation, rotation, scale and skew.
+                let mut m = [1.0f32, 0.0, 0.0, 1.0]; // a b c d
+                let (mut tx, mut ty) = (Len::ZERO, Len::ZERO);
+                let mut moved = false;
+                let (mut rot, mut scale, mut skew) = (0.0f32, (1.0f32, 1.0f32), (0.0f32, 0.0f32));
+                let mut general = false;
+                for c in v {
+                    let Cv::Func(f, args) = c else { continue };
+                    let aw: Vec<&Cv> = args.iter().filter(|c| !c.is_ws() && !matches!(c, Cv::T(Token::Comma))).collect();
+                    let num = |k: usize| aw.get(k).and_then(|c| scale_factor(c).or_else(|| parse_number(c, &lctx)));
+                    let ang = |k: usize| aw.get(k).and_then(|c| angle_deg(c)).unwrap_or(0.0);
+                    let lens = |k: usize| aw.get(k).and_then(|c| len(c)).unwrap_or(Len::ZERO);
+                    let f = f.to_ascii_lowercase();
+                    let mut by = (Len::ZERO, Len::ZERO);
+                    let mut n = [1.0f32, 0.0, 0.0, 1.0];
+                    match f.as_str() {
+                        "translate" | "translate3d" => by = (lens(0), lens(1)),
+                        "translatex" => by.0 = lens(0),
+                        "translatey" => by.1 = lens(0),
+                        "rotate" | "rotatez" => {
+                            rot += ang(0);
+                            let (sn, cs) = ang(0).to_radians().sin_cos();
+                            n = [cs, sn, -sn, cs];
+                        }
+                        // Turned about an axis in the plane: seen edge-on.
+                        "rotatex" => n[3] = ang(0).to_radians().cos(),
+                        "rotatey" => n[0] = ang(0).to_radians().cos(),
+                        "scale" | "scale3d" => {
+                            let x = num(0).unwrap_or(1.0);
+                            n = [x, 0.0, 0.0, num(1).unwrap_or(if f == "scale" { x } else { 1.0 })];
+                        }
+                        "scalex" => n[0] = num(0).unwrap_or(1.0),
+                        "scaley" => n[3] = num(0).unwrap_or(1.0),
+                        "skew" => n = [1.0, ang(1).to_radians().tan(), ang(0).to_radians().tan(), 1.0],
+                        "skewx" => n[2] = ang(0).to_radians().tan(),
+                        "skewy" => n[1] = ang(0).to_radians().tan(),
+                        "matrix" => {
+                            let p: Vec<f32> = (0..6).filter_map(num).collect();
+                            if p.len() == 6 {
+                                n = [p[0], p[1], p[2], p[3]];
+                                by = (Len::px(p[4]), Len::px(p[5]));
+                                general = true;
                             }
                         }
-                    }
-                }
-                let lens = |args: &[Cv]| -> Vec<Len> { args.iter().filter(|c| !c.is_ws() && !matches!(c, Cv::T(Token::Comma))).filter_map(|c| len(c)).collect() };
-                let mut acc = (Len::ZERO, Len::ZERO);
-                let mut any = false;
-                if name == "translate" {
-                    // `translate: x [y [z]]`
-                    if id == "none" {
-                        s.translate = None;
-                        return;
-                    }
-                    let l = lens(v);
-                    if let Some(x) = l.first() {
-                        acc = (*x, l.get(1).copied().unwrap_or(Len::ZERO));
-                        any = true;
-                    }
-                } else {
-                    for c in v {
-                        if let Cv::Func(f, args) = c {
-                            let v = lens(args);
-                            let add = |a: Len, b: Len| Len { px: a.px + b.px, pct: a.pct + b.pct };
-                            match f.to_ascii_lowercase().as_str() {
-                                "translate" | "translate3d" => {
-                                    if let Some(x) = v.first() {
-                                        acc = (add(acc.0, *x), add(acc.1, v.get(1).copied().unwrap_or(Len::ZERO)));
-                                        any = true;
-                                    }
-                                }
-                                "translatex" => {
-                                    if let Some(x) = v.first() {
-                                        acc.0 = add(acc.0, *x);
-                                        any = true;
-                                    }
-                                }
-                                "translatey" => {
-                                    if let Some(y) = v.first() {
-                                        acc.1 = add(acc.1, *y);
-                                        any = true;
-                                    }
-                                }
-                                _ => {}
+                        "matrix3d" => {
+                            let p: Vec<f32> = (0..16).filter_map(num).collect();
+                            if p.len() == 16 {
+                                n = [p[0], p[1], p[4], p[5]];
+                                by = (Len::px(p[12]), Len::px(p[13]));
+                                general = true;
                             }
                         }
+                        _ => {}
                     }
+                    if by != (Len::ZERO, Len::ZERO) {
+                        // Percentages keep their own axis (exact unless a
+                        // rotated box is not square).
+                        let add = |t: Len, k0: f32, k1: f32| Len { px: t.px + k0 * by.0.px + k1 * by.1.px, pct: t.pct + k0 * by.0.pct + k1 * by.1.pct };
+                        tx = add(tx, m[0], m[2]);
+                        ty = add(ty, m[1], m[3]);
+                        moved = true;
+                    }
+                    if matches!(f.as_str(), "skew" | "skewx" | "skewy") || ((n[0] - n[3]).abs() > 1e-6 && m[1].abs().max(m[2].abs()) > 1e-6) {
+                        general = true;
+                    } else if !f.starts_with("rotate") || f == "rotatex" || f == "rotatey" {
+                        scale = (scale.0 * n[0], scale.1 * n[3]);
+                    }
+                    m = [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3]];
                 }
-                s.translate = any.then_some(acc);
+                if general {
+                    // M = R(rot) * skewX * scale.
+                    let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
+                    let det = m[0] * m[3] - m[1] * m[2];
+                    rot = if sx > 1e-6 { m[1].atan2(m[0]).to_degrees() } else { 0.0 };
+                    let sy = if sx > 1e-6 { det / sx } else { 0.0 };
+                    let sh = if sy.abs() > 1e-6 { (m[0] * m[2] + m[1] * m[3]) / sx / sy } else { 0.0 };
+                    scale = (sx, sy);
+                    skew = (sh.atan().to_degrees(), 0.0);
+                }
+                s.transform_rotate = rot;
+                s.transform_scale = scale;
+                s.transform_skew = skew;
+                s.transform_translate = moved.then_some((tx, ty));
             }
             "z-index" => {
                 s.z_index = match first {
@@ -2329,6 +2750,7 @@ impl<'a> Applier<'a> {
             }
             "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius" => {
                 if let Some(l) = len(first) {
+                    let y = w.get(1).and_then(|c| len(c)).unwrap_or(l);
                     let i = match name {
                         "border-top-left-radius" => 0,
                         "border-top-right-radius" => 1,
@@ -2336,6 +2758,7 @@ impl<'a> Applier<'a> {
                         _ => 3,
                     };
                     s.border_radius[i] = l;
+                    s.border_radius_y[i] = y;
                 }
             }
             "color" => {
@@ -2406,67 +2829,59 @@ impl<'a> Applier<'a> {
                     .collect();
             }
             "background-position" => {
-                let kw = |c: &Cv| -> Option<(Option<bool>, Len)> {
-                    // (is_horizontal?, value)
-                    match c.ident().map(|s| s.to_ascii_lowercase()).as_deref() {
-                        Some("left") => Some((Some(true), Len::pct(0.0))),
-                        Some("right") => Some((Some(true), Len::pct(100.0))),
-                        Some("top") => Some((Some(false), Len::pct(0.0))),
-                        Some("bottom") => Some((Some(false), Len::pct(100.0))),
-                        Some("center") => Some((None, Len::pct(50.0))),
-                        _ => len(c).map(|l| (None, l)),
+                s.background_position = comma_split(v).into_iter().map(|layer| parse_position(&words(layer), &lctx)).collect();
+            }
+            "background-position-x" | "background-position-y" => {
+                let l = parse_position(&w[..1], &lctx);
+                for p in &mut s.background_position {
+                    if name.ends_with('x') {
+                        p.0 = l.0;
+                    } else {
+                        p.1 = if first.ident().is_some() { l.1 } else { l.0 };
                     }
-                };
-                s.background_position = comma_split(v)
+                }
+            }
+            "background-clip" | "-webkit-background-clip" | "background-origin" | "-webkit-background-origin" | "mask-clip" | "-webkit-mask-clip" => {
+                let list: Vec<BgBox> = comma_split(v)
                     .into_iter()
-                    .map(|layer| {
-                        let lw = words(layer);
-                        // Edge offsets ("right 10px top 5px") resolve from the far side.
-                        let mut vals: Vec<(Option<bool>, Len)> = Vec::new();
-                        let mut k = 0;
-                        while k < lw.len() {
-                            let Some((h, l)) = kw(lw[k]) else {
-                                k += 1;
-                                continue;
-                            };
-                            let edge = lw[k].ident().map(|s| s.to_ascii_lowercase());
-                            if let (Some(e), Some(off)) = (edge.as_deref(), lw.get(k + 1).and_then(|c| if c.ident().is_none() { len(c) } else { None })) {
-                                if lw.len() >= 3 {
-                                    let v = match e {
-                                        "right" | "bottom" => Len { px: -off.px, pct: 100.0 - off.pct },
-                                        _ => off,
-                                    };
-                                    vals.push((h, v));
-                                    k += 2;
-                                    continue;
-                                }
-                            }
-                            vals.push((h, l));
-                            k += 1;
-                        }
-                        let (mut x, mut y) = (Len::pct(50.0), Len::pct(50.0));
-                        match vals.as_slice() {
-                            [(h, a)] => {
-                                if *h == Some(false) {
-                                    y = *a;
-                                } else {
-                                    x = *a;
-                                }
-                            }
-                            [(h1, a), (h2, b), ..] => {
-                                if *h1 == Some(false) || *h2 == Some(true) {
-                                    x = *b;
-                                    y = *a;
-                                } else {
-                                    x = *a;
-                                    y = *b;
-                                }
-                            }
-                            _ => {}
-                        }
-                        (x, y)
+                    .filter_map(|l| {
+                        let l = words(l);
+                        Some(match l.first()?.ident()?.to_ascii_lowercase().as_str() {
+                            "padding-box" | "padding" => BgBox::Padding,
+                            "content-box" | "content" => BgBox::Content,
+                            "text" => BgBox::Text,
+                            _ => BgBox::Border,
+                        })
                     })
                     .collect();
+                if !list.is_empty() {
+                    match name {
+                        n if n.contains("origin") => s.background_origin = list,
+                        n if n.contains("mask") => s.mask_clip = list,
+                        _ => s.background_clip = list,
+                    }
+                }
+            }
+            "mask-composite" | "-webkit-mask-composite" => s.mask_exclude = matches!(id, "exclude" | "xor"),
+            "clip-path" | "-webkit-clip-path" => s.clip_path = w.iter().find_map(|c| parse_clip_path(c, &lctx)).map(Arc::new),
+            "isolation" => s.isolate = id == "isolate",
+            "filter" | "-webkit-filter" => {
+                let f = parse_filters(v, &lctx, s.color);
+                s.filter = (!f.is_empty()).then(|| Arc::new(f));
+            }
+            "object-position" => s.object_position = parse_position(&w, &lctx),
+            "text-shadow" => {
+                let l: Vec<(Color, f32, f32, f32)> = comma_split(v)
+                    .into_iter()
+                    .filter_map(|l| parse_shadow(&words(l), &lctx, s.color))
+                    .map(|(l, c, _)| (c, l[0], l[1], l.get(2).copied().unwrap_or(0.0).max(0.0)))
+                    .collect();
+                s.text_shadow = (!l.is_empty()).then(|| Arc::new(l));
+            }
+            "-webkit-text-fill-color" => {
+                if let Some(c) = parse_color(first) {
+                    s.text_fill = c;
+                }
             }
             "opacity" => {
                 let o = match first {
@@ -2509,6 +2924,16 @@ impl<'a> Applier<'a> {
                 if !fams.is_empty() {
                     s.font_family = Arc::new(fams);
                 }
+            }
+            "font-variation-settings" => {
+                let v: Vec<crate::font::Variation> = comma_split(v)
+                    .into_iter()
+                    .filter_map(|l| match words(l).as_slice() {
+                        [Cv::T(Token::Str(t)), n, ..] => Some((<[u8; 4]>::try_from(t.as_bytes()).ok()?, parse_number(n, &lctx)?)),
+                        _ => None,
+                    })
+                    .collect();
+                s.font_variations = if v.is_empty() { 0 } else { crate::font::intern_variations(v) };
             }
             "font-weight" => {
                 s.font_weight = match id {
@@ -2756,7 +3181,7 @@ impl<'a> Applier<'a> {
                 let mut t = ComputedStyle::default();
                 self.apply(&mut t, "background-image", v);
                 s.mask_image = t.background_image.first().and_then(|b| if let BackgroundImage::Url(u) = b { Some(u.clone()) } else { None });
-                s.mask_gradient = t.background_image.first().filter(|b| matches!(b, BackgroundImage::LinearGradient { .. })).cloned();
+                s.mask_gradient = t.background_image.first().filter(|b| matches!(b, BackgroundImage::Gradient { .. })).cloned();
                 s.masked = s.mask_image.is_some() || s.mask_gradient.is_some();
             }
             "mask-size" | "-webkit-mask-size" => {
@@ -2821,20 +3246,13 @@ impl<'a> Applier<'a> {
                 s.object_fit_cover = id == "cover";
                 s.object_fit_contain = id == "contain";
             }
-            "box-shadow" => {
-                if id == "none" {
-                    s.box_shadow = None;
-                    return;
-                }
-                let first_layer = words(comma_split(v)[0]);
-                if first_layer.iter().any(|c| c.ident().map_or(false, |i| i.eq_ignore_ascii_case("inset"))) {
-                    return;
-                }
-                let lens: Vec<f32> = first_layer.iter().filter_map(|c| len(c)).map(|l| l.px).collect();
-                let col = first_layer.iter().find_map(|c| parse_color(c)).map(|c| c.unwrap_or(s.color)).unwrap_or(Color::rgba(0, 0, 0, 80));
-                if lens.len() >= 2 {
-                    s.box_shadow = Some((col, lens[0], lens[1], *lens.get(2).unwrap_or(&0.0)));
-                }
+            "box-shadow" | "-webkit-box-shadow" => {
+                s.box_shadow = comma_split(v)
+                    .into_iter()
+                    .filter_map(|l| parse_shadow(&words(l), &lctx, s.color))
+                    .map(|(l, color, inset)| BoxShadow { color, x: l[0], y: l[1], blur: l.get(2).copied().unwrap_or(0.0).max(0.0), spread: l.get(3).copied().unwrap_or(0.0), inset })
+                    .filter(|b| !b.color.is_transparent())
+                    .collect();
             }
             "grid-template-columns" | "grid-template-rows" => {
                 let tl = crate::grid::parse_track_list(v, &|c| parse_len(c, &lctx));
@@ -2885,11 +3303,11 @@ impl<'a> Applier<'a> {
 fn is_inherited(name: &str) -> bool {
     matches!(
         name,
-        "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "line-height" | "text-align" | "direction"
+        "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "font-variation-settings" | "line-height" | "text-align" | "direction"
             | "text-indent" | "text-transform" | "letter-spacing" | "word-spacing" | "white-space"
             | "word-break" | "overflow-wrap" | "word-wrap"
             | "list-style-type" | "list-style-position" | "list-style-image" | "visibility" | "pointer-events"
-            | "border-spacing" | "border-collapse" | "cursor" | "text-decoration-line"
+            | "border-spacing" | "border-collapse" | "cursor" | "text-decoration-line" | "text-shadow" | "-webkit-text-fill-color"
             | "user-select" | "-webkit-user-select" | "-moz-user-select" | "accent-color"
     )
 }
@@ -2948,6 +3366,16 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "max-height" => s.max_height = src.max_height,
         n if n.starts_with("margin-") => s.margin[side(n)] = src.margin[side(n)],
         n if n.starts_with("padding-") => s.padding[side(n)] = src.padding[side(n)],
+        "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius" => {
+            let i = match name {
+                "border-top-left-radius" => 0,
+                "border-top-right-radius" => 1,
+                "border-bottom-right-radius" => 2,
+                _ => 3,
+            };
+            s.border_radius[i] = src.border_radius[i];
+            s.border_radius_y[i] = src.border_radius_y[i];
+        }
         n if n.starts_with("border-") && n.ends_with("-width") => s.border_width[side(n)] = src.border_width[side(n)],
         n if n.starts_with("border-") && n.ends_with("-style") => s.border_style[side(n)] = src.border_style[side(n)],
         n if n.starts_with("border-") && n.ends_with("-color") => s.border_color[side(n)] = src.border_color[side(n)],
@@ -2967,6 +3395,7 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "background-position" => s.background_position = src.background_position.clone(),
         "font-family" => s.font_family = src.font_family.clone(),
         "font-weight" => s.font_weight = src.font_weight,
+        "font-variation-settings" => s.font_variations = src.font_variations,
         "font-style" => s.font_italic = src.font_italic,
         "line-height" => s.line_height = src.line_height,
         "text-align" => {
@@ -2986,11 +3415,52 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "pointer-events" => s.pointer_events_none = src.pointer_events_none,
         "resize" => s.resize_none = src.resize_none,
         "opacity" => s.opacity = src.opacity,
-        "transform" | "translate" => {
-            s.translate = src.translate;
+        "translate" => s.translate_prop = src.translate_prop,
+        "transform" | "-webkit-transform" => {
+            s.transform_translate = src.transform_translate;
             s.transform_rotate = src.transform_rotate;
             s.transform_scale = src.transform_scale;
+            s.transform_skew = src.transform_skew;
         }
+        "background-clip" | "-webkit-background-clip" => s.background_clip = src.background_clip.clone(),
+        "background-origin" | "-webkit-background-origin" => s.background_origin = src.background_origin.clone(),
+        "mask-clip" | "-webkit-mask-clip" => s.mask_clip = src.mask_clip.clone(),
+        "mask-composite" | "-webkit-mask-composite" => s.mask_exclude = src.mask_exclude,
+        "clip-path" | "-webkit-clip-path" => s.clip_path = src.clip_path.clone(),
+        "filter" | "-webkit-filter" => s.filter = src.filter.clone(),
+        "object-position" => s.object_position = src.object_position,
+        "text-shadow" => s.text_shadow = src.text_shadow.clone(),
+        "-webkit-text-fill-color" => s.text_fill = src.text_fill,
+        "box-shadow" | "-webkit-box-shadow" => s.box_shadow = src.box_shadow.clone(),
+        "z-index" => s.z_index = src.z_index,
+        "box-sizing" => s.box_sizing_border = src.box_sizing_border,
+        "aspect-ratio" => s.aspect_ratio = src.aspect_ratio,
+        "object-fit" => {
+            s.object_fit_cover = src.object_fit_cover;
+            s.object_fit_contain = src.object_fit_contain;
+        }
+        "row-gap" => s.row_gap = src.row_gap,
+        "column-gap" => s.column_gap = src.column_gap,
+        "flex-direction" => s.flex_direction = src.flex_direction,
+        "flex-wrap" => s.flex_wrap = src.flex_wrap,
+        "order" => s.order = src.order,
+        "align-items" => s.align_items = src.align_items,
+        "align-self" => s.align_self = src.align_self,
+        "align-content" => s.align_content = src.align_content,
+        "justify-content" => {
+            s.justify_content = src.justify_content;
+            s.justify_content_normal = src.justify_content_normal;
+        }
+        "text-transform" => s.text_transform = src.text_transform,
+        "text-indent" => s.text_indent = src.text_indent,
+        "letter-spacing" => s.letter_spacing = src.letter_spacing,
+        "word-spacing" => s.word_spacing = src.word_spacing,
+        "text-overflow" => s.text_overflow_ellipsis = src.text_overflow_ellipsis,
+        "border-spacing" => s.border_spacing = src.border_spacing,
+        "border-collapse" => s.border_collapse = src.border_collapse,
+        "list-style-position" => s.list_style_inside = src.list_style_inside,
+        "list-style-image" => s.list_style_image = src.list_style_image.clone(),
+        "cursor" => s.cursor_pointer = src.cursor_pointer,
         "rotate" => s.rotate_prop = src.rotate_prop,
         "scale" => s.scale_prop = src.scale_prop,
         "transform-origin" | "-webkit-transform-origin" => s.transform_origin = src.transform_origin,
@@ -3375,6 +3845,18 @@ impl<'a> StyleEngine<'a> {
         }
 
         // Fix-ups.
+        // The individual transform properties apply outside `transform`.
+        s.translate = match (s.translate_prop, s.transform_translate) {
+            (None, None) => None,
+            (Some(a), None) => Some(a),
+            (a, Some((x, y))) => {
+                let (sn, cs) = s.rotate_prop.to_radians().sin_cos();
+                let mix = |k0: f32, k1: f32, o: Len| Len { px: o.px + k0 * x.px + k1 * y.px, pct: o.pct + k0 * x.pct + k1 * y.pct };
+                let o = a.unwrap_or((Len::ZERO, Len::ZERO));
+                Some((mix(cs * s.scale_prop.0, -sn * s.scale_prop.1, o.0), mix(sn * s.scale_prop.0, cs * s.scale_prop.1, o.1)))
+            }
+        };
+        s.mask_ring = s.mask_exclude && s.masked && s.mask_clip.len() >= 2 && s.mask_clip[0] != s.mask_clip[1];
         for i in 0..4 {
             if s.border_color[i].is_none() {
                 s.border_color[i] = Some(s.color);

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use raccoon_engine::font::FontContext;
-use raccoon_engine::paint::DisplayItem;
+use raccoon_engine::paint::{self, scale_radii, DisplayItem, GradShape};
 use raccoon_engine::{Color, Rect};
 
 pub mod soft;
@@ -102,6 +102,10 @@ pub const MODE_RING: f32 = 1.0;
 pub const MODE_GLYPH: f32 = 2.0;
 pub const MODE_IMAGE: f32 = 3.0;
 pub const MODE_GRADIENT: f32 = 4.0;
+pub const MODE_RADIAL: f32 = 5.0;
+pub const MODE_CONIC: f32 = 6.0;
+/// Number of vec4 vertex attributes in [`Instance`].
+pub const ATTRS: u32 = 13;
 
 /// One quad. Layout matches the vertex attributes of every backend.
 #[repr(C)]
@@ -114,8 +118,20 @@ pub struct Instance {
     pub radii: [f32; 4],
     /// mode, width/blur, t0, t1
     pub params: [f32; 4],
-    /// gradient dir x, dir y, italic skew, unused
+    /// Gradients: direction or radii, blur, end position of the second
+    /// colour. Glyphs: italic skew in z. Shadows: hole centre, blur, kind.
     pub extra: [f32; 4],
+    /// Transform minus the identity (a - 1, b, c, d - 1), device pixels.
+    pub xf: [f32; 4],
+    /// Translation x, y; clip ring width; 1 if the clip and the mask are in
+    /// the space before the transform.
+    pub xf2: [f32; 4],
+    /// Rounded clip box (no clip if its width is 0) and its radii.
+    pub clip: [f32; 4],
+    pub clip_radii: [f32; 4],
+    /// Alpha mask box (none if its width is 0) and its atlas coordinates.
+    pub mask: [f32; 4],
+    pub mask_uv: [f32; 4],
 }
 
 /// A run of instances sharing one scissor rectangle (device pixels).
@@ -174,13 +190,63 @@ fn svg_options() -> &'static resvg::usvg::Options<'static> {
 
 /// Rasterize an SVG document.
 pub fn decode_svg(bytes: &[u8]) -> Option<RgbaImage> {
-    let tree = resvg::usvg::Tree::from_data(bytes, svg_options()).ok()?;
+    render_svg(bytes, svg_options(), quality::max_image_edge() as f32)
+}
+
+/// Three box blurs, which come close to a Gaussian, over `ch` channels.
+fn blur_channels(px: &mut [u8], w: usize, h: usize, ch: usize, sigma: f32) {
+    let r = ((sigma * 3.0 * std::f32::consts::TAU.sqrt() / 4.0 + 0.5).floor() as usize / 2).max(1);
+    let mut line = vec![0u32; w.max(h)];
+    let mut pass = |px: &mut [u8], start: usize, step: usize, n: usize| {
+        for (i, l) in line[..n].iter_mut().enumerate() {
+            *l = px[start + i * step] as u32;
+        }
+        let mut sum: u32 = line[..r.min(n)].iter().sum();
+        let d = 2 * r as u32 + 1;
+        for i in 0..n {
+            if i + r < n {
+                sum += line[i + r];
+            }
+            px[start + i * step] = ((sum + d / 2) / d) as u8;
+            if i >= r {
+                sum -= line[i - r];
+            }
+        }
+    };
+    for _ in 0..3 {
+        for c in 0..ch {
+            for y in 0..h {
+                pass(px, y * w * ch + c, ch, w);
+            }
+            for x in 0..w {
+                pass(px, x * ch + c, w * ch, h);
+            }
+        }
+    }
+}
+
+/// Blur a straight-alpha image (in premultiplied colour).
+fn blur_rgba(img: &mut RgbaImage, sigma: f32) {
+    for p in img.pixels.chunks_exact_mut(4) {
+        for i in 0..3 {
+            p[i] = (p[i] as u32 * p[3] as u32 / 255) as u8;
+        }
+    }
+    blur_channels(&mut img.pixels, img.width as usize, img.height as usize, 4, sigma);
+    for p in img.pixels.chunks_exact_mut(4) {
+        for i in 0..3 {
+            p[i] = (p[i] as u32 * 255 / (p[3] as u32).max(1)).min(255) as u8;
+        }
+    }
+}
+
+fn render_svg(bytes: &[u8], options: &resvg::usvg::Options, edge: f32) -> Option<RgbaImage> {
+    let tree = resvg::usvg::Tree::from_data(bytes, options).ok()?;
     let size = tree.size();
     let (nw, nh) = (size.width(), size.height());
     if !(nw > 0.0 && nh > 0.0) {
         return None;
     }
-    let edge = quality::max_image_edge() as f32;
     let scale = quality::svg_density().min(edge / nw.max(nh)).max(0.01);
     let w = ((nw * scale).ceil() as u32).clamp(1, 4096);
     let h = ((nh * scale).ceil() as u32).clamp(1, 4096);
@@ -237,6 +303,8 @@ struct GlyphKey {
     gid: u16,
     size_q: u16,
     bold: bool,
+    /// Blur (sigma) in quarter pixels.
+    blur_q: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -247,6 +315,8 @@ struct GlyphEntry {
     h: u32,
     left: f32,
     top: f32,
+    /// A colour picture: drawn as an image, not tinted.
+    color: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -353,7 +423,16 @@ impl Atlas {
         }
         let face = fonts.face(key.face);
         let size = key.size_q as f32 / 4.0;
-        let (m, mut cov) = face.font.rasterize_indexed(key.gid, size);
+        if face.is_color() {
+            let e = self.color_glyph(face, key, size);
+            // Not remembered if the atlas is full: it is cleared and redrawn.
+            if e.is_some() || !self.overflowed {
+                self.glyphs.insert(key, e);
+            }
+            return e;
+        }
+        let m = face.rasterize(key.gid, size);
+        let mut cov = m.coverage;
         let mut w = m.width as u32;
         let h = m.height as u32;
         if w == 0 || h == 0 {
@@ -373,6 +452,19 @@ impl Atlas {
             cov = out;
             w += 1;
         }
+        let (mut w, mut h, mut pad) = (w, h, 0);
+        if key.blur_q > 0 {
+            let sigma = key.blur_q as f32 / 4.0;
+            pad = (sigma * 3.0).ceil() as u32;
+            let (w2, h2) = (w + 2 * pad, h + 2 * pad);
+            let mut out = vec![0u8; (w2 * h2) as usize];
+            for y in 0..h {
+                let (s, d) = ((y * w) as usize, ((y + pad) * w2 + pad) as usize);
+                out[d..d + w as usize].copy_from_slice(&cov[s..s + w as usize]);
+            }
+            blur_channels(&mut out, w2 as usize, h2 as usize, 1, sigma);
+            (cov, w, h) = (out, w2, h2);
+        }
         let (ax, ay) = self.alloc(w, h)?;
         for y in 0..h {
             for x in 0..w {
@@ -382,9 +474,20 @@ impl Atlas {
             }
         }
         self.mark_dirty(ax, ay, w, h);
-        let e = GlyphEntry { x: ax, y: ay, w, h, left: m.xmin as f32, top: -(m.ymin as f32 + h as f32) };
+        let e = GlyphEntry { x: ax, y: ay, w, h, left: m.xmin as f32 - pad as f32, top: -(m.ymin as f32 + m.height as f32) - pad as f32, color: false };
         self.glyphs.insert(key, Some(e));
         Some(e)
+    }
+
+    /// A glyph of a colour emoji font, scaled to `size`.
+    fn color_glyph(&mut self, face: &raccoon_engine::font::Face, key: GlyphKey, size: f32) -> Option<GlyphEntry> {
+        let g = face.color_glyph(key.gid)?;
+        let img = image::load_from_memory(&g.png).ok()?.to_rgba8();
+        let k = g.scale * size;
+        let (w, h) = (((img.width() as f32 * k).round() as u32).max(1), ((img.height() as f32 * k).round() as u32).max(1));
+        let src = RgbaImage { width: img.width(), height: img.height(), natural: (0.0, 0.0), pixels: img.into_raw() };
+        let e = self.store(&src, w, h)?;
+        Some(GlyphEntry { x: e.x, y: e.y, w, h, left: g.x * size, top: -(g.y * size) - h as f32, color: true })
     }
 
     /// Replace the pixels of a video frame in place. Frames of one video
@@ -406,6 +509,75 @@ impl Atlas {
         self.mark_dirty(e.x, e.y, e.w, e.h);
     }
 
+    /// The atlas entry of an image by URL, which may be a generated SVG or
+    /// name effects to apply to another image. Also returns how far the
+    /// entry reaches past the image, as a fraction of its width and height.
+    fn image_by_url(&mut self, url: &Arc<str>, images: &dyn ImageSource) -> Option<(ImageEntry, (f32, f32))> {
+        if let Some(src) = url.strip_prefix(paint::SVG_SCHEME) {
+            if let Some(e) = self.images.get(url) {
+                return Some((*e, (0.0, 0.0)));
+            }
+            // Shapes only: no fonts are loaded for these.
+            let img = render_svg(src.as_bytes(), &resvg::usvg::Options::default(), 512.0)?;
+            return Some((self.image(url, &img)?, (0.0, 0.0)));
+        }
+        let Some((blur, matrix, inner)) = paint::parse_fx_url(url) else {
+            return Some((self.image(url, images.image(url)?)?, (0.0, 0.0)));
+        };
+        // Reduce first: a blurred copy needs little detail.
+        let edge = if blur > 0.0 { 256 } else { quality::atlas_image_edge() };
+        let (w, h, pad) = {
+            let (iw, ih) = self.fx_size(inner, images)?;
+            let k = (edge as f32 / iw.max(ih) as f32).min(1.0);
+            let (w, h) = (((iw as f32 * k) as u32).max(1), ((ih as f32 * k) as u32).max(1));
+            (w, h, (blur * w as f32 * 3.0).ceil().min(256.0) as u32)
+        };
+        let ext = (pad as f32 / w as f32, pad as f32 / h as f32);
+        if let Some(e) = self.images.get(url) {
+            return Some((*e, ext));
+        }
+        let inner: Arc<str> = Arc::from(inner);
+        let (base, inner_ext) = self.image_by_url(&inner, images)?;
+        let mut img = self.copy_out(&base, w, h, pad);
+        if let Some(m) = matrix {
+            for p in img.pixels.chunks_exact_mut(4) {
+                let v = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0];
+                for i in 0..3 {
+                    let r = &m[i * 4..i * 4 + 4];
+                    p[i] = ((r[0] * v[0] + r[1] * v[1] + r[2] * v[2] + r[3]) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        if blur > 0.0 {
+            blur_rgba(&mut img, blur * w as f32);
+        }
+        let e = self.image(url, &img)?;
+        Some((e, (ext.0 + inner_ext.0, ext.1 + inner_ext.1)))
+    }
+
+    /// Pixel size of the image under any effects.
+    fn fx_size(&self, url: &str, images: &dyn ImageSource) -> Option<(u32, u32)> {
+        if let Some((_, _, inner)) = paint::parse_fx_url(url) {
+            return self.fx_size(inner, images);
+        }
+        images.image(url).map(|i| (i.width, i.height)).or(Some((256, 256)))
+    }
+
+    /// Copy an entry out of the atlas at w x h with a transparent margin.
+    fn copy_out(&self, e: &ImageEntry, w: u32, h: u32, pad: u32) -> RgbaImage {
+        let (w2, h2) = (w + 2 * pad, h + 2 * pad);
+        let mut pixels = vec![0u8; (w2 * h2 * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let sx = e.x + (((x as f32 + 0.5) * e.w as f32 / w as f32) as u32).min(e.w - 1);
+                let sy = e.y + (((y as f32 + 0.5) * e.h as f32 / h as f32) as u32).min(e.h - 1);
+                let d = (((y + pad) * w2 + x + pad) * 4) as usize;
+                pixels[d..d + 4].copy_from_slice(&self.texel(sx as i32, sy as i32));
+            }
+        }
+        RgbaImage { width: w2, height: h2, natural: (w2 as f32, h2 as f32), pixels }
+    }
+
     fn image(&mut self, url: &Arc<str>, src: &RgbaImage) -> Option<ImageEntry> {
         if let Some(e) = self.images.get(url) {
             return Some(*e);
@@ -415,14 +587,22 @@ impl Atlas {
         let scale = (edge as f32 / src.width.max(src.height) as f32).min(1.0);
         let w = ((src.width as f32 * scale).round() as u32).max(1);
         let h = ((src.height as f32 * scale).round() as u32).max(1);
+        let e = self.store(src, w, h)?;
+        self.images.insert(url.clone(), e);
+        Some(e)
+    }
+
+    /// Copy an image into the atlas at w x h.
+    fn store(&mut self, src: &RgbaImage, w: u32, h: u32) -> Option<ImageEntry> {
+        let (kx, ky) = (w as f32 / src.width as f32, h as f32 / src.height as f32);
         let (ax, ay) = self.alloc(w, h)?;
         for y in 0..h {
             for x in 0..w {
                 // Box-filter downscale (or plain copy when scale == 1).
-                let sx0 = (x as f32 / scale) as u32;
-                let sy0 = (y as f32 / scale) as u32;
-                let sx1 = (((x + 1) as f32 / scale) as u32).max(sx0 + 1).min(src.width);
-                let sy1 = (((y + 1) as f32 / scale) as u32).max(sy0 + 1).min(src.height);
+                let sx0 = ((x as f32 / kx) as u32).min(src.width - 1);
+                let sy0 = ((y as f32 / ky) as u32).min(src.height - 1);
+                let sx1 = (((x + 1) as f32 / kx) as u32).max(sx0 + 1).min(src.width);
+                let sy1 = (((y + 1) as f32 / ky) as u32).max(sy0 + 1).min(src.height);
                 let mut acc = [0u32; 4];
                 let mut n = 0;
                 for sy in sy0..sy1 {
@@ -463,9 +643,7 @@ impl Atlas {
             self.pixels[d..d + row.len()].copy_from_slice(&row);
         }
         self.mark_dirty(ax, ay, w, h);
-        let e = ImageEntry { x: ax, y: ay, w, h };
-        self.images.insert(url.clone(), e);
-        Some(e)
+        Some(ImageEntry { x: ax, y: ay, w, h })
     }
 
     /// Fetch an RGBA texel (used by the software renderer).
@@ -486,15 +664,77 @@ fn col(c: Color) -> [f32; 4] {
     c.to_f32()
 }
 
+/// An affine transform (a b c d e f), as in CSS `matrix()`.
+type Mat = [f32; 6];
+
+/// `m` applied after `n`.
+fn mat_mul(m: &Mat, n: &Mat) -> Mat {
+    [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+}
+
+/// Bounding box of a transformed rectangle.
+fn mat_bounds(m: &Mat, r: &[f32; 4]) -> [f32; 4] {
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for (x, y) in [(r[0], r[1]), (r[0] + r[2], r[1]), (r[0], r[1] + r[3]), (r[0] + r[2], r[1] + r[3])] {
+        let (px, py) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        b = [b[0].min(px), b[1].min(py), b[2].max(px), b[3].max(py)];
+    }
+    [b[0], b[1], b[2] - b[0], b[3] - b[1]]
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClipEntry {
+    /// Intersection of all clips so far (bounding boxes).
+    rect: [f32; 4],
+    /// The clip's own shape, when it is not just `rect`.
+    shape: Option<ClipShape>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClipShape {
+    rect: [f32; 4],
+    radii: [f32; 4],
+    ring: f32,
+    /// The transform it was made under.
+    xf: Option<Mat>,
+}
+
+impl ClipShape {
+    /// Whether a rectangle in the same space is not cut by the shape.
+    fn contains(&self, r: &[f32; 4]) -> bool {
+        let c = &self.rect;
+        let (x0, y0, x1, y1) = (r[0] - c[0], r[1] - c[1], c[0] + c[2] - r[0] - r[2], c[1] + c[3] - r[1] - r[3]);
+        let e = -0.01;
+        if self.ring > 0.0 || x0 < e || y0 < e || x1 < e || y1 < e {
+            return false;
+        }
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().zip(self.radii).all(|(&(dx, dy), r)| {
+            let (rx, ry) = paint::unpack_radius(r);
+            rx <= 0.0 || ry <= 0.0 || dx >= rx || dy >= ry || {
+                let (nx, ny) = (1.0 - dx / rx, 1.0 - dy / ry);
+                nx * nx + ny * ny <= 1.0
+            }
+        })
+    }
+}
+
 /// Builds a `Frame` from one or more display lists.
 pub struct SceneBuilder {
     pub atlas: Atlas,
     pub frame: Frame,
-    clip_stack: Vec<[f32; 4]>,
+    clip_stack: Vec<ClipEntry>,
     scale: f32,
-    /// Rotation for instances pushed now: (sin, cos - 1, pivot x, pivot y)
-    /// in device pixels, carried in `color2` (all zero: none).
-    rot: Option<[f32; 4]>,
+    /// Transform for instances pushed now, in device pixels.
+    xf: Option<Mat>,
+    /// Active alpha masks: box, atlas coordinates and their space.
+    masks: Vec<([f32; 4], [f32; 4], Option<Mat>)>,
 }
 
 /// Where and how to draw a display list.
@@ -517,7 +757,7 @@ impl Default for SceneBuilder {
 
 impl SceneBuilder {
     pub fn new() -> SceneBuilder {
-        SceneBuilder { atlas: Atlas::new(ATLAS_SIZE), frame: Frame::default(), clip_stack: Vec::new(), scale: 1.0, rot: None }
+        SceneBuilder { atlas: Atlas::new(ATLAS_SIZE), frame: Frame::default(), clip_stack: Vec::new(), scale: 1.0, xf: None, masks: Vec::new() }
     }
 
     pub fn begin(&mut self, width: u32, height: u32, clear: Color) {
@@ -527,7 +767,9 @@ impl SceneBuilder {
         self.frame.instances.clear();
         self.frame.batches.clear();
         self.clip_stack.clear();
-        self.clip_stack.push([0.0, 0.0, width as f32, height as f32]);
+        self.masks.clear();
+        self.xf = None;
+        self.clip_stack.push(ClipEntry { rect: [0.0, 0.0, width as f32, height as f32], shape: None });
         self.atlas.overflowed = false;
         self.new_batch();
     }
@@ -538,7 +780,7 @@ impl SceneBuilder {
     }
 
     fn current_clip(&self) -> [f32; 4] {
-        *self.clip_stack.last().unwrap()
+        self.clip_stack.last().unwrap().rect
     }
 
     fn new_batch(&mut self) {
@@ -560,12 +802,21 @@ impl SceneBuilder {
     }
 
     fn push_clip(&mut self, r: [f32; 4]) {
+        self.push_shape(r, [0.0; 4], 0.0);
+    }
+
+    /// Clip to a box in the current transform's space.
+    fn push_shape(&mut self, r: [f32; 4], radii: [f32; 4], ring: f32) {
+        let turned = self.xf.is_some();
+        let b = self.xf.map_or(r, |m| mat_bounds(&m, &r));
         let c = self.current_clip();
-        let x0 = r[0].max(c[0]);
-        let y0 = r[1].max(c[1]);
-        let x1 = (r[0] + r[2]).min(c[0] + c[2]);
-        let y1 = (r[1] + r[3]).min(c[1] + c[3]);
-        self.clip_stack.push([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]);
+        let x0 = b[0].max(c[0]);
+        let y0 = b[1].max(c[1]);
+        let x1 = (b[0] + b[2]).min(c[0] + c[2]);
+        let y1 = (b[1] + b[3]).min(c[1] + c[3]);
+        let rounded = ring > 0.0 || radii.iter().any(|r| *r != 0.0);
+        let shape = (turned || rounded).then_some(ClipShape { rect: r, radii, ring, xf: self.xf });
+        self.clip_stack.push(ClipEntry { rect: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)], shape });
         self.new_batch();
     }
 
@@ -583,26 +834,42 @@ impl SceneBuilder {
     }
 
     pub fn push(&mut self, mut inst: Instance) {
-        match self.rot {
-            // Gradients use color2 for their second colour: drawn unrotated.
-            Some(r) if inst.params[0] != MODE_GRADIENT => {
-                inst.color2 = r;
-                // Cull by the rotated quad's bounding circle.
-                let [x, y, w, h] = inst.rect;
-                let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-                let (s, c) = (r[0], r[1] + 1.0);
-                let (rx, ry) = (r[2] + c * (cx - r[2]) - s * (cy - r[3]), r[3] + s * (cx - r[2]) + c * (cy - r[3]));
-                let rad = (w * w + h * h).sqrt() / 2.0;
-                if !self.visible(&[rx - rad, ry - rad, rad * 2.0, rad * 2.0]) {
-                    return;
-                }
-            }
-            _ => {
-                if !self.visible(&inst.rect) {
-                    return;
-                }
+        let bounds = self.xf.map_or(inst.rect, |m| mat_bounds(&m, &inst.rect));
+        if !self.visible(&bounds) {
+            return;
+        }
+        if let Some(m) = self.xf {
+            inst.xf = [m[0] - 1.0, m[1], m[2], m[3] - 1.0];
+            inst.xf2[0] = m[4];
+            inst.xf2[1] = m[5];
+        }
+        // One mask and one shaped clip per quad, both in the quad's own
+        // space or both on the screen: the innermost ones that matter.
+        let mut local = None;
+        if let Some((rect, uv, xf)) = self.masks.last() {
+            let same = *xf == self.xf;
+            if same || xf.is_none() {
+                inst.mask = *rect;
+                inst.mask_uv = *uv;
+                local = Some(same);
             }
         }
+        for e in self.clip_stack.iter().rev() {
+            let Some(c) = &e.shape else { continue };
+            let same = c.xf == self.xf;
+            if !same && c.xf.is_some() {
+                continue;
+            }
+            if c.contains(if same { &inst.rect } else { &bounds }) || local.is_some_and(|l| l != same) {
+                continue;
+            }
+            inst.clip = [c.rect[0], c.rect[1], c.rect[2].max(0.001), c.rect[3]];
+            inst.clip_radii = c.radii;
+            inst.xf2[2] = c.ring;
+            local = Some(same);
+            break;
+        }
+        inst.xf2[3] = if local == Some(true) { 1.0 } else { 0.0 };
         self.frame.instances.push(inst);
         self.frame.batches.last_mut().unwrap().count += 1;
     }
@@ -620,11 +887,11 @@ impl SceneBuilder {
 
     /// Solid rectangle rotated by `deg` around (cx, cy), device pixels.
     pub fn rect_rotated(&mut self, r: Rect, c: Color, radius: f32, deg: f32, cx: f32, cy: f32) {
-        let saved = self.rot;
-        let a = deg.to_radians();
-        self.rot = Some([a.sin(), a.cos() - 1.0, cx, cy]);
+        let saved = self.xf;
+        let (sn, cs) = deg.to_radians().sin_cos();
+        self.xf = Some([cs, sn, -sn, cs, cx - cs * cx + sn * cy, cy - sn * cx - cs * cy]);
         self.rect(r, c, radius);
-        self.rot = saved;
+        self.xf = saved;
     }
 
     /// Draw a display list.
@@ -638,24 +905,31 @@ impl SceneBuilder {
         let mut sticky: Vec<f32> = Vec::new();
         let mut sticky_dy = 0.0f32;
         let port_h = if s > 0.0 { p.clip.h / s } else { p.clip.h };
-        // Active rotations: (degrees, pivot) in device pixels.
-        let mut rots: Vec<(f32, f32, f32)> = Vec::new();
-        let saved_rot = self.rot.take();
+        // Active transforms: the matrix, and the uniform scale and offset
+        // already contained in the coordinates when there is no turning.
+        let outer = (self.xf.take(), self.masks.len());
+        let mut stack: Vec<([f32; 3], Option<Mat>)> = Vec::new();
+        let mut flat = [1.0f32, 0.0, 0.0];
         let shadows = quality::shadows();
         let gradients = quality::gradients();
         for item in items {
             let dy = if fixed > 0 { 0.0 } else { sticky_dy - p.scroll_y };
-            let tr = |r: &Rect| -> [f32; 4] { [p.origin.0 + r.x * s, p.origin.1 + (r.y + dy) * s, r.w * s, r.h * s] };
+            let [k, kx, ky] = flat;
+            // CSS pixels to device pixels, with the flat part of transforms.
+            let px_ = |x: f32| (p.origin.0 + x * p.scale) * k + kx;
+            let py_ = |y: f32| (p.origin.1 + (y + dy) * p.scale) * k + ky;
+            let s = p.scale * k;
+            let tr = |r: &Rect| -> [f32; 4] { [px_(r.x), py_(r.y), r.w * s, r.h * s] };
             match item {
                 DisplayItem::Rect { blur, .. } if *blur > 0.0 && !shadows => {}
-                DisplayItem::Shadow { .. } if !shadows => {}
+                DisplayItem::Shadow { blur, .. } if *blur > 0.0 && !shadows => {}
                 DisplayItem::Gradient { rect, stops, radii, .. } if !gradients => {
                     // One flat quad in the middle color.
                     if let Some(&(c, _)) = stops.get(stops.len() / 2) {
                         self.push(Instance {
                             rect: tr(rect),
                             color: col(c),
-                            radii: radii.map(|x| x * s),
+                            radii: scale_radii(*radii, s),
                             params: [MODE_SOLID, 0.0, 0.0, 0.0],
                             ..Default::default()
                         });
@@ -665,35 +939,35 @@ impl SceneBuilder {
                     let mut r = tr(rect);
                     // A blurred shape is drawn on a quad grown by 2*blur; the
                     // shader shrinks the SDF back to the real shape.
-                    let b = blur * s * 0.5;
+                    let b = blur * s;
                     if b > 0.0 {
                         r = [r[0] - 2.0 * b, r[1] - 2.0 * b, r[2] + 4.0 * b, r[3] + 4.0 * b];
                     }
                     self.push(Instance {
                         rect: r,
                         color: col(*color),
-                        radii: radii.map(|x| x * s),
+                        radii: scale_radii(*radii, s),
                         params: [MODE_SOLID, b, 0.0, 0.0],
                         ..Default::default()
                     });
                 }
-                DisplayItem::Shadow { rect, color, radii, blur, hole } => {
+                DisplayItem::Shadow { rect, color, radii, blur, hole, hole_radii, inset } => {
                     let mut r = tr(rect);
-                    let b = blur * s * 0.5;
-                    if b > 0.0 {
+                    let b = blur * s;
+                    if b > 0.0 && !inset {
                         r = [r[0] - 2.0 * b, r[1] - 2.0 * b, r[2] + 4.0 * b, r[3] + 4.0 * b];
                     }
                     let h = tr(hole);
-                    let (hcx, hcy) = (h[0] + h[2] / 2.0, h[1] + h[3] / 2.0);
-                    let (qcx, qcy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
                     let (hw, hh) = (h[2] / 2.0, h[3] / 2.0);
+                    let (cx, cy) = (h[0] + hw - r[0] - r[2] / 2.0, h[1] + hh - r[1] - r[3] / 2.0);
                     self.push(Instance {
                         rect: r,
                         uv: [hw, hh, hw, hh],
                         color: col(*color),
-                        radii: radii.map(|x| x * s),
-                        params: [MODE_SOLID, b, 0.0, 0.0],
-                        extra: [hcx - qcx, hcy - qcy, 0.0, 1.0],
+                        color2: scale_radii(*hole_radii, s),
+                        radii: scale_radii(*radii, s),
+                        params: [MODE_SOLID, if *inset { 0.0 } else { b }, 0.0, 0.0],
+                        extra: [cx, cy, if *inset { b } else { 0.0 }, if *inset { 2.0 } else { 1.0 }],
                         ..Default::default()
                     });
                 }
@@ -701,94 +975,108 @@ impl SceneBuilder {
                     self.push(Instance {
                         rect: tr(rect),
                         color: col(*color),
-                        radii: radii.map(|x| x * s),
+                        radii: scale_radii(*radii, s),
                         params: [MODE_RING, width * s, 0.0, 0.0],
                         ..Default::default()
                     });
                 }
-                DisplayItem::Glyphs { x, y, size, color, glyphs, synthetic_bold, synthetic_italic } => {
-                    let px = size * s;
-                    if px < 1.0 || px > 1000.0 {
+                DisplayItem::Glyphs { x, y, size, color, glyphs, synthetic_bold, synthetic_italic, blur, fill } => {
+                    // Under a transform glyphs are rasterized at their final
+                    // size and the quads scaled back.
+                    let up = self.xf.map_or(1.0, |m| (m[0] * m[3] - m[1] * m[2]).abs().sqrt().clamp(0.1, 8.0));
+                    let px = size * s * up;
+                    if px < 1.0 || px > 1000.0 || (*blur > 0.0 && !shadows) {
                         continue;
                     }
                     let size_q = ((px * 4.0).round() as u32).min(u16::MAX as u32) as u16;
-                    let bx = p.origin.0 + x * s;
-                    let by = p.origin.1 + (y + dy) * s;
+                    let blur_q = (blur * s * up * 2.0).round().clamp(if *blur > 0.0 { 1.0 } else { 0.0 }, 255.0) as u8;
+                    let (bx, by) = (px_(*x), py_(*y));
                     // Cull whole runs vertically.
                     let c = self.current_clip();
-                    if by + px < c[1] || by - px * 1.5 > c[1] + c[3] {
+                    if self.xf.is_none() && (by + px + blur * s * 2.0 < c[1] || by - px * 1.5 - blur * s * 2.0 > c[1] + c[3]) {
                         continue;
                     }
                     let skew = if *synthetic_italic { 0.2 } else { 0.0 };
+                    let a = self.atlas.size as f32;
+                    let mut quads: Vec<([f32; 4], [f32; 4], bool)> = Vec::with_capacity(glyphs.len());
                     for g in glyphs.iter() {
-                        let key = GlyphKey { face: g.face, gid: g.gid, size_q, bold: *synthetic_bold };
+                        let picture = fonts.face(g.face).is_color();
+                        // Pictures have no shadow of their own.
+                        if picture && *blur > 0.0 {
+                            continue;
+                        }
+                        let key = GlyphKey { face: g.face, gid: g.gid, size_q, bold: *synthetic_bold && !picture, blur_q };
                         let Some(e) = self.atlas.glyph(fonts, key) else { continue };
-                        let gx = (bx + g.x * s + e.left).round();
-                        let gy = (by + g.y * s + e.top).round();
-                        let a = self.atlas.size as f32;
-                        self.push(Instance {
-                            rect: [gx, gy, e.w as f32, e.h as f32],
-                            uv: [e.x as f32 / a, e.y as f32 / a, (e.x + e.w) as f32 / a, (e.y + e.h) as f32 / a],
-                            color: col(*color),
-                            params: [MODE_GLYPH, 0.0, 0.0, 0.0],
-                            extra: [0.0, 0.0, skew, 0.0],
-                            ..Default::default()
-                        });
+                        let (gx, gy) = (bx + g.x * s, by + g.y * s);
+                        let rect = if self.xf.is_none() {
+                            [(gx + e.left).round(), (gy + e.top).round(), e.w as f32, e.h as f32]
+                        } else {
+                            [gx + e.left / up, gy + e.top / up, e.w as f32 / up, e.h as f32 / up]
+                        };
+                        quads.push((rect, [e.x as f32 / a, e.y as f32 / a, (e.x + e.w) as f32 / a, (e.y + e.h) as f32 / a], e.color));
+                    }
+                    let Some(fill) = fill.as_deref() else {
+                        for (rect, uv, picture) in quads {
+                            if picture {
+                                self.push(Instance { rect, uv, color: [1.0, 1.0, 1.0, color.a as f32 / 255.0], params: [MODE_IMAGE, 0.0, 0.0, 0.0], ..Default::default() });
+                                continue;
+                            }
+                            self.push(Instance { rect, uv, color: col(*color), params: [MODE_GLYPH, 0.0, 0.0, 0.0], extra: [0.0, 0.0, skew, 0.0], ..Default::default() });
+                        }
+                        continue;
+                    };
+                    // Gradient text: the gradient seen through each glyph.
+                    let r = tr(&fill.rect);
+                    for (rect, uv, _) in quads {
+                        self.push_clip(rect);
+                        self.masks.push((rect, uv, self.xf));
+                        self.gradient(r, fill.shape, &fill.stops, [0.0; 4], 0.0, s);
+                        self.masks.pop();
+                        self.pop_clip();
                     }
                 }
-                DisplayItem::Image { rect, url, radii } => {
+                DisplayItem::Image { rect, url, radii, opacity } => {
                     let r = tr(rect);
-                    if !self.visible(&r) {
-                        continue;
-                    }
-                    let Some(src) = images.image(url) else { continue };
-                    let Some(e) = self.atlas.image(url, src) else { continue };
-                    let a = self.atlas.size as f32;
+                    let Some((r, uv)) = self.place_image(r, url, images) else { continue };
                     self.push(Instance {
                         rect: r,
-                        uv: [e.x as f32 / a, e.y as f32 / a, (e.x + e.w) as f32 / a, (e.y + e.h) as f32 / a],
-                        color: [1.0, 1.0, 1.0, 1.0],
-                        radii: radii.map(|x| x * s),
+                        uv,
+                        color: [1.0, 1.0, 1.0, *opacity],
+                        radii: scale_radii(*radii, s),
                         params: [MODE_IMAGE, 0.0, 0.0, 0.0],
                         ..Default::default()
                     });
                 }
                 DisplayItem::MaskImage { rect, url, color } => {
                     let r = tr(rect);
-                    if !self.visible(&r) {
-                        continue;
-                    }
-                    let Some(src) = images.image(url) else { continue };
-                    let Some(e) = self.atlas.image(url, src) else { continue };
-                    let a = self.atlas.size as f32;
+                    let Some((r, uv)) = self.place_image(r, url, images) else { continue };
                     // Glyph mode: the colour times the texture's alpha.
-                    self.push(Instance {
-                        rect: r,
-                        uv: [e.x as f32 / a, e.y as f32 / a, (e.x + e.w) as f32 / a, (e.y + e.h) as f32 / a],
-                        color: col(*color),
-                        params: [MODE_GLYPH, 0.0, 0.0, 0.0],
-                        ..Default::default()
-                    });
+                    self.push(Instance { rect: r, uv, color: col(*color), params: [MODE_GLYPH, 0.0, 0.0, 0.0], ..Default::default() });
                 }
-                DisplayItem::Gradient { rect, angle_deg, stops, radii } => {
+                DisplayItem::Gradient { rect, shape, stops, radii, blur } => {
                     let r = tr(rect);
-                    let a = angle_deg.to_radians();
-                    let dir = [a.sin(), -a.cos()];
-                    let n = stops.len();
-                    for i in 0..n.saturating_sub(1) {
-                        let (c0, p0) = stops[i];
-                        let (c1, p1) = stops[i + 1];
-                        let t0 = if i == 0 { -1.0 } else { p0 };
-                        let t1 = if i + 2 == n { 2.0 } else { p1 };
-                        self.push(Instance {
-                            rect: r,
-                            color: col(c0),
-                            color2: col(c1),
-                            radii: radii.map(|x| x * s),
-                            params: [MODE_GRADIENT, p0, t0, t1],
-                            extra: [dir[0], dir[1], 0.0, p1.max(p0 + 0.0001)],
-                            uv: [0.0; 4],
-                        });
+                    self.gradient(r, *shape, stops, scale_radii(*radii, s), blur * s, s);
+                }
+                DisplayItem::PushRoundClip { rect, radii, ring } => {
+                    let r = tr(rect);
+                    self.push_shape(r, scale_radii(*radii, s), ring * s);
+                }
+                DisplayItem::PushMask { rect, url } => {
+                    let r = tr(rect);
+                    // Nothing outside the mask image shows.
+                    self.push_clip(r);
+                    match self.place_image(r, url, images) {
+                        Some((r, uv)) => self.masks.push((r, uv, self.xf)),
+                        // Off screen or failed.
+                        None => self.masks.push((r, [0.0; 4], self.xf)),
+                    }
+                }
+                DisplayItem::PopMask => {
+                    if self.masks.len() > outer.1 {
+                        self.masks.pop();
+                    }
+                    if self.clip_stack.len() > base_depth {
+                        self.pop_clip();
                     }
                 }
                 DisplayItem::PushClip(r) => {
@@ -810,29 +1098,97 @@ impl SceneBuilder {
                 DisplayItem::EndSticky => {
                     sticky_dy -= sticky.pop().unwrap_or(0.0);
                 }
-                DisplayItem::PushRotate { deg, cx, cy } => {
-                    // Nested rotations add up about the innermost pivot.
-                    let total = rots.last().map_or(0.0, |r| r.0) + deg;
-                    let (px, py) = (p.origin.0 + cx * s, p.origin.1 + (cy + dy) * s);
-                    rots.push((total, px, py));
-                    let a = total.to_radians();
-                    self.rot = Some([a.sin(), a.cos() - 1.0, px, py]);
+                DisplayItem::PushTransform(m) => {
+                    stack.push((flat, self.xf));
+                    // The matrix in device pixels: D m D^-1.
+                    let (dx, dy) = (p.origin.0, p.origin.1 + dy * p.scale);
+                    let m = [m[0], m[1], m[2], m[3], m[4] * p.scale + dx - m[0] * dx - m[2] * dy, m[5] * p.scale + dy - m[1] * dx - m[3] * dy];
+                    let plain = m[1].abs() < 1e-5 && m[2].abs() < 1e-5 && m[0] > 0.0 && (m[0] - m[3]).abs() < 1e-3 * m[0];
+                    if plain && self.xf.is_none() {
+                        // Only scaled and moved: folded into coordinates,
+                        // which keeps text crisp.
+                        flat = [m[0] * k, m[0] * kx + m[4], m[0] * ky + m[5]];
+                        // Points go through `flat` after the inner matrix.
+                        if k != 1.0 || kx != 0.0 || ky != 0.0 {
+                            flat = [k * m[0], k * m[4] + kx, k * m[5] + ky];
+                        }
+                    } else {
+                        // Quads already include `flat`: undo it, apply the
+                        // matrix, and redo it.
+                        let f = [k, 0.0, 0.0, k, kx, ky];
+                        let inv = [1.0 / k, 0.0, 0.0, 1.0 / k, -kx / k, -ky / k];
+                        let m = mat_mul(&mat_mul(&f, &m), &inv);
+                        self.xf = Some(self.xf.map_or(m, |o| mat_mul(&o, &m)));
+                    }
                 }
-                DisplayItem::PopRotate => {
-                    rots.pop();
-                    self.rot = rots.last().map(|&(d, px, py)| {
-                        let a = d.to_radians();
-                        [a.sin(), a.cos() - 1.0, px, py]
-                    });
+                DisplayItem::PopTransform => {
+                    if let Some((f, x)) = stack.pop() {
+                        flat = f;
+                        self.xf = x;
+                    }
                 }
             }
         }
-        self.rot = saved_rot;
+        self.xf = outer.0;
+        self.masks.truncate(outer.1);
         while self.clip_stack.len() >= base_depth {
             self.pop_clip();
             if self.clip_stack.len() == 1 {
                 break;
             }
+        }
+    }
+
+    /// The quad and atlas coordinates of an image drawn at `r`, or None if
+    /// it is off screen or not available.
+    fn place_image(&mut self, r: [f32; 4], url: &Arc<str>, images: &dyn ImageSource) -> Option<([f32; 4], [f32; 4])> {
+        // Blurs reach out by up to three sigma.
+        let grow = paint::parse_fx_url(url).map_or(0.0, |f| f.0 * 3.0 * r[2] + 2.0);
+        let b = [r[0] - grow, r[1] - grow, r[2] + 2.0 * grow, r[3] + 2.0 * grow];
+        if !self.visible(&self.xf.map_or(b, |m| mat_bounds(&m, &b))) {
+            return None;
+        }
+        let (e, (ex, ey)) = self.atlas.image_by_url(url, images)?;
+        let a = self.atlas.size as f32;
+        let r = [r[0] - ex * r[2], r[1] - ey * r[3], r[2] * (1.0 + 2.0 * ex), r[3] * (1.0 + 2.0 * ey)];
+        Some((r, [e.x as f32 / a, e.y as f32 / a, (e.x + e.w) as f32 / a, (e.y + e.h) as f32 / a]))
+    }
+
+    /// One quad per pair of colour stops. `s` scales CSS pixels.
+    fn gradient(&mut self, r: [f32; 4], shape: GradShape, stops: &[(Color, f32)], radii: [f32; 4], blur: f32, s: f32) {
+        // Centres are relative to the middle of the quad.
+        let at = |cx: f32, cy: f32| {
+            let (x, y) = (cx * s - r[2] / 2.0, cy * s - r[3] / 2.0);
+            [x, y, x, y]
+        };
+        let (mode, uv, e) = match shape {
+            GradShape::Linear(deg) => {
+                let (sn, cs) = deg.to_radians().sin_cos();
+                (MODE_GRADIENT, [0.0; 4], [sn, -cs])
+            }
+            GradShape::Radial { cx, cy, rx, ry } => (MODE_RADIAL, at(cx, cy), [rx * s, ry * s]),
+            GradShape::Conic { cx, cy, from } => (MODE_CONIC, at(cx, cy), [(from / 360.0).rem_euclid(1.0), 0.0]),
+        };
+        let g = 2.0 * blur;
+        let rect = [r[0] - g, r[1] - g, r[2] + 2.0 * g, r[3] + 2.0 * g];
+        let n = stops.len();
+        for i in 0..n.saturating_sub(1) {
+            let ((c0, p0), (c1, p1)) = (stops[i], stops[i + 1]);
+            let t0 = if i == 0 { -1.0 } else { p0 };
+            let t1 = if i + 2 == n { 2.0 } else { p1 };
+            if t1 <= t0 || (c0.a == 0 && c1.a == 0) {
+                continue;
+            }
+            self.push(Instance {
+                rect,
+                uv,
+                color: col(c0),
+                color2: col(c1),
+                radii,
+                params: [mode, p0, t0, t1],
+                extra: [e[0], e[1], blur, p1.max(p0 + 0.0001)],
+                ..Default::default()
+            });
         }
     }
 
@@ -848,6 +1204,8 @@ impl SceneBuilder {
             glyphs: glyphs.into(),
             synthetic_bold: false,
             synthetic_italic: false,
+            blur: 0.0,
+            fill: None,
         };
         let full = Rect::new(0.0, 0.0, self.frame.width as f32, self.frame.height as f32);
         let p = Placement { origin: (0.0, 0.0), clip: full, scroll_y: 0.0, scale: 1.0 };

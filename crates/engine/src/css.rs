@@ -253,6 +253,20 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             }
             continue;
         }
+        // U+0-7F is a range only in `unicode-range` (`u+a` is a selector).
+        if matches!(c, 'u' | 'U') && chars.get(i + 1) == Some(&'+') {
+            let mut decl = t.iter().rev().take_while(|k| !matches!(k, Token::Semicolon | Token::LBrace | Token::RBrace)).collect::<Vec<_>>().into_iter().rev();
+            let named = decl.find(|k| **k != Token::Whitespace).is_some_and(|k| matches!(k, Token::Ident(i) if i.eq_ignore_ascii_case("unicode-range")));
+            if named {
+                let start = i;
+                i += 2;
+                while i < n && (chars[i].is_ascii_hexdigit() || matches!(chars[i], '?' | '-')) {
+                    i += 1;
+                }
+                t.push(Token::Ident(chars[start..i].iter().collect()));
+                continue;
+            }
+        }
         if starts_ident(i) {
             let name = consume_name(&mut i);
             if i < n && chars[i] == '(' {
@@ -422,7 +436,19 @@ pub struct FontFaceRule {
     /// Weight range (a single weight is lo == hi).
     pub weight: (u16, u16),
     pub italic: bool,
+    /// `unicode-range` (empty: everything).
+    pub ranges: std::sync::Arc<[(u32, u32)]>,
     pub media: Vec<MediaQueryList>,
+}
+
+/// `U+26`, `U+0-7F` or `U+4??`.
+fn parse_unicode_range(r: &str) -> Option<(u32, u32)> {
+    let r = r.get(2..)?;
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    match r.split_once('-') {
+        Some((a, b)) => Some((hex(a)?, hex(b)?)),
+        None => Some((hex(&r.replace('?', "0"))?, hex(&r.replace('?', "F"))?)),
+    }
 }
 
 fn parse_font_face(decls: &[Declaration], media: &[MediaQueryList]) -> Option<FontFaceRule> {
@@ -430,6 +456,7 @@ fn parse_font_face(decls: &[Declaration], media: &[MediaQueryList]) -> Option<Fo
     let mut src = Vec::new();
     let mut weight = (400u16, 400u16);
     let mut italic = false;
+    let mut ranges = Vec::new();
     for d in decls {
         let toks: Vec<&Cv> = d.value.iter().filter(|c| !c.is_ws()).collect();
         match d.name.as_str() {
@@ -486,6 +513,7 @@ fn parse_font_face(decls: &[Declaration], media: &[MediaQueryList]) -> Option<Fo
                     weight = (lo, *ws.get(1).unwrap_or(&lo));
                 }
             }
+            "unicode-range" => ranges = toks.iter().filter_map(|c| parse_unicode_range(c.ident()?)).collect(),
             "font-style" => {
                 italic = toks.first().and_then(|c| c.ident()).map_or(false, |s| s.eq_ignore_ascii_case("italic") || s.eq_ignore_ascii_case("oblique"));
             }
@@ -493,7 +521,7 @@ fn parse_font_face(decls: &[Declaration], media: &[MediaQueryList]) -> Option<Fo
         }
     }
     let family = family?;
-    (!src.is_empty()).then(|| FontFaceRule { family, src, weight, italic, media: media.to_vec() })
+    (!src.is_empty()).then(|| FontFaceRule { family, src, weight, italic, ranges: ranges.into(), media: media.to_vec() })
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {

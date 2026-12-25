@@ -176,7 +176,7 @@ impl GlRenderer {
         let gl = &self.gl;
         let stride = std::mem::size_of::<Instance>() as i32;
         let base = (first_instance * std::mem::size_of::<Instance>()) as i32;
-        for i in 0..7u32 {
+        for i in 0..crate::ATTRS {
             gl.enable_vertex_attrib_array(i);
             gl.vertex_attrib_pointer_f32(i, 4, glow::FLOAT, false, stride, base + (i as i32) * 16);
             gl.vertex_attrib_divisor(i, 1);

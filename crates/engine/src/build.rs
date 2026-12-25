@@ -220,7 +220,7 @@ impl<'a> Builder<'a> {
                 }
                 if name == "video" {
                     if let Some(text) = self.captions.get(&node).filter(|t| !t.trim().is_empty()) {
-                        let face = self.fonts.resolve(&["sans-serif".to_owned()], crate::font::FaceStyle { bold: false, italic: false });
+                        let face = self.fonts.resolve(&["sans-serif".to_owned()], crate::font::FaceStyle::new(false, false));
                         let lines = text
                             .lines()
                             .filter(|l| !l.trim().is_empty())
@@ -885,6 +885,7 @@ impl<'a> Builder<'a> {
                     bs.border_style = [BorderStyle::Solid; 4];
                     bs.border_color = [Some(Color::rgb(0x76, 0x76, 0x76)); 4];
                     bs.border_radius = [Len::px(3.0); 4];
+                    bs.border_radius_y = [Len::px(3.0); 4];
                     bs.background_color = Color::rgb(0xef, 0xef, 0xef);
                     bs.white_space = WhiteSpace::Pre;
                     let bs = Arc::new(bs);
@@ -942,7 +943,7 @@ impl<'a> Builder<'a> {
                     }
                     if s2.width.is_none() && date_like {
                         // As wide as its longest rendering, like other browsers.
-                        let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle { bold: s2.bold(), italic: s2.font_italic });
+                        let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle::of(&s2));
                         let sample = match ty.as_str() {
                             "date" => "00 / 00 / 0000",
                             "time" => "00:00 MM",
@@ -961,7 +962,7 @@ impl<'a> Builder<'a> {
                         // `size` characters wide (default 20), plus room
                         // for wide glyphs.
                         let n = el.attr("size").and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(20) as f32;
-                        let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle { bold: s2.bold(), italic: s2.font_italic });
+                        let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle::of(&s2));
                         let avg = self.fonts.avg_char_width(face, s2.font_size);
                         let mut w = (n * avg + s2.font_size).round();
                         if s2.box_sizing_border {
@@ -1009,7 +1010,7 @@ impl<'a> Builder<'a> {
                     s2.overflow = Overflow::Hidden;
                     // As wide as the widest option, like other browsers.
                     if s2.width.is_none() && s2.min_width_auto {
-                        let face = self.fonts.resolve(&ts.font_family, crate::font::FaceStyle { bold: ts.bold(), italic: ts.font_italic });
+                        let face = self.fonts.resolve(&ts.font_family, crate::font::FaceStyle::of(&ts));
                         let widest = mine.iter().map(|&o| label(o)).map(|l| self.fonts.measure(face, ts.font_size, &l)).fold(0.0f32, f32::max);
                         let outer = if s2.box_sizing_border { s2.padding[1].px + s2.padding[3].px + s2.border_width[1] + s2.border_width[3] + if native { 16.0 } else { 0.0 } } else { 0.0 };
                         s2.min_width = Len::px((widest + outer).ceil());
@@ -1035,7 +1036,7 @@ impl<'a> Builder<'a> {
                 // Default size from cols/rows (HTML §4.10.11).
                 let num = |a: &str, d: f32| el.attr(a).and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n > 0).map_or(d, |n| n as f32);
                 let (cols, rows) = (num("cols", 20.0), num("rows", 2.0));
-                let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle { bold: s2.bold(), italic: s2.font_italic });
+                let face = self.fonts.resolve(&s2.font_family, crate::font::FaceStyle::of(&s2));
                 let fs = s2.font_size;
                 let m = self.fonts.line_metrics(face, fs);
                 let lh = s2.line_height_px((m.ascent + m.descent + m.line_gap).ceil());
@@ -1059,7 +1060,7 @@ impl<'a> Builder<'a> {
         if let Some((en, a, f)) = self.edit.filter(|e| e.0 == node) {
             let _ = en;
             let shown: String = if placeholder { String::new() } else { text.clone() };
-            let face = self.fonts.resolve(&ts.font_family, crate::font::FaceStyle { bold: ts.bold(), italic: ts.font_italic });
+            let face = self.fonts.resolve(&ts.font_family, crate::font::FaceStyle::of(&ts));
             let size = ts.font_size;
             // (line, column) of a char offset, and x of a column.
             let lines: Vec<&str> = if name == "textarea" { shown.split('\n').collect() } else { vec![shown.as_str()] };
@@ -1131,7 +1132,7 @@ impl<'a> Builder<'a> {
                 return i as u32;
             }
         }
-        let face = self.fonts.resolve(&style.font_family, FaceStyle { bold: style.bold(), italic: style.font_italic });
+        let face = self.fonts.resolve(&style.font_family, FaceStyle::of(&style));
         let metrics = self.fonts.line_metrics(face, style.font_size);
         ifc.text_styles.push(TextStyle { style: style.clone(), face, metrics });
         (ifc.text_styles.len() - 1) as u32

@@ -15,6 +15,56 @@ pub type FaceId = u16;
 pub struct FaceStyle {
     pub bold: bool,
     pub italic: bool,
+    /// Numeric weight, for web fonts with more than two (0: from `bold`).
+    pub weight: u16,
+    /// `font-variation-settings` (see [`intern_variations`]; 0: none).
+    pub vars: u16,
+}
+
+impl FaceStyle {
+    pub fn new(bold: bool, italic: bool) -> FaceStyle {
+        FaceStyle { bold, italic, weight: 0, vars: 0 }
+    }
+    pub fn of(s: &crate::style::ComputedStyle) -> FaceStyle {
+        FaceStyle { bold: s.bold(), italic: s.font_italic, weight: s.font_weight as u16, vars: s.font_variations }
+    }
+    /// What matters to system fonts, which come in regular and bold.
+    fn basic(self) -> FaceStyle {
+        FaceStyle::new(self.bold, self.italic)
+    }
+    fn wanted_weight(self) -> i32 {
+        match (self.weight, self.bold) {
+            (0, true) => 700,
+            (0, false) => 400,
+            (w, _) => w as i32,
+        }
+    }
+}
+
+/// A variable font's axis tag and value.
+pub type Variation = ([u8; 4], f32);
+
+fn variation_sets() -> &'static std::sync::Mutex<Vec<Vec<Variation>>> {
+    static SETS: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<Variation>>>> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| std::sync::Mutex::new(vec![Vec::new()]))
+}
+
+/// A small number standing for a set of axis values; equal sets share it.
+pub fn intern_variations(v: Vec<Variation>) -> u16 {
+    let mut sets = variation_sets().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = sets.iter().position(|s| *s == v) {
+        return i as u16;
+    }
+    // Scripts animating an axis must not grow this without bound.
+    if sets.len() >= 4096 {
+        return 0;
+    }
+    sets.push(v);
+    (sets.len() - 1) as u16
+}
+
+fn variations(id: u16) -> Vec<Variation> {
+    variation_sets().lock().unwrap_or_else(|e| e.into_inner()).get(id as usize).cloned().unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -25,11 +75,241 @@ struct FontFile {
 }
 
 pub struct Face {
-    pub font: fontdue::Font,
+    glyphs: Glyphs,
     pub path: PathBuf,
     /// The face is a regular weight used for bold text, so it should be emboldened.
     pub synthetic_bold: bool,
     pub synthetic_italic: bool,
+    /// Shaped with OpenType ligatures even in simple scripts.
+    ligatures: bool,
+}
+
+/// Where a face's glyphs come from.
+enum Glyphs {
+    /// Static outlines, parsed once.
+    Static(fontdue::Font),
+    /// Variable fonts (read at the chosen axis values when needed) and
+    /// colour bitmap fonts.
+    Raw { data: Arc<Vec<u8>>, vars: Vec<Variation>, color: bool },
+}
+
+/// Glyph coverage: size, and the offset of its bottom left corner.
+pub struct Raster {
+    pub width: usize,
+    pub height: usize,
+    pub xmin: i32,
+    pub ymin: i32,
+    pub coverage: Vec<u8>,
+}
+
+/// An embedded PNG of a colour glyph and its place, in ems.
+pub struct ColorGlyph {
+    pub png: Vec<u8>,
+    pub x: f32,
+    /// Bottom edge above the baseline.
+    pub y: f32,
+    /// Ems per image pixel.
+    pub scale: f32,
+}
+
+impl Face {
+    fn raw<'a>(data: &'a [u8], vars: &[Variation]) -> Option<rustybuzz::ttf_parser::Face<'a>> {
+        let mut f = rustybuzz::ttf_parser::Face::parse(data, 0).ok()?;
+        for (tag, v) in vars {
+            f.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(tag), *v);
+        }
+        Some(f)
+    }
+
+    pub fn glyph_index(&self, c: char) -> u16 {
+        match &self.glyphs {
+            Glyphs::Static(f) => f.lookup_glyph_index(c),
+            Glyphs::Raw { data, vars, .. } => Face::raw(data, vars).and_then(|f| f.glyph_index(c)).map_or(0, |g| g.0),
+        }
+    }
+
+    pub fn advance(&self, gid: u16, size: f32) -> f32 {
+        match &self.glyphs {
+            Glyphs::Static(f) => f.metrics_indexed(gid, size).advance_width,
+            Glyphs::Raw { data, vars, .. } => Face::raw(data, vars)
+                .and_then(|f| Some(f.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(gid))? as f32 * size / f.units_per_em().max(1) as f32))
+                .unwrap_or(0.0),
+        }
+    }
+
+    fn line_metrics(&self, size: f32) -> Option<LineMetrics> {
+        match &self.glyphs {
+            Glyphs::Static(f) => f.horizontal_line_metrics(size).map(|m| LineMetrics { ascent: m.ascent, descent: -m.descent, line_gap: m.line_gap }),
+            Glyphs::Raw { data, vars, .. } => Face::raw(data, vars).map(|f| {
+                let k = size / f.units_per_em().max(1) as f32;
+                LineMetrics { ascent: f.ascender() as f32 * k, descent: -(f.descender() as f32) * k, line_gap: f.line_gap() as f32 * k }
+            }),
+        }
+    }
+
+    /// Whether glyphs are colour images ([`Face::color_glyph`]).
+    pub fn is_color(&self) -> bool {
+        matches!(self.glyphs, Glyphs::Raw { color: true, .. })
+    }
+
+    pub fn color_glyph(&self, gid: u16) -> Option<ColorGlyph> {
+        let Glyphs::Raw { data, .. } = &self.glyphs else { return None };
+        let f = rustybuzz::ttf_parser::Face::parse(data, 0).ok()?;
+        let i = f.glyph_raster_image(rustybuzz::ttf_parser::GlyphId(gid), u16::MAX)?;
+        if i.format != rustybuzz::ttf_parser::RasterImageFormat::PNG {
+            return None;
+        }
+        let k = 1.0 / i.pixels_per_em.max(1) as f32;
+        Some(ColorGlyph { png: i.data.to_vec(), x: i.x as f32 * k, y: i.y as f32 * k, scale: k })
+    }
+
+    pub fn rasterize(&self, gid: u16, size: f32) -> Raster {
+        let empty = Raster { width: 0, height: 0, xmin: 0, ymin: 0, coverage: Vec::new() };
+        match &self.glyphs {
+            Glyphs::Static(f) => {
+                let (m, coverage) = f.rasterize_indexed(gid, size);
+                Raster { width: m.width, height: m.height, xmin: m.xmin, ymin: m.ymin, coverage }
+            }
+            Glyphs::Raw { data, vars, .. } => {
+                let Some(f) = Face::raw(data, vars) else { return empty };
+                let mut o = Outline { k: size / f.units_per_em().max(1) as f32, ..Default::default() };
+                f.outline_glyph(rustybuzz::ttf_parser::GlyphId(gid), &mut o);
+                o.fill().unwrap_or(empty)
+            }
+        }
+    }
+}
+
+/// A glyph outline flattened to line segments in pixels (y up).
+#[derive(Default)]
+struct Outline {
+    k: f32,
+    start: (f32, f32),
+    at: (f32, f32),
+    lines: Vec<((f32, f32), (f32, f32))>,
+}
+
+impl Outline {
+    fn to(&mut self, x: f32, y: f32) {
+        self.lines.push((self.at, (x, y)));
+        self.at = (x, y);
+    }
+
+    /// Exact area coverage by accumulating signed trapezoids.
+    fn fill(&self) -> Option<Raster> {
+        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (p, q) in &self.lines {
+            for (x, y) in [p, q] {
+                b = (b.0.min(*x), b.1.min(*y), b.2.max(*x), b.3.max(*y));
+            }
+        }
+        if self.lines.is_empty() || !(b.2 - b.0 < 4096.0 && b.3 - b.1 < 4096.0) {
+            return None;
+        }
+        let (x0, y0, y1) = (b.0.floor(), b.1.floor(), b.3.ceil());
+        let (w, h) = ((b.2.ceil() - x0) as usize, (y1 - y0) as usize);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut acc = vec![0.0f32; (w + 2) * h];
+        for (p, q) in &self.lines {
+            // Into the bitmap: y down.
+            let (p, q) = ((p.0 - x0, y1 - p.1), (q.0 - x0, y1 - q.1));
+            if p.1 == q.1 {
+                continue;
+            }
+            let (dir, a, c) = if p.1 < q.1 { (1.0, p, q) } else { (-1.0, q, p) };
+            let slope = (c.0 - a.0) / (c.1 - a.1);
+            for row in a.1 as usize..(c.1.ceil() as usize).min(h) {
+                let (ya, yb) = (a.1.max(row as f32), c.1.min(row as f32 + 1.0));
+                let d = (yb - ya) * dir;
+                if yb <= ya {
+                    continue;
+                }
+                let (xa, xb) = (a.0 + (ya - a.1) * slope, a.0 + (yb - a.1) * slope);
+                let (xl, xr) = (xa.min(xb).max(0.0), xa.max(xb).min(w as f32));
+                let line = &mut acc[row * (w + 2)..(row + 1) * (w + 2)];
+                let (il, ir) = (xl.floor() as usize, (xr.ceil() as usize).max(xl.floor() as usize + 1));
+                if ir - il == 1 {
+                    let mid = (xl + xr) * 0.5 - il as f32;
+                    line[il] += d * (1.0 - mid);
+                    line[il + 1] += d * mid;
+                } else {
+                    // Coverage of each column from the area left of the edge.
+                    let inv = 1.0 / (xr - xl);
+                    let mut before = 0.0;
+                    for i in il..ir {
+                        let (l, r) = (xl.max(i as f32), xr.min(i as f32 + 1.0));
+                        let part = (r - l) * inv;
+                        let right = i as f32 + 1.0;
+                        // Height already crossed counts for the whole
+                        // column, this column's part from its middle on.
+                        let cover = before + part * (right - (l + r) * 0.5);
+                        let prev = if i == il { 0.0 } else { before_sum(il, i, xl, xr, inv) };
+                        line[i] += d * (cover - prev);
+                        before += part;
+                    }
+                    line[ir] += d * (1.0 - before_sum(il, ir, xl, xr, inv));
+                }
+            }
+        }
+        let mut coverage = vec![0u8; w * h];
+        for row in 0..h {
+            let mut sum = 0.0f32;
+            for x in 0..w {
+                sum += acc[row * (w + 2) + x];
+                coverage[row * w + x] = (sum.abs().min(1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+        Some(Raster { width: w, height: h, xmin: x0 as i32, ymin: y0 as i32, coverage })
+    }
+}
+
+/// Coverage of column `i - 1` by an edge running from xl to xr.
+fn before_sum(il: usize, i: usize, xl: f32, xr: f32, inv: f32) -> f32 {
+    let c = i - 1;
+    let (l, r) = (xl.max(c as f32), xr.min(c as f32 + 1.0));
+    let before = if c == il { 0.0 } else { (c as f32 - xl) * inv };
+    before + (r - l) * inv * (c as f32 + 1.0 - (l + r) * 0.5)
+}
+
+impl rustybuzz::ttf_parser::OutlineBuilder for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.close();
+        self.start = (x * self.k, y * self.k);
+        self.at = self.start;
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.to(x * self.k, y * self.k);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (p0, k) = (self.at, self.k);
+        let (p1, p2) = ((x1 * k, y1 * k), (x * k, y * k));
+        let bend = (p0.0 - 2.0 * p1.0 + p2.0).hypot(p0.1 - 2.0 * p1.1 + p2.1);
+        let n = ((bend * 2.0).sqrt().ceil() as usize).clamp(1, 32);
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            self.to(u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0, u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1);
+        }
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (p0, k) = (self.at, self.k);
+        let (p1, p2, p3) = ((x1 * k, y1 * k), (x2 * k, y2 * k), (x * k, y * k));
+        let bend = (p0.0 - 2.0 * p1.0 + p2.0).hypot(p0.1 - 2.0 * p1.1 + p2.1).max((p1.0 - 2.0 * p2.0 + p3.0).hypot(p1.1 - 2.0 * p2.1 + p3.1));
+        let n = ((bend * 6.0).sqrt().ceil() as usize).clamp(1, 48);
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            self.to(a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1);
+        }
+    }
+    fn close(&mut self) {
+        if self.at != self.start {
+            self.to(self.start.0, self.start.1);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -92,8 +372,26 @@ pub fn bidi_class(text: &str) -> BidiClass {
 
 /// Scripts whose glyphs depend on context (joining, reordering, marks):
 /// these go through the full OpenType shaper.
+/// Characters shown as colour pictures by default (Emoji_Presentation),
+/// and the regional indicators and skin tones that combine with them.
+fn is_emoji(c: char) -> bool {
+    let u = c as u32;
+    matches!(u, 0x1F300..=0x1F320 | 0x1F32D..=0x1F335 | 0x1F337..=0x1F37C | 0x1F37E..=0x1F393 | 0x1F3A0..=0x1F3CA | 0x1F3CF..=0x1F3D3
+        | 0x1F3E0..=0x1F3F0 | 0x1F3F4 | 0x1F3F8..=0x1F43E | 0x1F440 | 0x1F442..=0x1F4FC | 0x1F4FF..=0x1F53D | 0x1F54B..=0x1F54E
+        | 0x1F550..=0x1F567 | 0x1F57A | 0x1F595 | 0x1F596 | 0x1F5A4 | 0x1F5FB..=0x1F64F | 0x1F680..=0x1F6C5 | 0x1F6CC
+        | 0x1F6D0..=0x1F6D2 | 0x1F6D5..=0x1F6D7 | 0x1F6DC..=0x1F6DF | 0x1F6EB | 0x1F6EC | 0x1F6F4..=0x1F6FC | 0x1F7E0..=0x1F7EB
+        | 0x1F7F0 | 0x1F90C..=0x1F93A | 0x1F93C..=0x1F945 | 0x1F947..=0x1F9FF | 0x1FA70..=0x1FAFF | 0x1F1E6..=0x1F1FF
+        | 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x231A | 0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD | 0x25FE
+        | 0x2614 | 0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA | 0x26AB | 0x26BD | 0x26BE | 0x26C4 | 0x26C5
+        | 0x26CE | 0x26D4 | 0x26EA | 0x26F2 | 0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A | 0x270B | 0x2728 | 0x274C
+        | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B | 0x2B1C | 0x2B50 | 0x2B55)
+}
+
 fn needs_shaping(c: char) -> bool {
     let u = c as u32;
+    if is_emoji(c) || u == 0xFE0F {
+        return true;
+    }
     (0x300..=0x36F).contains(&u)
         || (0x590..=0x8FF).contains(&u)
         || (0x900..=0xDFF).contains(&u)
@@ -180,15 +478,71 @@ pub fn decode_web_font(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+impl Registry {
+    fn add(&mut self, face: Face, key: (PathBuf, FaceStyle)) -> Option<FaceId> {
+        if self.faces.len() >= FaceId::MAX as usize {
+            return None;
+        }
+        let id = self.faces.len() as FaceId;
+        self.faces.push(Arc::new(face));
+        self.by_key.insert(key, id);
+        Some(id)
+    }
+}
+
+/// A face of a downloaded font for `style`. Variable fonts move along
+/// their axes; what they cannot do, and static fonts, is synthesized.
+fn web_face_of(data: &Arc<Vec<u8>>, path: &PathBuf, style: FaceStyle, real_bold: bool) -> Option<Face> {
+    let parsed = rustybuzz::ttf_parser::Face::parse(data, 0).ok()?;
+    let ligatures = parsed.tables().gsub.is_some_and(|g| g.features.into_iter().any(|f| matches!(&f.tag.to_bytes(), b"liga" | b"rlig" | b"clig" | b"calt" | b"ccmp")));
+    let axes: Vec<(rustybuzz::ttf_parser::Tag, f32, f32)> = parsed.variation_axes().into_iter().map(|a| (a.tag, a.min_value, a.max_value)).collect();
+    if axes.is_empty() {
+        let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
+        let font = fontdue::Font::from_bytes(&data[..], settings).ok()?;
+        return Some(Face { glyphs: Glyphs::Static(font), path: path.clone(), synthetic_bold: style.bold, synthetic_italic: style.italic, ligatures });
+    }
+    let given = variations(style.vars);
+    let mut vars = Vec::new();
+    let (mut bold, mut italic) = (style.bold && !real_bold, style.italic);
+    for (tag, lo, hi) in axes {
+        let tag = tag.to_bytes();
+        let v = match &tag {
+            b"wght" => {
+                bold = false;
+                Some(style.wanted_weight() as f32)
+            }
+            b"slnt" if style.italic => {
+                italic = false;
+                Some(-14.0)
+            }
+            b"ital" if style.italic => {
+                italic = false;
+                Some(1.0)
+            }
+            _ => None,
+        };
+        let v = given.iter().find(|g| g.0 == tag).map(|g| g.1).or(v);
+        vars.extend(v.map(|v| (tag, v.clamp(lo, hi))));
+    }
+    Some(Face { glyphs: Glyphs::Raw { data: data.clone(), vars, color: false }, path: path.clone(), synthetic_bold: bold, synthetic_italic: italic, ligatures })
+}
+
 /// One `@font-face` the page has loaded, for [`FontContext::set_web_fonts`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebFont {
     /// Lower-case family name.
     pub family: String,
-    pub weight: u16,
+    /// Weight range (variable fonts), or one weight twice.
+    pub weight: (u16, u16),
     pub italic: bool,
+    /// `unicode-range` (empty: everything).
+    pub ranges: Arc<[(u32, u32)]>,
     /// The loaded face (registered with [`FontContext::load_web_font`]).
     pub face: FaceId,
+}
+
+pub fn in_ranges(r: &[(u32, u32)], c: char) -> bool {
+    r.is_empty() || r.iter().any(|&(lo, hi)| (lo..=hi).contains(&(c as u32)))
 }
 
 /// Scanned font files, shared by all contexts (scanning is slow).
@@ -205,6 +559,9 @@ fn font_files() -> Arc<Vec<FontFile>> {
         })
         .clone()
 }
+
+/// Glyphs (index, x, y) and the total advance.
+type ShapedWord = (Vec<(u16, f32, f32)>, f32);
 
 pub struct FontContext {
     files: Arc<Vec<FontFile>>,
@@ -223,6 +580,12 @@ pub struct FontContext {
     blobs: HashMap<FaceId, Option<Arc<Vec<u8>>>>,
     /// Web fonts of the page being laid out.
     web: Vec<WebFont>,
+    /// Faces to ask before the general fallbacks, by the face a style
+    /// resolved to: the other `unicode-range` parts of its family.
+    parts: HashMap<FaceId, Vec<(Arc<[(u32, u32)]>, FaceId)>>,
+    /// Words shaped with ligatures, in ems.
+    words: HashMap<FaceId, HashMap<Box<str>, ShapedWord>>,
+    emoji: Option<Option<FaceId>>,
 }
 
 /// The system's preferred family for sans-serif (0), serif (1) and
@@ -283,7 +646,7 @@ fn classify_suffix(rest: &str) -> Option<(FaceStyle, u8)> {
         "semibolditalic" | "mediumitalic" => (true, true, 2),
         _ => return None,
     };
-    Some((FaceStyle { bold, italic }, rank))
+    Some((FaceStyle::new(bold, italic), rank))
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -354,6 +717,9 @@ impl FontContext {
             char_cache: HashMap::new(),
             blobs: HashMap::new(),
             web: Vec::new(),
+            parts: HashMap::new(),
+            words: HashMap::new(),
+            emoji: None,
         }
     }
 
@@ -363,19 +729,14 @@ impl FontContext {
         let path = PathBuf::from(format!("web:{key}"));
         let id = {
             let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            let plain = FaceStyle { bold: false, italic: false };
+            let plain = FaceStyle::new(false, false);
             match reg.by_key.get(&(path.clone(), plain)) {
                 Some(&id) => id,
                 None => {
-                    if reg.faces.len() >= FaceId::MAX as usize {
-                        return None;
-                    }
-                    let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
-                    let font = fontdue::Font::from_bytes(data.as_slice(), settings).ok()?;
-                    let id = reg.faces.len() as FaceId;
-                    reg.faces.push(Arc::new(Face { font, path: path.clone(), synthetic_bold: false, synthetic_italic: false }));
-                    reg.by_key.insert((path.clone(), plain), id);
-                    reg.web_data.insert(path, Arc::new(data));
+                    let data = Arc::new(data);
+                    let face = web_face_of(&data, &path, FaceStyle::new(false, false), false)?;
+                    let id = reg.add(face, (path.clone(), plain))?;
+                    reg.web_data.insert(path, data);
                     id
                 }
             }
@@ -384,21 +745,23 @@ impl FontContext {
         Some(id)
     }
 
-    /// A web font face with synthetic bold/italic added.
-    fn web_variant(&mut self, base: FaceId, synthetic: FaceStyle) -> Option<FaceId> {
+    /// A web font face at another weight, slant or axis values: the font's
+    /// own variation if it has one, else synthetic bold and italics.
+    fn web_variant(&mut self, base: FaceId, style: FaceStyle, real_bold: bool) -> Option<FaceId> {
         let path = self.face(base).path.clone();
+        let variable = matches!(self.face(base).glyphs, Glyphs::Raw { .. });
+        let key = if variable { style } else { FaceStyle::new(style.bold && !real_bold, style.italic) };
+        if !variable && !key.bold && !key.italic {
+            return Some(base);
+        }
         let id = {
             let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&id) = reg.by_key.get(&(path.clone(), synthetic)) {
+            if let Some(&id) = reg.by_key.get(&(path.clone(), key)) {
                 id
             } else {
                 let data = reg.web_data.get(&path)?.clone();
-                let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
-                let font = fontdue::Font::from_bytes(data.as_slice(), settings).ok()?;
-                let id = reg.faces.len() as FaceId;
-                reg.faces.push(Arc::new(Face { font, path: path.clone(), synthetic_bold: synthetic.bold, synthetic_italic: synthetic.italic }));
-                reg.by_key.insert((path, synthetic), id);
-                id
+                let face = web_face_of(&data, &path, key, real_bold)?;
+                reg.add(face, (path, key))?
             }
         };
         self.sync();
@@ -411,25 +774,37 @@ impl FontContext {
         if self.web != fonts {
             self.web = fonts.to_vec();
             self.resolved.clear();
+            self.parts.clear();
+            self.char_cache.clear();
         }
     }
 
     /// The best web face of `family` for `style` (CSS font matching,
-    /// simplified to weight distance and italic).
+    /// simplified to weight distance and italic). Other parts of the same
+    /// family (by `unicode-range`) are remembered for [`Self::glyph_for`].
     fn web_face(&mut self, family: &str, style: FaceStyle) -> Option<FaceId> {
-        let want = if style.bold { 700 } else { 400 };
-        let best = self
-            .web
-            .iter()
-            .filter(|w| w.family == family)
-            .min_by_key(|w| ((w.italic != style.italic) as u32) * 10_000 + (w.weight as i32 - want).unsigned_abs())?
-            .clone();
-        // Missing bold or italic is synthesized, as browsers do.
-        let synth = FaceStyle { bold: style.bold && best.weight < 600, italic: style.italic && !best.italic };
-        if synth.bold || synth.italic {
-            return self.web_variant(best.face, synth).or(Some(best.face));
+        let want = style.wanted_weight();
+        let dist = |w: &WebFont| {
+            let off = want.clamp(w.weight.0 as i32, w.weight.1 as i32) - want;
+            ((w.italic != style.italic) as i32) * 10_000 + off.abs() * 2 + (off > 0) as i32
+        };
+        let best = self.web.iter().filter(|w| w.family == family).map(|w| dist(w)).min()?;
+        let faces: Vec<WebFont> = self.web.iter().filter(|w| w.family == family && dist(w) == best).cloned().collect();
+        let mut out: Vec<(Arc<[(u32, u32)]>, FaceId)> = Vec::new();
+        for w in faces {
+            // Missing bold or italic is synthesized, as browsers do.
+            let wanted = FaceStyle { bold: style.bold, italic: style.italic && !w.italic, ..style };
+            let id = self.web_variant(w.face, wanted, w.weight.1 >= 600).unwrap_or(w.face);
+            out.push((w.ranges, id));
         }
-        Some(best.face)
+        // The part with basic Latin gives the metrics.
+        let main = out.iter().position(|(r, _)| in_ranges(r, 'a')).unwrap_or(0);
+        out.swap(0, main);
+        let id = out[0].1;
+        if out.len() > 1 || !out[0].0.is_empty() {
+            self.parts.insert(id, out);
+        }
+        Some(id)
     }
 
     pub fn face(&self, id: FaceId) -> &Face {
@@ -454,16 +829,16 @@ impl FontContext {
             match reg.by_key.get(&(path.clone(), synthetic)) {
                 Some(&id) => id,
                 None => {
-                    if reg.faces.len() >= FaceId::MAX as usize {
-                        return None;
-                    }
-                    let data = std::fs::read(path).ok()?;
-                    let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
-                    let font = fontdue::Font::from_bytes(data, settings).ok()?;
-                    let id = reg.faces.len() as FaceId;
-                    reg.faces.push(Arc::new(Face { font, path: path.clone(), synthetic_bold: synthetic.bold, synthetic_italic: synthetic.italic }));
-                    reg.by_key.insert((path.clone(), synthetic), id);
-                    id
+                    let mapped = std::fs::read(path).ok()?;
+                    let color = rustybuzz::ttf_parser::Face::parse(&mapped, 0).is_ok_and(|f| f.tables().cbdt.is_some() || f.tables().sbix.is_some());
+                    let glyphs = if color {
+                        Glyphs::Raw { data: Arc::new(mapped), vars: Vec::new(), color: true }
+                    } else {
+                        let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
+                        Glyphs::Static(fontdue::Font::from_bytes(&mapped[..], settings).ok()?)
+                    };
+                    let face = Face { glyphs, path: path.clone(), synthetic_bold: synthetic.bold, synthetic_italic: synthetic.italic, ligatures: false };
+                    reg.add(face, (path.clone(), synthetic))?
                 }
             }
         };
@@ -509,10 +884,7 @@ impl FontContext {
             }
         }
         let result = best.and_then(|(_, path, found)| {
-            let synthetic = FaceStyle {
-                bold: style.bold && !found.bold,
-                italic: style.italic && !found.italic,
-            };
+            let synthetic = FaceStyle::new(style.bold && !found.bold, style.italic && !found.italic);
             self.load(&path, synthetic)
         });
         self.resolved.insert(key, result);
@@ -565,20 +937,20 @@ impl FontContext {
                 _ => vec![fam.as_str()],
             };
             for f in list {
-                if let Some(id) = self.find_family(f, style) {
+                if let Some(id) = self.find_family(f, style.basic()) {
                     return id;
                 }
             }
         }
         for f in SERIF.iter().chain(SANS).chain(FALLBACK) {
-            if let Some(id) = self.find_family(f, style) {
+            if let Some(id) = self.find_family(f, style.basic()) {
                 return id;
             }
         }
         // Last resort: any font at all.
         let paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
         for p in paths {
-            if let Some(id) = self.load(&p, FaceStyle { bold: false, italic: false }) {
+            if let Some(id) = self.load(&p, FaceStyle::new(false, false)) {
                 return id;
             }
         }
@@ -595,9 +967,24 @@ impl FontContext {
         if let Some(r) = self.fallbacks[i] {
             return r;
         }
-        let r = self.find_family(FALLBACK[i], FaceStyle { bold: false, italic: false });
+        let r = self.find_family(FALLBACK[i], FaceStyle::new(false, false));
         self.fallbacks[i] = Some(r);
         r
+    }
+
+    /// `c` in the system's colour emoji font.
+    fn emoji_glyph(&mut self, c: char) -> Option<(FaceId, u16)> {
+        let face = match self.emoji {
+            Some(f) => f,
+            None => {
+                let f = ["Noto Color Emoji", "NotoColorEmoji-Regular", "NotoColorEmojiLegacy", "Apple Color Emoji"].iter().find_map(|n| self.find_family(n, FaceStyle::new(false, false)));
+                let f = f.filter(|f| self.face(*f).is_color());
+                self.emoji = Some(f);
+                f
+            }
+        }?;
+        let g = self.face(face).glyph_index(c);
+        (g != 0).then_some((face, g))
     }
 
     /// Pick a face that has a glyph for `c`, starting with `face`.
@@ -608,7 +995,23 @@ impl FontContext {
             }
             return (face, 0);
         }
-        let gid = self.face(face).font.lookup_glyph_index(c);
+        if is_emoji(c) {
+            if let Some(r) = self.emoji_glyph(c) {
+                self.char_cache.insert((face, c), Some(r));
+                return r;
+            }
+        }
+        let part = self.parts.get(&face).and_then(|p| {
+            p.iter().filter(|(r, _)| in_ranges(r, c)).find_map(|(_, f)| {
+                let g = self.face(*f).glyph_index(c);
+                (g != 0).then_some((*f, g))
+            })
+        });
+        if part.is_some() {
+            self.char_cache.insert((face, c), part);
+            return part.unwrap();
+        }
+        let gid = self.face(face).glyph_index(c);
         let res = if gid != 0 || c.is_whitespace() || c.is_control() {
             Some((face, gid))
         } else {
@@ -616,8 +1019,8 @@ impl FontContext {
             // Script-specific fonts first: generic fallbacks often have
             // partial coverage (e.g. isolated Arabic forms only).
             for name in script_fonts(c) {
-                if let Some(fb) = self.find_family(name, FaceStyle { bold: false, italic: false }) {
-                    let g = self.face(fb).font.lookup_glyph_index(c);
+                if let Some(fb) = self.find_family(name, FaceStyle::new(false, false)) {
+                    let g = self.face(fb).glyph_index(c);
                     if g != 0 {
                         found = Some((fb, g));
                         break;
@@ -627,14 +1030,14 @@ impl FontContext {
             if found.is_none() {
                 for i in 0..FALLBACK.len() {
                     let Some(fb) = self.fallback_face(i) else { continue };
-                    let g = self.face(fb).font.lookup_glyph_index(c);
+                    let g = self.face(fb).glyph_index(c);
                     if g != 0 {
                         found = Some((fb, g));
                         break;
                     }
                 }
             }
-            found
+            found.or_else(|| self.emoji_glyph(c))
         };
         self.char_cache.insert((face, c), res);
         res.unwrap_or((face, 0))
@@ -646,7 +1049,7 @@ impl FontContext {
             return a;
         }
         let f = self.face(face);
-        let mut a = f.font.metrics_indexed(gid, size).advance_width;
+        let mut a = f.advance(gid, size);
         if f.synthetic_bold {
             a += (size / 24.0).max(0.5);
         }
@@ -671,10 +1074,7 @@ impl FontContext {
     }
 
     pub fn line_metrics(&self, face: FaceId, size: f32) -> LineMetrics {
-        match self.face(face).font.horizontal_line_metrics(size) {
-            Some(m) => LineMetrics { ascent: m.ascent, descent: -m.descent, line_gap: m.line_gap },
-            None => LineMetrics { ascent: size * 0.8, descent: size * 0.2, line_gap: 0.0 },
-        }
+        self.face(face).line_metrics(size).unwrap_or(LineMetrics { ascent: size * 0.8, descent: size * 0.2, line_gap: 0.0 })
     }
 
     fn blob(&mut self, face: FaceId) -> Option<Arc<Vec<u8>>> {
@@ -694,9 +1094,25 @@ impl FontContext {
         // Split into runs that use one face; marks and joiners stay with
         // their base character's face.
         let mut runs: Vec<(FaceId, String)> = Vec::new();
-        for c in text.chars() {
+        let mut chars = text.chars().peekable();
+        let mut joined = false;
+        while let Some(c) = chars.next() {
             let c = if c == '\u{a0}' { ' ' } else { c };
-            let attach = matches!(c as u32, 0x300..=0x36F | 0x200C | 0x200D) || (needs_shaping(c) && !c.is_alphabetic() && !c.is_numeric());
+            // U+FE0F asks for the colour form of the character before it.
+            if chars.peek() == Some(&'\u{fe0f}') {
+                if let Some((f, _)) = self.emoji_glyph(c) {
+                    match runs.last_mut() {
+                        Some((rf, s)) if *rf == f => s.push(c),
+                        _ => runs.push((f, c.to_string())),
+                    }
+                    joined = false;
+                    continue;
+                }
+            }
+            // Joiners and what they join, variation selectors, skin tones.
+            let sequence = joined || matches!(c as u32, 0xFE0E | 0xFE0F | 0x1F3FB..=0x1F3FF | 0x20E3);
+            joined = c == '\u{200d}';
+            let attach = sequence || matches!(c as u32, 0x300..=0x36F | 0x200C | 0x200D) || (needs_shaping(c) && !c.is_alphabetic() && !c.is_numeric());
             let f = match runs.last() {
                 Some((f, _)) if attach => *f,
                 _ => self.glyph_for(face, c).0,
@@ -713,7 +1129,12 @@ impl FontContext {
         let mut x = 0.0;
         for (f, run) in runs {
             let Some(blob) = self.blob(f) else { continue };
-            let Some(hb) = rustybuzz::Face::from_slice(&blob, 0) else { continue };
+            let Some(mut hb) = rustybuzz::Face::from_slice(&blob, 0) else { continue };
+            if let Glyphs::Raw { vars, .. } = &self.face(f).glyphs {
+                for (tag, v) in vars {
+                    hb.set_variation(rustybuzz::ttf_parser::Tag::from_bytes(tag), *v);
+                }
+            }
             let upem = hb.units_per_em().max(1) as f32;
             let k = size / upem;
             let mut buf = rustybuzz::UnicodeBuffer::new();
@@ -735,10 +1156,39 @@ impl FontContext {
         x
     }
 
+    /// Words in web fonts with substitutions, such as icon fonts where the
+    /// name of an icon turns into its glyph. Results are cached: pages
+    /// repeat words, and layout measures them again and again.
+    fn shape_ligatures(&mut self, face: FaceId, size: f32, text: &str, out: &mut Vec<ShapedGlyph>) -> f32 {
+        const EM: f32 = 1000.0;
+        if self.words.get(&face).and_then(|w| w.get(text)).is_none() {
+            let mut g = Vec::new();
+            let a = self.shape_complex(face, EM, text, &mut g);
+            // Characters from other faces: fall back to the plain path's
+            // result, which `shape_complex` has just produced.
+            if g.iter().any(|g| g.face != face) {
+                let k = size / EM;
+                out.extend(g.iter().map(|g| ShapedGlyph { x: g.x * k, y: g.y * k, ..*g }));
+                return a * k;
+            }
+            let words = self.words.entry(face).or_default();
+            if words.len() > 20_000 {
+                words.clear();
+            }
+            words.insert(text.into(), (g.iter().map(|g| (g.gid, g.x / EM, g.y / EM)).collect(), a / EM));
+        }
+        let (glyphs, a) = &self.words[&face][text];
+        out.extend(glyphs.iter().map(|&(gid, x, y)| ShapedGlyph { face, gid, x: x * size, y: y * size }));
+        a * size
+    }
+
     /// Shape `text` into positioned glyphs and return the total advance.
     pub fn shape(&mut self, face: FaceId, size: f32, text: &str, out: &mut Vec<ShapedGlyph>) -> f32 {
         if text.chars().any(needs_shaping) {
             return self.shape_complex(face, size, text, out);
+        }
+        if self.face(face).ligatures && text.is_ascii() && text.len() > 1 {
+            return self.shape_ligatures(face, size, text, out);
         }
         let mut x = 0.0;
         let mut prev: Option<(FaceId, u16)> = None;
@@ -766,8 +1216,10 @@ impl FontContext {
             return k * size;
         }
         let em = self.gpos_pair_kern(f, a, b).unwrap_or_else(|| {
-            let fnt = &self.face(f).font;
-            fnt.horizontal_kern_indexed(a, b, 1000.0).map_or(0.0, |k| k / 1000.0)
+            match &self.face(f).glyphs {
+                Glyphs::Static(fnt) => fnt.horizontal_kern_indexed(a, b, 1000.0).map_or(0.0, |k| k / 1000.0),
+                Glyphs::Raw { .. } => 0.0,
+            }
         });
         self.kern_cache.insert((f, a, b), em);
         em * size
@@ -835,6 +1287,9 @@ impl FontContext {
             let mut tmp = Vec::new();
             return self.shape_complex(face, size, text, &mut tmp);
         }
+        if self.face(face).ligatures && text.is_ascii() && text.len() > 1 {
+            return self.shape_ligatures(face, size, text, &mut Vec::new());
+        }
         let mut x = 0.0;
         let mut prev: Option<(FaceId, u16)> = None;
         for c in text.chars() {
@@ -862,6 +1317,7 @@ impl FontContext {
         if self.kern_cache.len() > 200_000 {
             self.kern_cache.clear();
         }
+        self.words.clear();
         if self.char_cache.len() > 100_000 {
             self.char_cache.clear();
         }
@@ -887,7 +1343,7 @@ mod tests {
     #[test]
     fn resolves_some_font() {
         let mut fc = FontContext::new();
-        let f = fc.resolve(&["sans-serif".into()], FaceStyle { bold: false, italic: false });
+        let f = fc.resolve(&["sans-serif".into()], FaceStyle::new(false, false));
         let w = fc.measure(f, 16.0, "Hello");
         assert!(w > 20.0 && w < 80.0, "width {w}");
     }

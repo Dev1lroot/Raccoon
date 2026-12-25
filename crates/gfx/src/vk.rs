@@ -352,7 +352,7 @@ impl VkRenderer {
             .binding(0)
             .stride(std::mem::size_of::<Instance>() as u32)
             .input_rate(vk::VertexInputRate::INSTANCE)];
-        let attrs: Vec<vk::VertexInputAttributeDescription> = (0..7)
+        let attrs: Vec<vk::VertexInputAttributeDescription> = (0..crate::ATTRS)
             .map(|i| vk::VertexInputAttributeDescription::default().location(i).binding(0).format(vk::Format::R32G32B32A32_SFLOAT).offset(i * 16))
             .collect();
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()

@@ -478,7 +478,7 @@ impl Doc {
         let textarea = self.page.doc.tag_name(n) == Some("textarea");
         let Some((content, lines)) = self.page.control_lines(n) else { return value.chars().count() };
         let Some(st) = self.page.computed_style(n).cloned() else { return 0 };
-        let face = self.fonts.resolve(&st.font_family, raccoon_engine::font::FaceStyle { bold: st.bold(), italic: st.font_italic });
+        let face = self.fonts.resolve(&st.font_family, raccoon_engine::font::FaceStyle::of(&st));
         let py = y + self.scroll_y;
         let parts: Vec<&str> = if textarea { shown.split('\n').collect() } else { vec![shown.as_str()] };
         let li = if textarea { lines.iter().position(|(r, _)| py < r.bottom()).unwrap_or(lines.len().saturating_sub(1)).min(parts.len().saturating_sub(1)) } else { 0 };

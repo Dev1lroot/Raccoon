@@ -8,22 +8,55 @@ use crate::layout::*;
 use crate::style::*;
 use crate::values::Color;
 
+/// Corner radii everywhere: a positive value is a circle's radius, a
+/// negative one packs an ellipse (see [`pack_radius`]).
+pub type Radii = [f32; 4];
+
+/// The shape of a gradient, relative to the top left of its rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradShape {
+    /// Direction in degrees (0 = up, clockwise).
+    Linear(f32),
+    /// Centre and radii at stop position 1.
+    Radial { cx: f32, cy: f32, rx: f32, ry: f32 },
+    /// Centre and start angle in degrees.
+    Conic { cx: f32, cy: f32, from: f32 },
+}
+
+/// A gradient that fills text (`background-clip: text`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradFill {
+    pub rect: Rect,
+    pub shape: GradShape,
+    pub stops: Arc<[(Color, f32)]>,
+}
+
 #[derive(Debug, Clone)]
 pub enum DisplayItem {
     /// A filled (optionally rounded) rectangle. `blur` softens the edge (shadows).
-    Rect { rect: Rect, color: Color, radii: [f32; 4], blur: f32 },
-    /// An outer box-shadow: a blurred rounded rect with `hole` (the element's
-    /// border box) cut out.
-    Shadow { rect: Rect, color: Color, radii: [f32; 4], blur: f32, hole: Rect },
+    Rect { rect: Rect, color: Color, radii: Radii, blur: f32 },
+    /// A box-shadow. Outer: a blurred rounded rect with `hole` (the
+    /// element's border box) cut out. Inset: `rect` (the padding box)
+    /// except the blurred `hole`.
+    Shadow { rect: Rect, color: Color, radii: Radii, blur: f32, hole: Rect, hole_radii: Radii, inset: bool },
     /// A uniform rounded border ring.
-    Ring { rect: Rect, color: Color, radii: [f32; 4], width: f32 },
-    Glyphs { x: f32, y: f32, size: f32, color: Color, glyphs: Arc<[ShapedGlyph]>, synthetic_bold: bool, synthetic_italic: bool },
-    Image { rect: Rect, url: Arc<str>, radii: [f32; 4] },
+    Ring { rect: Rect, color: Color, radii: Radii, width: f32 },
+    /// `blur` is for text shadows. `fill` replaces the colour.
+    Glyphs { x: f32, y: f32, size: f32, color: Color, glyphs: Arc<[ShapedGlyph]>, synthetic_bold: bool, synthetic_italic: bool, blur: f32, fill: Option<Arc<GradFill>> },
+    /// The URL may carry effects (see [`fx_url`]).
+    Image { rect: Rect, url: Arc<str>, radii: Radii, opacity: f32 },
     /// `color` shaped by the alpha of image `url` (CSS mask-image icons).
     MaskImage { rect: Rect, url: Arc<str>, color: Color },
-    Gradient { rect: Rect, angle_deg: f32, stops: Arc<[(Color, f32)]>, radii: [f32; 4] },
+    Gradient { rect: Rect, shape: GradShape, stops: Arc<[(Color, f32)]>, radii: Radii, blur: f32 },
     PushClip(Rect),
+    /// Clip to a rounded box, or with `ring` > 0 to its border of that width.
+    PushRoundClip { rect: Rect, radii: Radii, ring: f32 },
+    /// Ends either kind of clip.
     PopClip,
+    /// Items until `PopMask` are multiplied by the alpha of image `url`
+    /// drawn at `rect` (an image, or `raccoon-svg:` + SVG source).
+    PushMask { rect: Rect, url: Arc<str> },
+    PopMask,
     /// Items until `EndFixed` do not scroll.
     BeginFixed,
     EndFixed,
@@ -31,9 +64,82 @@ pub enum DisplayItem {
     /// page scroll (position: sticky against the viewport).
     BeginSticky(crate::layout::Sticky),
     EndSticky,
-    /// Items until `PopRotate` are turned `deg` clockwise about (cx, cy).
-    PushRotate { deg: f32, cx: f32, cy: f32 },
-    PopRotate,
+    /// Items until `PopTransform` go through the matrix (a b c d e f).
+    PushTransform([f32; 6]),
+    PopTransform,
+}
+
+/// Prefix of images described by their SVG source.
+pub const SVG_SCHEME: &str = "raccoon-svg:";
+/// Prefix of images with filters applied: `raccoon-fx:BLUR,M1,..,M12|URL`
+/// (BLUR relative to the natural size's width; the matrix may be missing).
+pub const FX_SCHEME: &str = "raccoon-fx:";
+
+/// The key of image `url` blurred by `blur` (a fraction of its width) and
+/// passed through a colour matrix.
+pub fn fx_url(url: &str, blur: f32, matrix: Option<&[f32; 12]>) -> Arc<str> {
+    let mut o = format!("{FX_SCHEME}{blur:.5}");
+    for v in matrix.into_iter().flatten() {
+        o.push_str(&format!(",{v:.4}"));
+    }
+    o.push('|');
+    o.push_str(url);
+    o.into()
+}
+
+/// The parts of an [`fx_url`].
+pub fn parse_fx_url(url: &str) -> Option<(f32, Option<[f32; 12]>, &str)> {
+    let (head, inner) = url.strip_prefix(FX_SCHEME)?.split_once('|')?;
+    let v: Vec<f32> = head.split(',').filter_map(|x| x.parse().ok()).collect();
+    let m = v.get(1..13).and_then(|m| <[f32; 12]>::try_from(m).ok());
+    Some((*v.first()?, m, inner))
+}
+
+/// One number for a corner's two radii, as the shaders expect: the radius
+/// if they are equal, else -(4 rx * 4096 + 4 ry).
+pub fn pack_radius(rx: f32, ry: f32) -> f32 {
+    if rx <= 0.0 || ry <= 0.0 {
+        return 0.0;
+    }
+    if (rx - ry).abs() < 0.25 {
+        return (rx + ry) / 2.0;
+    }
+    let q = |v: f32| (v * 4.0).round().clamp(1.0, 4095.0);
+    -(q(rx) * 4096.0 + q(ry))
+}
+
+pub fn unpack_radius(r: f32) -> (f32, f32) {
+    if r >= 0.0 {
+        return (r, r);
+    }
+    let k = (-r / 4096.0).floor();
+    (k / 4.0, (-r - k * 4096.0) / 4.0)
+}
+
+fn paint_radius(r: f32) -> f32 {
+    let (x, y) = unpack_radius(r);
+    x.max(y)
+}
+
+/// Multiply (possibly packed) radii.
+pub fn scale_radii(r: Radii, k: f32) -> Radii {
+    r.map(|r| {
+        if r >= 0.0 {
+            return r * k;
+        }
+        let (x, y) = unpack_radius(r);
+        pack_radius(x * k, y * k)
+    })
+}
+
+/// Radii of a box grown (or shrunk, d < 0) by `d` on every side.
+fn grow_radii(r: Radii, d: [f32; 4]) -> Radii {
+    // d: top, right, bottom, left.
+    let side = [(d[3], d[0]), (d[1], d[0]), (d[1], d[2]), (d[3], d[2])];
+    std::array::from_fn(|i| {
+        let (x, y) = unpack_radius(r[i]);
+        if x <= 0.0 || y <= 0.0 { 0.0 } else { pack_radius(x + side[i].0, y + side[i].1) }
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -55,6 +161,58 @@ struct Painter<'a> {
     /// The element whose background is painted as the canvas (root, or
     /// body): it does not paint it again on its own box.
     canvas_src: Option<crate::dom::NodeId>,
+    /// Backgrounds of the enclosing `background-clip: text` element, which
+    /// fill its text: bottom layer first.
+    text_layers: Vec<TextLayer>,
+}
+
+#[derive(Clone)]
+enum TextLayer {
+    Color(Color),
+    Grad(Arc<GradFill>),
+}
+
+/// An overflow clip: the padding box and its corner radii.
+#[derive(Clone, Copy)]
+struct Clip {
+    rect: Rect,
+    radii: Radii,
+}
+
+impl Clip {
+    fn item(&self) -> DisplayItem {
+        if self.radii.iter().all(|r| *r == 0.0) {
+            DisplayItem::PushClip(self.rect)
+        } else {
+            DisplayItem::PushRoundClip { rect: self.rect, radii: self.radii, ring: 0.0 }
+        }
+    }
+}
+
+/// The boxes backgrounds are placed in.
+struct BgArea {
+    border: Rect,
+    padding: Rect,
+    content: Rect,
+    radii: Radii,
+}
+
+impl BgArea {
+    fn of(b: &LayoutBox) -> BgArea {
+        let bb = b.border_box();
+        BgArea { border: bb, padding: b.padding_box(), content: b.content, radii: radii_of(b, &bb) }
+    }
+    fn pick(&self, which: BgBox) -> Rect {
+        match which {
+            BgBox::Border | BgBox::Text => self.border,
+            BgBox::Padding => self.padding,
+            BgBox::Content => self.content,
+        }
+    }
+    fn radii_for(&self, r: &Rect) -> Radii {
+        let bb = &self.border;
+        grow_radii(self.radii, [bb.y - r.y, r.right() - bb.right(), r.bottom() - bb.bottom(), bb.x - r.x])
+    }
 }
 
 struct Deferred<'a> {
@@ -62,7 +220,7 @@ struct Deferred<'a> {
     order: usize,
     b: &'a LayoutBox,
     opacity: f32,
-    clips: Vec<Rect>,
+    clips: Vec<Clip>,
     /// For a positioned box that does not form a stacking context
     /// (`z-index: auto`): its own content, already painted. Its positioned
     /// descendants were added to the enclosing context's list instead.
@@ -73,10 +231,43 @@ type DisplayList_ = Vec<DisplayItem>;
 
 /// Whether a box forms its own stacking context (CSS 2.1 §9.9.1 plus the
 /// common modern triggers): positioned with a z-index, fixed or sticky,
-/// or translucent.
+/// translucent, transformed, filtered, clipped or masked.
 fn forms_stacking_context(b: &LayoutBox) -> bool {
     let s = &b.style;
-    (s.is_positioned() && s.z_index.is_some()) || matches!(s.position, Position::Fixed | Position::Sticky) || s.opacity < 1.0 || b.fixed || s.rotation() != 0.0 || s.scale().is_some()
+    (s.is_positioned() && s.z_index.is_some())
+        || matches!(s.position, Position::Fixed | Position::Sticky)
+        || s.opacity < 1.0
+        || b.fixed
+        || s.translate.is_some()
+        || matrix_of(b).is_some()
+        || s.clip_path.is_some()
+        || s.filter.is_some()
+        || s.masked
+        || s.isolate
+}
+
+/// Whether a box is painted in its stacking context's z-order pass
+/// instead of in the normal flow.
+fn paints_deferred(b: &LayoutBox) -> bool {
+    b.style.is_positioned() || forms_stacking_context(b)
+}
+
+/// The transform of a box without its translation (which layout applied),
+/// as a matrix in page coordinates.
+fn matrix_of(b: &LayoutBox) -> Option<[f32; 6]> {
+    let s = &b.style;
+    let (deg, scale, skew) = (s.rotation(), s.scale(), s.transform_skew);
+    if deg == 0.0 && scale.is_none() && skew == (0.0, 0.0) {
+        return None;
+    }
+    let (sn, cs) = deg.to_radians().sin_cos();
+    let (sx, sy) = scale.unwrap_or((1.0, 1.0));
+    let (kx, ky) = (skew.0.to_radians().tan(), skew.1.to_radians().tan());
+    // rotate * skew * scale
+    let m = [(cs - sn * ky) * sx, (sn + cs * ky) * sx, (cs * kx - sn) * sy, (sn * kx + cs) * sy];
+    let bb = b.border_box();
+    let (ox, oy) = (bb.x + s.transform_origin.0.resolve(bb.w), bb.y + s.transform_origin.1.resolve(bb.h));
+    Some([m[0], m[1], m[2], m[3], ox - m[0] * ox - m[2] * oy, oy - m[1] * ox - m[3] * oy])
 }
 
 /// Length of the gradient line of a `angle`-degree linear gradient over
@@ -89,8 +280,8 @@ fn gradient_length(angle_deg: f32, w: f32, h: f32) -> f32 {
 /// Colour stops as fractions of the gradient line (CSS Images §3.5.3):
 /// missing positions are spread evenly between known ones, the first and
 /// last default to 0% and 100%, and no stop is before an earlier one.
-/// Repeating gradients are unrolled over 0..1.
-fn resolve_stops(stops: &[(Color, Option<crate::values::Len>)], len: f32, repeating: bool) -> Vec<(Color, f32)> {
+/// Repeating gradients are unrolled over 0..`end`.
+fn resolve_stops(stops: &[(Color, Option<crate::values::Len>)], len: f32, repeating: bool, end: f32) -> Vec<(Color, f32)> {
     let n = stops.len();
     if n == 0 {
         return Vec::new();
@@ -137,7 +328,7 @@ fn resolve_stops(stops: &[(Color, Option<crate::values::Len>)], len: f32, repeat
         return vec![(c, 0.0), (c, 1.0)];
     }
     // Too many repeats to draw: the average colour.
-    let copies = (1.0 / period).ceil() as i32 + 2;
+    let copies = (end / period).ceil() as i32 + 2;
     if copies > 128 {
         let k = out.len() as u32;
         let sum = out.iter().fold([0u32; 4], |a, (c, _)| [a[0] + c.r as u32, a[1] + c.g as u32, a[2] + c.b as u32, a[3] + c.a as u32]);
@@ -155,130 +346,206 @@ fn resolve_stops(stops: &[(Color, Option<crate::values::Len>)], len: f32, repeat
     rep
 }
 
-/// Gradients interpolate in premultiplied colour: a transparent stop has
-/// no colour of its own, so it takes its neighbours' (split in two when
-/// they differ). Without this, fading to `transparent` (transparent
-/// black) darkens the middle.
-fn premultiplied_stops(stops: Vec<(Color, f32)>) -> Vec<(Color, f32)> {
-    if !stops.iter().any(|(c, _)| c.a == 0) {
-        return stops;
-    }
-    let opaque = |i: usize, dir: isize| -> Option<Color> {
-        let mut j = i as isize + dir;
-        while j >= 0 && (j as usize) < stops.len() {
-            if stops[j as usize].0.a != 0 {
-                return Some(stops[j as usize].0);
-            }
-            j += dir;
+/// A gradient over a w x h box: its shape and stops.
+fn resolve_gradient(kind: &GradientKind, stops: &[(Color, Option<crate::values::Len>)], repeating: bool, w: f32, h: f32) -> (GradShape, Vec<(Color, f32)>) {
+    match *kind {
+        GradientKind::Linear { angle_deg, corner } => {
+            // `to <corner>`: the 50% line runs through the other corners.
+            let angle = corner.map_or(angle_deg, |(dx, dy)| (dx * h).atan2(-dy * w).to_degrees());
+            (GradShape::Linear(angle), resolve_stops(stops, gradient_length(angle, w, h), repeating, 1.0))
         }
-        None
+        GradientKind::Conic { from_deg, pos } => {
+            let shape = GradShape::Conic { cx: pos.0.resolve(w), cy: pos.1.resolve(h), from: from_deg };
+            (shape, resolve_stops(stops, 1.0, repeating, 1.0))
+        }
+        GradientKind::Radial { circle, size, pos } => {
+            let (cx, cy) = (pos.0.resolve(w), pos.1.resolve(h));
+            let (l, r, t, b) = (cx.abs(), (w - cx).abs(), cy.abs(), (h - cy).abs());
+            let near = (l.min(r), t.min(b));
+            let far = (l.max(r), t.max(b));
+            let (rx, ry) = match (size, circle) {
+                (RadialSize::Explicit(x, y), false) => (x.resolve(w), y.resolve(h)),
+                (RadialSize::Explicit(x, _), true) => (x.resolve(w), x.resolve(w)),
+                (RadialSize::ClosestSide, false) => near,
+                (RadialSize::ClosestSide, true) => (near.0.min(near.1), near.0.min(near.1)),
+                (RadialSize::FarthestSide, false) => far,
+                (RadialSize::FarthestSide, true) => (far.0.max(far.1), far.0.max(far.1)),
+                // The ellipse through the corner with the sides' ratio.
+                (RadialSize::ClosestCorner, false) => (near.0 * std::f32::consts::SQRT_2, near.1 * std::f32::consts::SQRT_2),
+                (RadialSize::FarthestCorner, false) => (far.0 * std::f32::consts::SQRT_2, far.1 * std::f32::consts::SQRT_2),
+                (RadialSize::ClosestCorner, true) => (near.0.hypot(near.1), near.0.hypot(near.1)),
+                (RadialSize::FarthestCorner, true) => (far.0.hypot(far.1), far.0.hypot(far.1)),
+            };
+            let (rx, ry) = (rx.max(0.01), ry.max(0.01));
+            // Positions are scaled so that 1 is the box's farthest corner:
+            // the renderer treats stops past 1.5 as endless.
+            let end = (far.0 / rx).hypot(far.1 / ry).max(1.0);
+            let st = resolve_stops(stops, rx, repeating, end).into_iter().map(|(c, p)| (c, p / end)).collect();
+            (GradShape::Radial { cx, cy, rx: rx * end, ry: ry * end }, st)
+        }
+    }
+}
+
+/// Corner radii of a border box: percentages of its sides, reduced
+/// together when neighbours overlap (CSS Backgrounds §5.5).
+fn style_radii(s: &ComputedStyle, rect: &Rect) -> Radii {
+    let mut r: [(f32, f32); 4] = std::array::from_fn(|i| {
+        let (x, y) = (s.border_radius[i].resolve(rect.w).max(0.0), s.border_radius_y[i].resolve(rect.h).max(0.0));
+        if x <= 0.0 || y <= 0.0 { (0.0, 0.0) } else { (x, y) }
+    });
+    let mut f = 1.0f32;
+    for (sum, len) in [(r[0].0 + r[1].0, rect.w), (r[3].0 + r[2].0, rect.w), (r[0].1 + r[3].1, rect.h), (r[1].1 + r[2].1, rect.h)] {
+        if sum > len {
+            f = f.min(len.max(0.0) / sum);
+        }
+    }
+    for v in &mut r {
+        *v = (v.0 * f, v.1 * f);
+    }
+    r.map(|(x, y)| pack_radius(x, y))
+}
+
+fn radii_of(b: &LayoutBox, rect: &Rect) -> Radii {
+    style_radii(&b.style, rect)
+}
+
+/// SVG source (as an image URL) of a w x h mask with `body` in white.
+fn svg_mask(w: f32, h: f32, body: &str) -> Arc<str> {
+    format!("{SVG_SCHEME}<svg xmlns='http://www.w3.org/2000/svg' width='{w:.2}' height='{h:.2}'>{body}</svg>").into()
+}
+
+/// A gradient mask as SVG (conic gradients cannot be expressed).
+fn svg_gradient_mask(shape: GradShape, stops: &[(Color, f32)], w: f32, h: f32) -> Option<Arc<str>> {
+    let mut st = String::new();
+    for (c, p) in stops {
+        st.push_str(&format!("<stop offset='{p:.4}' stop-color='#fff' stop-opacity='{:.4}'/>", c.a as f32 / 255.0));
+    }
+    let def = match shape {
+        GradShape::Linear(deg) => {
+            let (sn, cs) = deg.to_radians().sin_cos();
+            let l = gradient_length(deg, w, h) / 2.0;
+            let (cx, cy) = (w / 2.0, h / 2.0);
+            format!("<linearGradient id='g' gradientUnits='userSpaceOnUse' x1='{:.3}' y1='{:.3}' x2='{:.3}' y2='{:.3}'>{st}</linearGradient>", cx - sn * l, cy + cs * l, cx + sn * l, cy - cs * l)
+        }
+        GradShape::Radial { cx, cy, rx, ry } => {
+            format!("<radialGradient id='g' gradientUnits='userSpaceOnUse' cx='0' cy='0' r='1' gradientTransform='matrix({rx:.3} 0 0 {ry:.3} {cx:.3} {cy:.3})'>{st}</radialGradient>")
+        }
+        GradShape::Conic { .. } => return None,
     };
-    let mut out = Vec::with_capacity(stops.len() + 2);
-    for (i, &(c, p)) in stops.iter().enumerate() {
-        if c.a != 0 {
-            out.push((c, p));
-            continue;
-        }
-        let clear = |n: Color| Color::rgba(n.r, n.g, n.b, 0);
-        match (opaque(i, -1), opaque(i, 1)) {
-            (Some(l), Some(r)) if (l.r, l.g, l.b) != (r.r, r.g, r.b) => {
-                out.push((clear(l), p));
-                out.push((clear(r), p));
-            }
-            (Some(n), _) | (None, Some(n)) => out.push((clear(n), p)),
-            (None, None) => out.push((c, p)),
-        }
-    }
-    out
+    Some(svg_mask(w, h, &format!("{def}<rect width='{w:.2}' height='{h:.2}' fill='url(#g)'/>")))
 }
 
-/// `transform: scale()` (and the scale property): factors and origin.
-fn scale_of(b: &LayoutBox) -> Option<(f32, f32, f32, f32)> {
-    let (sx, sy) = b.style.scale()?;
-    let bb = b.border_box();
-    let (ox, oy) = b.style.transform_origin;
-    Some((sx, sy, bb.x + ox.resolve(bb.w), bb.y + oy.resolve(bb.h)))
+fn matrix_color(c: Color, m: &[f32; 12]) -> Color {
+    let v = [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0];
+    let f = |i: usize| ((m[i] * v[0] + m[i + 1] * v[1] + m[i + 2] * v[2] + m[i + 3]) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color::rgba(f(0), f(4), f(8), c.a)
 }
 
-/// Scale display items painted for a transformed subtree about (ox, oy).
-fn scale_items(items: &mut Vec<DisplayItem>, start: usize, (sx, sy, ox, oy): (f32, f32, f32, f32)) {
-    if sx.abs() < 1e-4 || sy.abs() < 1e-4 {
-        // scale(0): nothing visible; keep the push/pop items balanced.
-        let mut kept = Vec::new();
-        for it in items.drain(start..) {
-            if matches!(it, DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::BeginSticky(_) | DisplayItem::EndSticky | DisplayItem::PushRotate { .. } | DisplayItem::PopRotate) {
-                kept.push(it);
+/// Apply CSS filters to the painted items of a subtree. Blurs are applied
+/// to each item by itself, which is exact for a single shape.
+fn apply_filters(items: &mut Vec<DisplayItem>, start: usize, filters: &[Filter]) {
+    for f in filters {
+        match f {
+            Filter::Blur(r) if *r > 0.0 => {
+                for it in &mut items[start..] {
+                    match it {
+                        // An edge blur of 2 sigma, as in box-shadow.
+                        DisplayItem::Rect { blur, .. } | DisplayItem::Gradient { blur, .. } | DisplayItem::Shadow { blur, .. } | DisplayItem::Glyphs { blur, .. } => *blur += r * 2.0,
+                        DisplayItem::Image { rect, url, .. } | DisplayItem::MaskImage { rect, url, .. } => *url = fx_url(url, r / rect.w.max(1.0), None),
+                        _ => {}
+                    }
+                }
             }
-        }
-        items.extend(kept);
-        return;
-    }
-    let (ax, ay) = (sx.abs(), sy.abs());
-    let k = (ax * ay).sqrt();
-    let rect = |r: &mut Rect| {
-        let (x0, x1) = (ox + (r.x - ox) * sx, ox + (r.x + r.w - ox) * sx);
-        let (y0, y1) = (oy + (r.y - oy) * sy, oy + (r.y + r.h - oy) * sy);
-        *r = Rect { x: x0.min(x1), y: y0.min(y1), w: (x1 - x0).abs(), h: (y1 - y0).abs() };
-    };
-    for it in &mut items[start..] {
-        match it {
-            DisplayItem::Rect { rect: r, radii, blur, .. } => {
-                rect(r);
-                *radii = radii.map(|v| v * k);
-                *blur *= k;
+            Filter::Blur(_) => {}
+            Filter::Opacity(o) => {
+                for it in &mut items[start..] {
+                    map_colors(it, &|c| c.with_alpha_mul(*o));
+                    if let DisplayItem::Image { opacity, .. } = it {
+                        *opacity *= o;
+                    }
+                }
             }
-            DisplayItem::Shadow { rect: r, radii, blur, hole, .. } => {
-                rect(r);
-                rect(hole);
-                *radii = radii.map(|v| v * k);
-                *blur *= k;
+            Filter::Matrix(m) => {
+                for it in &mut items[start..] {
+                    map_colors(it, &|c| matrix_color(c, m));
+                    if let DisplayItem::Image { url, .. } = it {
+                        *url = fx_url(url, 0.0, Some(m));
+                    }
+                }
             }
-            DisplayItem::Ring { rect: r, radii, width, .. } => {
-                rect(r);
-                *radii = radii.map(|v| v * k);
-                *width *= k;
+            Filter::DropShadow(color, dx, dy, blur) => {
+                let a = |c: Color| color.with_alpha_mul(c.a as f32 / 255.0);
+                let mut sh: Vec<DisplayItem> = Vec::with_capacity(items.len() - start + 2);
+                sh.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, *dx, *dy]));
+                for it in &items[start..] {
+                    let mut it = it.clone();
+                    map_colors(&mut it, &a);
+                    match &mut it {
+                        DisplayItem::Rect { blur: b, .. } | DisplayItem::Gradient { blur: b, .. } | DisplayItem::Shadow { blur: b, .. } | DisplayItem::Glyphs { blur: b, .. } => *b += blur,
+                        DisplayItem::Image { rect, url, opacity, .. } => {
+                            let url = if *blur > 0.0 { fx_url(url, blur / 2.0 / rect.w.max(1.0), None) } else { url.clone() };
+                            it = DisplayItem::MaskImage { rect: *rect, url, color: color.with_alpha_mul(*opacity) };
+                        }
+                        DisplayItem::MaskImage { rect, url, .. } if *blur > 0.0 => *url = fx_url(url, blur / 2.0 / rect.w.max(1.0), None),
+                        _ => {}
+                    }
+                    sh.push(it);
+                }
+                sh.push(DisplayItem::PopTransform);
+                items.splice(start..start, sh);
             }
-            DisplayItem::Image { rect: r, radii, .. } | DisplayItem::Gradient { rect: r, radii, .. } => {
-                rect(r);
-                *radii = radii.map(|v| v * k);
-            }
-            DisplayItem::MaskImage { rect: r, .. } => rect(r),
-            DisplayItem::PushClip(r) => rect(r),
-            DisplayItem::Glyphs { x, y, size, glyphs, .. } => {
-                // Text keeps its shape: scaled by the vertical factor.
-                *x = ox + (*x - ox) * sx;
-                *y = oy + (*y - oy) * sy;
-                *size *= ay;
-                *glyphs = glyphs.iter().map(|g| ShapedGlyph { x: g.x * sx, y: g.y * sy, ..*g }).collect();
-            }
-            DisplayItem::PushRotate { cx, cy, .. } => {
-                *cx = ox + (*cx - ox) * sx;
-                *cy = oy + (*cy - oy) * sy;
-            }
-            DisplayItem::PopClip | DisplayItem::BeginFixed | DisplayItem::EndFixed | DisplayItem::BeginSticky(_) | DisplayItem::EndSticky | DisplayItem::PopRotate => {}
         }
     }
 }
 
-/// `transform: rotate()` about the transform origin, if any.
-fn rotation_of(b: &LayoutBox) -> Option<DisplayItem> {
-    let deg = b.style.rotation();
-    if deg == 0.0 {
-        return None;
+fn map_colors(it: &mut DisplayItem, f: &dyn Fn(Color) -> Color) {
+    match it {
+        DisplayItem::Rect { color, .. } | DisplayItem::Shadow { color, .. } | DisplayItem::Ring { color, .. } | DisplayItem::MaskImage { color, .. } => *color = f(*color),
+        DisplayItem::Glyphs { color, fill, .. } => {
+            *color = f(*color);
+            if let Some(g) = fill {
+                *g = Arc::new(GradFill { stops: g.stops.iter().map(|(c, p)| (f(*c), *p)).collect(), ..(**g).clone() });
+            }
+        }
+        DisplayItem::Gradient { stops, .. } => *stops = stops.iter().map(|(c, p)| (f(*c), *p)).collect(),
+        _ => {}
     }
-    let bb = b.border_box();
-    let (ox, oy) = b.style.transform_origin;
-    Some(DisplayItem::PushRotate { deg, cx: bb.x + ox.resolve(bb.w), cy: bb.y + oy.resolve(bb.h) })
 }
 
-fn radii_of(b: &LayoutBox, rect: &Rect) -> [f32; 4] {
+/// The size of a background (or mask) image with natural size `nat`.
+fn sized(size: BackgroundSize, (iw, ih): (f32, f32), o: &Rect) -> (f32, f32) {
+    match size {
+        BackgroundSize::Auto => (iw, ih),
+        BackgroundSize::Cover => {
+            let k = (o.w / iw).max(o.h / ih);
+            (iw * k, ih * k)
+        }
+        BackgroundSize::Contain => {
+            let k = (o.w / iw).min(o.h / ih);
+            (iw * k, ih * k)
+        }
+        BackgroundSize::Explicit(w, h) => match (w.map(|l| l.resolve(o.w)), h.map(|l| l.resolve(o.h))) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w * ih / iw),
+            (None, Some(h)) => (h * iw / ih, h),
+            (None, None) => (iw, ih),
+        },
+    }
+}
+
+/// Gradients have no natural size: they fill the box unless sized.
+fn gradient_tile(size: BackgroundSize, o: &Rect) -> (f32, f32) {
+    match size {
+        BackgroundSize::Explicit(w, h) => (w.map_or(o.w, |l| l.resolve(o.w)), h.map_or(o.h, |l| l.resolve(o.h))),
+        _ => (o.w, o.h),
+    }
+}
+
+/// An icon drawn as a plain colour through a mask image: painted directly,
+/// with no mask around the subtree.
+fn mask_is_icon(b: &LayoutBox) -> bool {
     let s = &b.style;
-    let base = rect.w.min(rect.h);
-    let mut r = [0.0; 4];
-    for i in 0..4 {
-        r[i] = s.border_radius[i].resolve(base).max(0.0).min(base / 2.0);
-    }
-    r
+    s.masked && s.mask_image.is_some() && !s.mask_ring && b.children.is_empty() && b.lines.is_empty() && !s.has_background_image() && matches!(b.kind, BoxKind::Block) && s.border_width.iter().all(|w| *w == 0.0)
 }
 
 impl<'a> Painter<'a> {
@@ -287,90 +554,30 @@ impl<'a> Painter<'a> {
         if s.visibility_hidden {
             return;
         }
+        let mut area = BgArea::of(b);
         if b.node.is_some() && b.node == self.canvas_src {
-            let bb = b.border_box();
-            self.paint_border(b, &bb, radii_of(b, &bb), opacity);
+            self.paint_border(b, &area.border, area.radii, opacity);
             return;
         }
-        if s.masked {
-            // A gradient mask over a plain colour is a gradient of that
-            // colour's alpha; over anything else it is not applied.
-            if let Some(BackgroundImage::LinearGradient { angle_deg, stops, repeating }) = &s.mask_gradient {
-                let has_image = s.background_layers().next().is_some();
-                if !has_image && s.box_shadow.is_none() {
-                    let base = s.background_color.with_alpha_mul(opacity);
-                    if !base.is_transparent() {
-                        let bb = b.border_box();
-                        let stops: Arc<[(Color, f32)]> = resolve_stops(stops, gradient_length(*angle_deg, bb.w, bb.h), *repeating)
-                            .into_iter()
-                            .map(|(c, p)| (base.with_alpha_mul(c.a as f32 / 255.0), p))
-                            .collect::<Vec<_>>()
-                            .into();
-                        self.out.push(DisplayItem::Gradient { rect: bb, angle_deg: *angle_deg, stops, radii: radii_of(b, &bb) });
-                    }
-                    self.paint_border(b, &b.border_box(), radii_of(b, &b.border_box()), opacity);
-                    return;
-                }
-                // Unsupported combination: paint normally.
-            } else {
-                // The background colour, cut out by the mask image.
-                if let Some(url) = &s.mask_image {
-                    let color = s.background_color.with_alpha_mul(opacity);
-                    if !color.is_transparent() {
-                        self.paint_mask(b, url, color);
-                    }
-                }
-                return;
-            }
-        }
-        let mut bb = b.border_box();
         if let Some(Widget::Fieldset { line_y, .. }) = &b.widget {
-            bb = Rect::new(bb.x, *line_y, bb.w, (bb.bottom() - line_y).max(0.0));
+            let bb = &mut area.border;
+            *bb = Rect::new(bb.x, *line_y, bb.w, (bb.bottom() - line_y).max(0.0));
         }
+        let bb = area.border;
         if bb.w <= 0.0 && bb.h <= 0.0 {
             return;
         }
-        let radii = radii_of(b, &bb);
-        if let Some((col, dx, dy, blur)) = s.box_shadow {
-            if !col.is_transparent() {
-                self.out.push(DisplayItem::Shadow {
-                    rect: Rect::new(bb.x + dx, bb.y + dy, bb.w, bb.h),
-                    color: col.with_alpha_mul(opacity),
-                    radii,
-                    blur: blur.max(0.0),
-                    hole: bb,
-                });
-            }
-        }
-        if !s.background_color.is_transparent() {
-            self.out.push(DisplayItem::Rect { rect: bb, color: s.background_color.with_alpha_mul(opacity), radii, blur: 0.0 });
-        }
-        for layer in s.background_layers() {
-            match layer.image {
-                BackgroundImage::Url(u) => self.paint_bg_image(b, u, &layer, &bb, radii),
-                BackgroundImage::LinearGradient { angle_deg, stops, repeating } => {
-                    if stops.iter().all(|(c, _)| c.a == 0) {
-                        continue;
-                    }
-                    let angle = *angle_deg;
-                    let pb = b.padding_box();
-                    let prep = |w: f32, h: f32| -> Arc<[(Color, f32)]> {
-                        let resolved = resolve_stops(stops, gradient_length(angle, w, h), *repeating).into_iter().map(|(c, p)| (c.with_alpha_mul(opacity), p)).collect();
-                        premultiplied_stops(resolved).into()
-                    };
-                    match layer.size {
-                        BackgroundSize::Explicit(w, h) => {
-                            // A sized gradient behaves like an image with that natural size.
-                            let (tw, th) = (w.map_or(pb.w, |l| l.resolve(pb.w)), h.map_or(pb.h, |l| l.resolve(pb.h)));
-                            let stops = prep(tw, th);
-                            self.tile(b, &layer, &bb, tw, th, &mut |r| DisplayItem::Gradient { rect: r, angle_deg: angle, stops: stops.clone(), radii: [0.0; 4] });
-                        }
-                        _ => self.out.push(DisplayItem::Gradient { rect: bb, angle_deg: angle, stops: prep(bb.w, bb.h), radii }),
-                    }
+        let radii = area.radii;
+        if mask_is_icon(b) {
+            if let Some(url) = &s.mask_image {
+                let color = s.background_color.with_alpha_mul(opacity);
+                if !color.is_transparent() {
+                    self.paint_mask(b, url, color);
                 }
-                BackgroundImage::None => {}
             }
+            return;
         }
+        self.paint_box_layers(s, &area, opacity);
         if let Some(Widget::Fieldset { line_y, gap, .. }) = &b.widget {
             // The border runs through the legend's middle, with a gap.
             let r = Rect::new(bb.x, *line_y, bb.w, bb.bottom() - line_y);
@@ -396,36 +603,170 @@ impl<'a> Painter<'a> {
         self.paint_border(b, &bb, radii, opacity);
     }
 
-    fn paint_bg_image(&mut self, b: &LayoutBox, url: &str, layer: &BgLayer, bb: &Rect, radii: [f32; 4]) {
-        let Some((iw, ih)) = self.images.image_size(url) else { return };
-        if iw <= 0.0 || ih <= 0.0 {
-            return;
+    /// Shadows, background colour and background images of a box.
+    fn paint_box_layers(&mut self, s: &ComputedStyle, area: &BgArea, opacity: f32) {
+        let (bb, radii) = (area.border, area.radii);
+        for sh in s.box_shadow.iter().rev().filter(|sh| !sh.inset) {
+            let r = Rect::new(bb.x + sh.x - sh.spread, bb.y + sh.y - sh.spread, bb.w + 2.0 * sh.spread, bb.h + 2.0 * sh.spread);
+            if r.w <= 0.0 || r.h <= 0.0 {
+                continue;
+            }
+            self.out.push(DisplayItem::Shadow {
+                rect: r,
+                color: sh.color.with_alpha_mul(opacity),
+                radii: grow_radii(radii, [sh.spread; 4]),
+                blur: sh.blur,
+                hole: bb,
+                hole_radii: radii,
+                inset: false,
+            });
         }
-        let pb = b.padding_box();
-        let (tw, th) = match layer.size {
-            BackgroundSize::Auto => (iw, ih),
-            BackgroundSize::Cover => {
-                let k = (pb.w / iw).max(pb.h / ih);
-                (iw * k, ih * k)
+        let last = s.background_clip.last().copied().unwrap_or(BgBox::Border);
+        if !s.background_color.is_transparent() && last != BgBox::Text {
+            let r = area.pick(last);
+            self.out.push(DisplayItem::Rect { rect: r, color: s.background_color.with_alpha_mul(opacity), radii: area.radii_for(&r), blur: 0.0 });
+        }
+        for layer in s.background_layers() {
+            if layer.clip == BgBox::Text {
+                continue;
             }
-            BackgroundSize::Contain => {
-                let k = (pb.w / iw).min(pb.h / ih);
-                (iw * k, ih * k)
-            }
-            BackgroundSize::Explicit(w, h) => {
-                let w = w.map(|l| l.resolve(pb.w));
-                let h = h.map(|l| l.resolve(pb.h));
-                match (w, h) {
-                    (Some(w), Some(h)) => (w, h),
-                    (Some(w), None) => (w, w * ih / iw),
-                    (None, Some(h)) => (h * iw / ih, h),
-                    (None, None) => (iw, ih),
+            let origin = area.pick(layer.origin);
+            match layer.image {
+                BackgroundImage::Url(u) => {
+                    let Some(nat) = self.images.image_size(u).filter(|(w, h)| *w > 0.0 && *h > 0.0) else { continue };
+                    let (tw, th) = sized(layer.size, nat, &origin);
+                    let url: Arc<str> = Arc::from(u.as_str());
+                    self.tile(&layer, area, tw, th, &mut |rect, radii| DisplayItem::Image { rect, url: url.clone(), radii, opacity });
                 }
+                BackgroundImage::Gradient { kind, stops, repeating } => {
+                    if stops.iter().all(|(c, _)| c.a == 0) {
+                        continue;
+                    }
+                    let (tw, th) = gradient_tile(layer.size, &origin);
+                    let (shape, stops) = resolve_gradient(kind, stops, *repeating, tw, th);
+                    let stops: Arc<[(Color, f32)]> = stops.into_iter().map(|(c, p)| (c.with_alpha_mul(opacity), p)).collect();
+                    self.tile(&layer, area, tw, th, &mut |rect, radii| DisplayItem::Gradient { rect, shape, stops: stops.clone(), radii, blur: 0.0 });
+                }
+                BackgroundImage::None => {}
             }
-        };
-        let url: Arc<str> = Arc::from(url);
-        let single = layer.repeat == BackgroundRepeat::NoRepeat;
-        self.tile(b, layer, bb, tw, th, &mut |r| DisplayItem::Image { rect: r, url: url.clone(), radii: if single { radii } else { [0.0; 4] } });
+        }
+        let pb = area.padding;
+        for sh in s.box_shadow.iter().rev().filter(|sh| sh.inset) {
+            let hole = Rect::new(pb.x + sh.x + sh.spread, pb.y + sh.y + sh.spread, (pb.w - 2.0 * sh.spread).max(0.0), (pb.h - 2.0 * sh.spread).max(0.0));
+            let inner = area.radii_for(&pb);
+            self.out.push(DisplayItem::Shadow {
+                rect: pb,
+                color: sh.color.with_alpha_mul(opacity),
+                radii: inner,
+                blur: sh.blur,
+                hole,
+                hole_radii: grow_radii(inner, [-sh.spread; 4]),
+                inset: true,
+            });
+        }
+    }
+
+    /// What fills the text of a `background-clip: text` element (bottom
+    /// layer first); empty for other elements.
+    fn text_layers_of(&self, s: &ComputedStyle, area: &BgArea, opacity: f32) -> Vec<TextLayer> {
+        let mut out = Vec::new();
+        if !s.background_clip.contains(&BgBox::Text) {
+            return out;
+        }
+        if s.background_clip.last() == Some(&BgBox::Text) && !s.background_color.is_transparent() {
+            out.push(TextLayer::Color(s.background_color.with_alpha_mul(opacity)));
+        }
+        for layer in s.background_layers().filter(|l| l.clip == BgBox::Text) {
+            if let BackgroundImage::Gradient { kind, stops, repeating } = layer.image {
+                let o = area.pick(layer.origin);
+                let (tw, th) = gradient_tile(layer.size, &o);
+                if tw < 0.5 || th < 0.5 {
+                    continue;
+                }
+                let (shape, stops) = resolve_gradient(kind, stops, *repeating, tw, th);
+                let rect = Rect::new(o.x + layer.position.0.resolve(o.w - tw), o.y + layer.position.1.resolve(o.h - th), tw, th);
+                out.push(TextLayer::Grad(Arc::new(GradFill { rect, shape, stops: stops.into_iter().map(|(c, p)| (c.with_alpha_mul(opacity), p)).collect() })));
+            }
+        }
+        out
+    }
+
+    /// Start the clips and masks of a box's `clip-path` and `mask`.
+    /// Returns the items that end them.
+    fn begin_clips(&mut self, b: &LayoutBox) -> Vec<DisplayItem> {
+        let s = &b.style;
+        let bb = b.border_box();
+        let mut ends = Vec::new();
+        if let Some(cp) = s.clip_path.as_deref() {
+            let at = |p: &(crate::values::Len, crate::values::Len)| (p.0.resolve(bb.w), p.1.resolve(bb.h));
+            let oval = |(cx, cy): (f32, f32), rx: f32, ry: f32| {
+                let r = pack_radius(rx, ry);
+                DisplayItem::PushRoundClip { rect: Rect::new(bb.x + cx - rx, bb.y + cy - ry, rx * 2.0, ry * 2.0), radii: [r; 4], ring: 0.0 }
+            };
+            let near = |(cx, cy): (f32, f32)| (cx.min(bb.w - cx).max(0.0), cy.min(bb.h - cy).max(0.0));
+            let mask = |body: String| DisplayItem::PushMask { rect: bb, url: svg_mask(bb.w, bb.h, &body) };
+            let item = match cp {
+                ClipPath::Inset(i, r) => {
+                    let (t, rt, bt, l) = (i[0].resolve(bb.h), i[1].resolve(bb.w), i[2].resolve(bb.h), i[3].resolve(bb.w));
+                    let rect = Rect::new(bb.x + l, bb.y + t, (bb.w - l - rt).max(0.0), (bb.h - t - bt).max(0.0));
+                    let lim = rect.w.min(rect.h) / 2.0;
+                    Clip { rect, radii: r.map(|x| x.resolve(bb.w).clamp(0.0, lim)) }.item()
+                }
+                ClipPath::Circle(r, p) => {
+                    let c = at(p);
+                    let r = r.map_or(near(c).0.min(near(c).1), |r| r.resolve((bb.w * bb.w + bb.h * bb.h).sqrt() / std::f32::consts::SQRT_2));
+                    oval(c, r, r)
+                }
+                ClipPath::Ellipse(r, p) => {
+                    let c = at(p);
+                    let (rx, ry) = r.map_or(near(c), |r| (r.0.resolve(bb.w), r.1.resolve(bb.h)));
+                    oval(c, rx, ry)
+                }
+                ClipPath::Polygon(pts) => {
+                    let pts: Vec<String> = pts.iter().map(|p| at(p)).map(|(x, y)| format!("{x:.2},{y:.2}")).collect();
+                    mask(format!("<polygon fill='#fff' points='{}'/>", pts.join(" ")))
+                }
+                ClipPath::Path(d) => {
+                    // Only path data characters reach the SVG source.
+                    let d: String = d.chars().filter(|c| c.is_ascii_alphanumeric() || " ,.+-".contains(*c)).collect();
+                    mask(format!("<path fill='#fff' d='{d}'/>"))
+                }
+            };
+            ends.push(if matches!(item, DisplayItem::PushMask { .. }) { DisplayItem::PopMask } else { DisplayItem::PopClip });
+            self.out.push(item);
+        }
+        if s.mask_ring {
+            // Only the ring between the two mask boxes shows.
+            let area = BgArea::of(b);
+            let (outer, inner) = (area.pick(s.mask_clip[1]), area.pick(s.mask_clip[0]));
+            let (outer, inner) = if outer.w >= inner.w { (outer, inner) } else { (inner, outer) };
+            let ring = (outer.w - inner.w).max(outer.h - inner.h) / 2.0;
+            self.out.push(DisplayItem::PushRoundClip { rect: outer, radii: area.radii_for(&outer), ring });
+            ends.push(DisplayItem::PopClip);
+        } else if s.masked && !mask_is_icon(b) {
+            let mask = match (&s.mask_gradient, &s.mask_image) {
+                (Some(BackgroundImage::Gradient { kind, stops, repeating }), _) => {
+                    let (shape, stops) = resolve_gradient(kind, stops, *repeating, bb.w, bb.h);
+                    if stops.iter().all(|(c, _)| c.a == 255) { None } else { svg_gradient_mask(shape, &stops, bb.w, bb.h).map(|u| (bb, u)) }
+                }
+                (_, Some(url)) => self.images.image_size(url).filter(|(w, h)| *w > 0.0 && *h > 0.0).map(|nat| {
+                    let (tw, th) = sized(s.mask_size, nat, &bb);
+                    (Rect::new(bb.x + s.mask_position.0.resolve(bb.w - tw), bb.y + s.mask_position.1.resolve(bb.h - th), tw, th), Arc::from(url.as_str()))
+                }),
+                _ => None,
+            };
+            if mask.is_none() && s.mask_image.is_some() {
+                // Not loaded (yet): nothing shows.
+                self.out.push(DisplayItem::PushClip(Rect::new(bb.x, bb.y, 0.0, 0.0)));
+                ends.push(DisplayItem::PopClip);
+            }
+            if let Some((rect, url)) = mask.filter(|(r, _)| r.w >= 0.5 && r.h >= 0.5) {
+                self.out.push(DisplayItem::PushMask { rect, url });
+                ends.push(DisplayItem::PopMask);
+            }
+        }
+        ends.reverse();
+        ends
     }
 
     fn paint_mask(&mut self, b: &LayoutBox, url: &str, color: Color) {
@@ -436,27 +777,7 @@ impl<'a> Painter<'a> {
         let s = &b.style;
         let bb = b.border_box();
         // mask-origin defaults to border-box.
-        let (tw, th) = match s.mask_size {
-            BackgroundSize::Auto => (iw, ih),
-            BackgroundSize::Cover => {
-                let k = (bb.w / iw).max(bb.h / ih);
-                (iw * k, ih * k)
-            }
-            BackgroundSize::Contain => {
-                let k = (bb.w / iw).min(bb.h / ih);
-                (iw * k, ih * k)
-            }
-            BackgroundSize::Explicit(w, h) => {
-                let w = w.map(|l| l.resolve(bb.w));
-                let h = h.map(|l| l.resolve(bb.h));
-                match (w, h) {
-                    (Some(w), Some(h)) => (w, h),
-                    (Some(w), None) => (w, w * ih / iw),
-                    (None, Some(h)) => (h * iw / ih, h),
-                    (None, None) => (iw, ih),
-                }
-            }
-        };
+        let (tw, th) = sized(s.mask_size, (iw, ih), &bb);
         if tw < 0.5 || th < 0.5 {
             return;
         }
@@ -494,40 +815,44 @@ impl<'a> Painter<'a> {
     }
 
     /// Emit background tiles of size `tw`x`th` per background-position/repeat.
-    fn tile(&mut self, b: &LayoutBox, layer: &BgLayer, bb: &Rect, tw: f32, th: f32, make: &mut dyn FnMut(Rect) -> DisplayItem) {
+    fn tile(&mut self, layer: &BgLayer, area: &BgArea, tw: f32, th: f32, make: &mut dyn FnMut(Rect, Radii) -> DisplayItem) {
         if tw < 0.5 || th < 0.5 {
             return;
         }
-        let pb = b.padding_box();
-        let ox = pb.x + layer.position.0.resolve(pb.w - tw);
-        let oy = pb.y + layer.position.1.resolve(pb.h - th);
+        let o = area.pick(layer.origin);
+        let clip = area.pick(layer.clip);
+        if clip.w <= 0.0 || clip.h <= 0.0 {
+            return;
+        }
+        let radii = area.radii_for(&clip);
+        let ox = o.x + layer.position.0.resolve(o.w - tw);
+        let oy = o.y + layer.position.1.resolve(o.h - th);
         let (rx, ry) = match layer.repeat {
             BackgroundRepeat::Repeat => (true, true),
             BackgroundRepeat::RepeatX => (true, false),
             BackgroundRepeat::RepeatY => (false, true),
             BackgroundRepeat::NoRepeat => (false, false),
         };
-        self.out.push(DisplayItem::PushClip(*bb));
-        let x_start = if rx { ox - ((ox - pb.x) / tw).ceil() * tw } else { ox };
-        let y_start = if ry { oy - ((oy - pb.y) / th).ceil() * th } else { oy };
-        let x_end = if rx { pb.right() } else { ox + 0.1 };
-        let y_end = if ry { pb.bottom() } else { oy + 0.1 };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        if near(ox, clip.x) && near(oy, clip.y) && near(tw, clip.w) && near(th, clip.h) {
+            self.out.push(make(clip, radii));
+            return;
+        }
+        self.out.push(Clip { rect: clip, radii }.item());
+        // The first tile touching the clip box, and where to stop.
+        let range = |p: f32, lo: f32, hi: f32, t: f32, rep: bool| if rep { (p - ((p - lo) / t).ceil() * t, hi - 0.01) } else { (p, p + 0.1) };
+        let (x_start, x_end) = range(ox, clip.x, clip.right(), tw, rx);
+        let (y_start, y_end) = range(oy, clip.y, clip.bottom(), th, ry);
         let mut count = 0;
         let mut y = y_start;
         while y < y_end && count < 4000 {
             let mut x = x_start;
             while x < x_end && count < 4000 {
-                self.out.push(make(Rect::new(x, y, tw, th)));
+                self.out.push(make(Rect::new(x, y, tw, th), [0.0; 4]));
                 count += 1;
                 x += tw;
-                if !rx {
-                    break;
-                }
             }
             y += th;
-            if !ry {
-                break;
-            }
         }
         self.out.push(DisplayItem::PopClip);
     }
@@ -554,10 +879,51 @@ impl<'a> Painter<'a> {
         let uniform = w.iter().all(|x| (*x - w[0]).abs() < 0.01)
             && colors.iter().all(|c| *c == colors[0])
             && s.border_style.iter().all(|st| matches!(st, BorderStyle::Solid | BorderStyle::Double) || *st == s.border_style[0]);
-        if uniform && radii.iter().any(|r| *r > 0.0) {
+        // Translucent sides must not overlap at the corners.
+        let see_through = colors[0].a < 255 && s.border_style.iter().all(|st| *st == BorderStyle::Solid);
+        if uniform && see_through {
             if !colors[0].is_transparent() {
                 self.out.push(DisplayItem::Ring { rect: *bb, color: colors[0], radii, width: w[0] });
             }
+            return;
+        }
+        if uniform && radii.iter().any(|r| *r != 0.0) {
+            if !colors[0].is_transparent() {
+                self.out.push(DisplayItem::Ring { rect: *bb, color: colors[0], radii, width: w[0] });
+            }
+            return;
+        }
+        if radii.iter().any(|r| *r != 0.0) {
+            // Sides that differ: square ones, cut by the rounded shape.
+            let even = w.iter().all(|x| (*x - w[0]).abs() < 0.01);
+            let shown: Vec<usize> = (0..4).filter(|i| w[*i] > 0.0).collect();
+            if !even && shown.iter().all(|&i| colors[i] == colors[shown[0]] && s.border_style[i] == BorderStyle::Solid) {
+                // One colour, uneven widths: the area between the outer
+                // and the inner rounded shape.
+                if !colors[shown[0]].is_transparent() {
+                    self.out.push(DisplayItem::Shadow {
+                        rect: *bb,
+                        color: colors[shown[0]],
+                        radii,
+                        blur: 0.0,
+                        hole: Rect::new(bb.x + w[3], bb.y + w[0], (bb.w - w[1] - w[3]).max(0.0), (bb.h - w[0] - w[2]).max(0.0)),
+                        hole_radii: grow_radii(radii, w.map(|x| -x)),
+                        inset: true,
+                    });
+                }
+                return;
+            }
+            self.out.push(DisplayItem::PushRoundClip { rect: *bb, radii, ring: if even { w[0] } else { 0.0 } });
+            if even {
+                // Deep enough to fill the inner curve of the corners too.
+                let deep = radii.iter().map(|r| paint_radius(*r)).fold(w[0], f32::max).min(bb.w.min(bb.h) / 2.0);
+                for i in (0..4).filter(|i| !colors[*i].is_transparent()) {
+                    self.mitred_side(bb, [deep; 4], i, colors[i]);
+                }
+            } else {
+                self.paint_border(b, bb, [0.0; 4], opacity);
+            }
+            self.out.push(DisplayItem::PopClip);
             return;
         }
         let sides = [
@@ -685,7 +1051,7 @@ impl<'a> Painter<'a> {
             MarkerKind::Image(url) => {
                 if let Some((w, h)) = self.images.image_size(url) {
                     let rect = Rect::new(x_end - w, baseline - h, w, h);
-                    self.out.push(DisplayItem::Image { rect, url: Arc::from(url.as_str()), radii: [0.0; 4] });
+                    self.out.push(DisplayItem::Image { rect, url: Arc::from(url.as_str()), radii: [0.0; 4], opacity });
                 }
             }
             MarkerKind::Text(_) if m.glyphs.is_some() => {
@@ -698,6 +1064,8 @@ impl<'a> Painter<'a> {
                     glyphs,
                     synthetic_bold: false,
                     synthetic_italic: false,
+                    blur: 0.0,
+                    fill: None,
                 });
             }
             MarkerKind::Text(t) => {
@@ -705,11 +1073,11 @@ impl<'a> Painter<'a> {
                 let face = marker_face(b);
                 let mut glyphs = Vec::new();
                 let mut x = 0.0;
-                let f = &self.fonts.face(face).font;
+                let f = self.fonts.face(face);
                 for c in t.chars() {
-                    let gid = f.lookup_glyph_index(c);
+                    let gid = f.glyph_index(c);
                     glyphs.push(ShapedGlyph { face, gid, x, y: 0.0 });
-                    x += f.metrics_indexed(gid, fs).advance_width;
+                    x += f.advance(gid, fs);
                 }
                 let start = x_end - x;
                 self.out.push(DisplayItem::Glyphs {
@@ -720,6 +1088,8 @@ impl<'a> Painter<'a> {
                     glyphs: glyphs.into(),
                     synthetic_bold: false,
                     synthetic_italic: false,
+                    blur: 0.0,
+                    fill: None,
                 });
             }
         }
@@ -736,14 +1106,26 @@ impl<'a> Painter<'a> {
                     if s.visibility_hidden {
                         continue;
                     }
-                    if !s.background_color.is_transparent() {
-                        self.out.push(DisplayItem::Rect { rect: *rect, color: s.background_color.with_alpha_mul(opacity * s.opacity), radii: [s.border_radius[0].px; 4], blur: 0.0 });
-                    }
                     let bt = s.border_px(0);
                     let bbm = s.border_px(2);
                     let bl = if *first { s.border_px(3) } else { 0.0 };
                     let br = if *last { s.border_px(1) } else { 0.0 };
-                    let col = |i: usize| s.border_color[i].unwrap_or(s.color).with_alpha_mul(opacity);
+                    let op = opacity * s.opacity;
+                    let mut radii = style_radii(s, rect);
+                    if !first {
+                        (radii[0], radii[3]) = (0.0, 0.0);
+                    }
+                    if !last {
+                        (radii[1], radii[2]) = (0.0, 0.0);
+                    }
+                    let inner = Rect::new(rect.x + bl, rect.y + bt, (rect.w - bl - br).max(0.0), (rect.h - bt - bbm).max(0.0));
+                    self.paint_box_layers(s, &BgArea { border: *rect, padding: inner, content: inner, radii }, op);
+                    let col = |i: usize| s.border_color[i].unwrap_or(s.color).with_alpha_mul(op);
+                    let even = bt > 0.0 && [bbm, bl, br].iter().all(|w| (w - bt).abs() < 0.01) && (1..4).all(|i| col(i) == col(0));
+                    if even && radii.iter().any(|r| *r != 0.0) {
+                        self.out.push(DisplayItem::Ring { rect: *rect, color: col(0), radii, width: bt });
+                        continue;
+                    }
                     if bt > 0.0 {
                         self.out.push(DisplayItem::Rect { rect: Rect::new(rect.x, rect.y, rect.w, bt), color: col(0), radii: [0.0; 4], blur: 0.0 });
                     }
@@ -767,7 +1149,7 @@ impl<'a> Painter<'a> {
                     if s.visibility_hidden || glyphs.is_empty() {
                         continue;
                     }
-                    let mut color = s.color.with_alpha_mul(opacity);
+                    let mut color = s.text_fill.unwrap_or(s.color).with_alpha_mul(opacity);
                     if let Some(&(x0, x1, bg, fg)) = self.sel.get(&(f as *const Frag as usize)) {
                         let m = tsd.metrics;
                         let top = baseline - m.ascent;
@@ -776,19 +1158,45 @@ impl<'a> Painter<'a> {
                             color = fg.with_alpha_mul(opacity);
                         }
                     }
-                    if color.is_transparent() {
-                        continue;
-                    }
                     let face = self.fonts.face(tsd.face);
-                    self.out.push(DisplayItem::Glyphs {
-                        x: *x,
-                        y: *baseline,
+                    let (synthetic_bold, synthetic_italic) = (face.synthetic_bold, face.synthetic_italic);
+                    let glyphs: Arc<[ShapedGlyph]> = glyphs.as_slice().into();
+                    let run = |dx: f32, dy: f32, color: Color, blur: f32, fill: Option<Arc<GradFill>>| DisplayItem::Glyphs {
+                        x: *x + dx,
+                        y: *baseline + dy,
                         size: s.font_size,
                         color,
-                        glyphs: glyphs.as_slice().into(),
-                        synthetic_bold: face.synthetic_bold,
-                        synthetic_italic: face.synthetic_italic,
-                    });
+                        glyphs: glyphs.clone(),
+                        synthetic_bold,
+                        synthetic_italic,
+                        blur,
+                        fill,
+                    };
+                    for &(c, dx, dy, blur) in s.text_shadow.iter().flat_map(|v| v.iter()).rev() {
+                        if !c.is_transparent() {
+                            self.out.push(run(dx, dy, c.with_alpha_mul(opacity), blur, None));
+                        }
+                    }
+                    // background-clip: text, on this inline or an ancestor.
+                    let own = if s.background_clip.contains(&BgBox::Text) {
+                        line.frags[..fi].iter().rev().find_map(|g| match g {
+                            Frag::Span { rect, span, .. } if Arc::ptr_eq(&ifc.spans[*span as usize].style, s) => {
+                                Some(self.text_layers_of(s, &BgArea { border: *rect, padding: *rect, content: *rect, radii: [0.0; 4] }, opacity))
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    for l in own.as_ref().unwrap_or(&self.text_layers).clone() {
+                        self.out.push(match l {
+                            TextLayer::Color(c) => run(0.0, 0.0, c, 0.0, None),
+                            TextLayer::Grad(g) => run(0.0, 0.0, Color::BLACK, 0.0, Some(g)),
+                        });
+                    }
+                    if !color.is_transparent() {
+                        self.out.push(run(0.0, 0.0, color, 0.0, None));
+                    }
                     let d = s.text_decoration;
                     if d.underline || d.overline || d.line_through {
                         // Decorations run on across the space to the next
@@ -831,51 +1239,34 @@ impl<'a> Painter<'a> {
                 return;
             }
             let cr = b.content;
-            if self.images.image_size(u).is_some() {
-                let radii = radii_of(b, &b.border_box());
-                if b.style.object_fit_contain {
-                    if let Some((iw, ih)) = self.images.image_size(u).filter(|(w, h)| *w > 0.0 && *h > 0.0) {
-                        let k = (cr.w / iw).min(cr.h / ih);
-                        let (w, h) = (iw * k, ih * k);
-                        self.out.push(DisplayItem::Image { rect: Rect::new(cr.x + (cr.w - w) / 2.0, cr.y + (cr.h - h) / 2.0, w, h), url: Arc::from(u.as_str()), radii: [0.0; 4] });
-                        return;
+            if let Some((iw, ih)) = self.images.image_size(u) {
+                let area = BgArea::of(b);
+                let radii = area.radii_for(&cr);
+                let url: Arc<str> = Arc::from(u.as_str());
+                let (contain, cover) = (b.style.object_fit_contain, b.style.object_fit_cover);
+                if (contain || cover) && iw > 0.0 && ih > 0.0 {
+                    let (kx, ky) = (cr.w / iw, cr.h / ih);
+                    let k = if contain { kx.min(ky) } else { kx.max(ky) };
+                    let (w, h) = (iw * k, ih * k);
+                    let (px, py) = b.style.object_position;
+                    let r = Rect::new(cr.x + px.resolve(cr.w - w), cr.y + py.resolve(cr.h - h), w, h);
+                    let clip = cover || radii.iter().any(|r| *r != 0.0);
+                    if clip {
+                        self.out.push(Clip { rect: cr, radii }.item());
                     }
-                }
-                if b.style.object_fit_cover {
-                    if let Some((iw, ih)) = self.images.image_size(u) {
-                        let k = (cr.w / iw).max(cr.h / ih);
-                        let (w, h) = (iw * k, ih * k);
-                        self.out.push(DisplayItem::PushClip(cr));
-                        self.out.push(DisplayItem::Image { rect: Rect::new(cr.x + (cr.w - w) / 2.0, cr.y + (cr.h - h) / 2.0, w, h), url: Arc::from(u.as_str()), radii: [0.0; 4] });
+                    self.out.push(DisplayItem::Image { rect: r, url, radii: [0.0; 4], opacity });
+                    if clip {
                         self.out.push(DisplayItem::PopClip);
-                        return;
                     }
+                    return;
                 }
-                self.out.push(DisplayItem::Image { rect: cr, url: Arc::from(u.as_str()), radii });
+                self.out.push(DisplayItem::Image { rect: cr, url, radii, opacity });
             }
         }
     }
 
     /// Paint a box and its in-flow descendants; positioned descendants are deferred.
-    fn paint_flow<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>, skip_bg: bool) {
-        // paint_context (skip_bg) has already applied the box's rotation.
-        let rot = if skip_bg { None } else { rotation_of(b) };
-        let scale = if skip_bg { None } else { scale_of(b) };
-        let start = self.out.len();
-        let rotated = rot.is_some();
-        if let Some(r) = rot {
-            self.out.push(r);
-        }
-        self.paint_flow_inner(b, opacity, deferred, clips, skip_bg);
-        if rotated {
-            self.out.push(DisplayItem::PopRotate);
-        }
-        if let Some(sc) = scale {
-            scale_items(&mut self.out, start, sc);
-        }
-    }
-
-    fn paint_flow_inner<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>, skip_bg: bool) {
+    fn paint_flow<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Clip>, skip_bg: bool) {
         let opacity = opacity * b.style.opacity;
         if opacity <= 0.003 {
             return;
@@ -883,13 +1274,16 @@ impl<'a> Painter<'a> {
         if !skip_bg {
             self.paint_background(b, opacity);
         }
+        let layers = self.text_layers_of(&b.style, &BgArea::of(b), opacity);
+        let outer_layers = if layers.is_empty() { None } else { Some(std::mem::replace(&mut self.text_layers, layers)) };
         self.paint_marker(b, opacity);
         self.paint_replaced(b, opacity);
         let clip = b.style.overflow != Overflow::Visible && !matches!(b.kind, BoxKind::Image { .. });
         if clip {
             let pb = b.padding_box();
-            self.out.push(DisplayItem::PushClip(pb));
-            clips.push(pb);
+            let c = Clip { rect: pb, radii: BgArea::of(b).radii_for(&pb) };
+            self.out.push(c.item());
+            clips.push(c);
         }
         // Floats, then in-flow blocks, then inline content (approximation of Appendix E).
         let inline_children: Vec<usize> = match &b.ifc {
@@ -897,7 +1291,7 @@ impl<'a> Painter<'a> {
             None => Vec::new(),
         };
         for (i, c) in b.children.iter().enumerate() {
-            if c.style.is_positioned() {
+            if paints_deferred(c) {
                 self.defer_positioned(c, opacity, deferred, clips);
                 continue;
             }
@@ -927,7 +1321,7 @@ impl<'a> Painter<'a> {
         }
         for &i in &inline_children {
             let c = &b.children[i];
-            if c.style.is_positioned() {
+            if paints_deferred(c) {
                 continue;
             }
             self.paint_flow(c, opacity, deferred, clips, false);
@@ -935,6 +1329,9 @@ impl<'a> Painter<'a> {
         if clip {
             self.out.push(DisplayItem::PopClip);
             clips.pop();
+        }
+        if let Some(l) = outer_layers {
+            self.text_layers = l;
         }
         self.paint_outline(b, opacity);
     }
@@ -959,7 +1356,7 @@ impl<'a> Painter<'a> {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let radii = radii_of(b, &bb).map(|r| if r > 0.0 { (r + grow).max(0.0) } else { 0.0 });
+        let radii = grow_radii(radii_of(b, &bb), [grow; 4]);
         self.out.push(DisplayItem::Ring { rect, color, radii, width: w });
     }
 
@@ -1005,7 +1402,7 @@ impl<'a> Painter<'a> {
                 let x = cb.x + (cb.w - w) / 2.0;
                 rect(&mut self.out, Rect::new(x - size * 0.3, y, w + size * 0.6, lh), Color::rgba(0, 0, 0, 204), 0.0);
                 let scaled: std::sync::Arc<[crate::font::ShapedGlyph]> = glyphs.iter().map(|g| crate::font::ShapedGlyph { x: g.x * k, y: g.y * k, ..*g }).collect();
-                self.out.push(DisplayItem::Glyphs { x, y: y + size * 1.0, size, color: Color::WHITE.with_alpha_mul(opacity), glyphs: scaled, synthetic_bold: false, synthetic_italic: false });
+                self.out.push(DisplayItem::Glyphs { x, y: y + size * 1.0, size, color: Color::WHITE.with_alpha_mul(opacity), glyphs: scaled, synthetic_bold: false, synthetic_italic: false, blur: 0.0, fill: None });
                 y += lh;
             }
             return;
@@ -1082,7 +1479,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Queue a positioned child for its stacking context's z-order pass.
-    fn defer_positioned<'b>(&mut self, c: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Rect>) {
+    fn defer_positioned<'b>(&mut self, c: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Clip>) {
         let order = deferred.len();
         if forms_stacking_context(c) {
             deferred.push(Deferred { z: c.style.z_index.unwrap_or(0), order, b: c, opacity, clips: clips.clone(), painted: None });
@@ -1104,7 +1501,7 @@ impl<'a> Painter<'a> {
         match d.painted.take() {
             Some(mut items) => {
                 for c in &d.clips {
-                    self.out.push(DisplayItem::PushClip(*c));
+                    self.out.push(c.item());
                 }
                 self.out.append(&mut items);
                 for _ in &d.clips {
@@ -1123,11 +1520,12 @@ impl<'a> Painter<'a> {
         let deg = dy.atan2(dx).to_degrees();
         let r = Rect::new(cx - len / 2.0, cy - w / 2.0, len, w);
         if deg.abs() > 0.01 {
-            self.out.push(DisplayItem::PushRotate { deg, cx, cy });
+            let (sn, cs) = deg.to_radians().sin_cos();
+            self.out.push(DisplayItem::PushTransform([cs, sn, -sn, cs, cx - cs * cx + sn * cy, cy - sn * cx - cs * cy]));
         }
         self.out.push(DisplayItem::Rect { rect: r, color: c, radii: [w / 2.0; 4], blur: 0.0 });
         if deg.abs() > 0.01 {
-            self.out.push(DisplayItem::PopRotate);
+            self.out.push(DisplayItem::PopTransform);
         }
     }
 
@@ -1164,27 +1562,26 @@ impl<'a> Painter<'a> {
     }
 
     /// Paint a stacking context: the root or a positioned box.
-    fn paint_context(&mut self, b: &LayoutBox, opacity: f32, clips: &[Rect], skip_bg: bool) {
+    fn paint_context(&mut self, b: &LayoutBox, opacity: f32, clips: &[Clip], skip_bg: bool) {
         if b.fixed {
             self.out.push(DisplayItem::BeginFixed);
         }
         for c in clips {
-            self.out.push(DisplayItem::PushClip(*c));
+            self.out.push(c.item());
         }
         if let Some(st) = b.vsticky {
             self.out.push(DisplayItem::BeginSticky(st));
         }
-        let scale_start = self.out.len();
-        let rot = rotation_of(b);
-        let rotated = rot.is_some();
-        if let Some(r) = rot {
-            self.out.push(r);
+        let matrix = matrix_of(b);
+        if let Some(m) = matrix {
+            self.out.push(DisplayItem::PushTransform(m));
         }
+        let ends = self.begin_clips(b);
+        let filter_start = self.out.len();
         let mut deferred: Vec<Deferred> = Vec::new();
         let mut cl = Vec::new();
         let b_op = opacity * b.style.opacity;
         // Negative z-index children paint above the background but below content.
-        let own_opacity = b.style.opacity;
         if !skip_bg && b_op > 0.003 {
             self.paint_background(b, b_op);
         }
@@ -1200,12 +1597,12 @@ impl<'a> Painter<'a> {
         for d in deferred.iter_mut().filter(|d| d.z >= 0) {
             self.paint_deferred(d);
         }
-        let _ = own_opacity;
-        if rotated {
-            self.out.push(DisplayItem::PopRotate);
+        if let Some(f) = &b.style.filter {
+            apply_filters(&mut self.out, filter_start, f);
         }
-        if let Some(sc) = scale_of(b) {
-            scale_items(&mut self.out, scale_start, sc);
+        self.out.extend(ends);
+        if matrix.is_some() {
+            self.out.push(DisplayItem::PopTransform);
         }
         if b.vsticky.is_some() {
             self.out.push(DisplayItem::EndSticky);
@@ -1278,7 +1675,7 @@ fn canvas_background(root: &LayoutBox) -> (Color, Option<&LayoutBox>) {
 }
 
 pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, images: &dyn ImageSizes, viewport: (f32, f32), sel: &SelPaint) -> DisplayList {
-    let mut p = Painter { sel, out: Vec::new(), images, fonts, viewport, canvas_src: None };
+    let mut p = Painter { sel, out: Vec::new(), images, fonts, viewport, canvas_src: None, text_layers: Vec::new() };
     let (bg, src) = canvas_background(root);
     if let Some(src) = src.filter(|s| s.style.has_background_image()) {
         // Background images cover the whole canvas: the page, and at
@@ -1289,7 +1686,10 @@ pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, im
         let mut st = (*src.style).clone();
         st.border_width = Default::default();
         st.border_radius = Default::default();
-        st.box_shadow = None;
+        st.border_radius_y = Default::default();
+        st.box_shadow = Vec::new();
+        st.filter = None;
+        st.clip_path = None;
         st.background_color = Color::TRANSPARENT;
         st.masked = false;
         let mut canvas = LayoutBox::new(BoxKind::Block, None, Arc::new(st));
@@ -1357,7 +1757,7 @@ fn hit_flow<'a>(b: &'a LayoutBox, fixed: bool, sdy: f32, port: HitPort, clips: &
     };
     let mut later = Vec::new();
     for (i, c) in b.children.iter().enumerate() {
-        if c.style.is_positioned() {
+        if paints_deferred(c) {
             let order = deferred.len();
             let ctx = forms_stacking_context(c);
             deferred.push(HitDeferred { z: if ctx { c.style.z_index.unwrap_or(0) } else { 0 }, order, b: c, fixed, sdy, clips: clips.clone(), collected: None });

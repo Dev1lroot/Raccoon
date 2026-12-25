@@ -20,7 +20,7 @@ use std::sync::Arc;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use raccoon_engine::font::ShapedGlyph;
-use raccoon_engine::paint::DisplayItem;
+use raccoon_engine::paint::{DisplayItem, GradFill, GradShape};
 use raccoon_engine::{Color, DisplayList, Rect};
 use zeroize::Zeroize;
 
@@ -240,13 +240,47 @@ impl<'a> R<'a> {
     fn radii(&mut self) -> Option<[f32; 4]> {
         Some([self.f32()?, self.f32()?, self.f32()?, self.f32()?])
     }
+    fn gradient(&mut self) -> Option<(GradShape, Arc<[(Color, f32)]>)> {
+        let kind = self.u8()?;
+        let v = [self.f32()?, self.f32()?, self.f32()?, self.f32()?];
+        let shape = match kind {
+            0 => GradShape::Linear(v[0]),
+            1 => GradShape::Radial { cx: v[0], cy: v[1], rx: v[2], ry: v[3] },
+            _ => GradShape::Conic { cx: v[0], cy: v[1], from: v[2] },
+        };
+        let n = self.u32()? as usize;
+        let mut stops = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            stops.push((self.color()?, self.f32()?));
+        }
+        Some((shape, stops.into()))
+    }
     fn str(&mut self) -> Option<String> {
         let n = self.u32()? as usize;
         String::from_utf8(self.bytes(n)?.to_vec()).ok()
     }
 }
 
-const SNAPSHOT_MAGIC: u32 = 0x5243_4631; // "RCF1"
+impl W {
+    fn gradient(&mut self, shape: &GradShape, stops: &[(Color, f32)]) {
+        let (kind, v) = match *shape {
+            GradShape::Linear(a) => (0, [a, 0.0, 0.0, 0.0]),
+            GradShape::Radial { cx, cy, rx, ry } => (1, [cx, cy, rx, ry]),
+            GradShape::Conic { cx, cy, from } => (2, [cx, cy, from, 0.0]),
+        };
+        self.u8(kind);
+        for x in v {
+            self.f32(x);
+        }
+        self.u32(stops.len() as u32);
+        for (c, p) in stops {
+            self.color(c);
+            self.f32(*p);
+        }
+    }
+}
+
+const SNAPSHOT_MAGIC: u32 = 0x5243_4632; // "RCF2"
 
 /// Serialize a rendered frame (display list + document height).
 pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
@@ -264,13 +298,15 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
                 w.radii(radii);
                 w.f32(*blur);
             }
-            DisplayItem::Shadow { rect, color, radii, blur, hole } => {
+            DisplayItem::Shadow { rect, color, radii, blur, hole, hole_radii, inset } => {
                 w.u8(1);
                 w.rect(rect);
                 w.color(color);
                 w.radii(radii);
                 w.f32(*blur);
                 w.rect(hole);
+                w.radii(hole_radii);
+                w.u8(*inset as u8);
             }
             DisplayItem::Ring { rect, color, radii, width } => {
                 w.u8(2);
@@ -279,13 +315,18 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
                 w.radii(radii);
                 w.f32(*width);
             }
-            DisplayItem::Glyphs { x, y, size, color, glyphs, synthetic_bold, synthetic_italic } => {
+            DisplayItem::Glyphs { x, y, size, color, glyphs, synthetic_bold, synthetic_italic, blur, fill } => {
                 w.u8(3);
                 w.f32(*x);
                 w.f32(*y);
                 w.f32(*size);
                 w.color(color);
-                w.u8(*synthetic_bold as u8 | (*synthetic_italic as u8) << 1);
+                w.u8(*synthetic_bold as u8 | (*synthetic_italic as u8) << 1 | (fill.is_some() as u8) << 2);
+                w.f32(*blur);
+                if let Some(f) = fill {
+                    w.rect(&f.rect);
+                    w.gradient(&f.shape, &f.stops);
+                }
                 w.u32(glyphs.len() as u32);
                 for g in glyphs.iter() {
                     w.u16(g.face);
@@ -294,23 +335,32 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
                     w.f32(g.y);
                 }
             }
-            DisplayItem::Image { rect, url, radii } => {
+            DisplayItem::Image { rect, url, radii, opacity } => {
                 w.u8(4);
                 w.rect(rect);
                 w.str(url);
                 w.radii(radii);
+                w.f32(*opacity);
             }
-            DisplayItem::Gradient { rect, angle_deg, stops, radii } => {
+            DisplayItem::Gradient { rect, shape, stops, radii, blur } => {
                 w.u8(5);
                 w.rect(rect);
-                w.f32(*angle_deg);
-                w.u32(stops.len() as u32);
-                for (c, p) in stops.iter() {
-                    w.color(c);
-                    w.f32(*p);
-                }
+                w.gradient(shape, stops);
                 w.radii(radii);
+                w.f32(*blur);
             }
+            DisplayItem::PushRoundClip { rect, radii, ring } => {
+                w.u8(15);
+                w.rect(rect);
+                w.radii(radii);
+                w.f32(*ring);
+            }
+            DisplayItem::PushMask { rect, url } => {
+                w.u8(16);
+                w.rect(rect);
+                w.str(url);
+            }
+            DisplayItem::PopMask => w.u8(17),
             DisplayItem::PushClip(r) => {
                 w.u8(6);
                 w.rect(r);
@@ -325,13 +375,13 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
                 }
             }
             DisplayItem::EndSticky => w.u8(14),
-            DisplayItem::PushRotate { deg, cx, cy } => {
+            DisplayItem::PushTransform(m) => {
                 w.u8(10);
-                w.f32(*deg);
-                w.f32(*cx);
-                w.f32(*cy);
+                for v in m {
+                    w.f32(*v);
+                }
             }
-            DisplayItem::PopRotate => w.u8(11),
+            DisplayItem::PopTransform => w.u8(11),
             DisplayItem::MaskImage { rect, url, color } => {
                 w.u8(12);
                 w.rect(rect);
@@ -355,33 +405,39 @@ pub fn decode_frame(data: &[u8]) -> Option<(DisplayList, f32)> {
     for _ in 0..n {
         let item = match r.u8()? {
             0 => DisplayItem::Rect { rect: r.rect()?, color: r.color()?, radii: r.radii()?, blur: r.f32()? },
-            1 => DisplayItem::Shadow { rect: r.rect()?, color: r.color()?, radii: r.radii()?, blur: r.f32()?, hole: r.rect()? },
+            1 => DisplayItem::Shadow { rect: r.rect()?, color: r.color()?, radii: r.radii()?, blur: r.f32()?, hole: r.rect()?, hole_radii: r.radii()?, inset: r.u8()? != 0 },
             2 => DisplayItem::Ring { rect: r.rect()?, color: r.color()?, radii: r.radii()?, width: r.f32()? },
             3 => {
                 let (x, y, size, color) = (r.f32()?, r.f32()?, r.f32()?, r.color()?);
                 let flags = r.u8()?;
+                let blur = r.f32()?;
+                let fill = if flags & 4 != 0 {
+                    let rect = r.rect()?;
+                    let (shape, stops) = r.gradient()?;
+                    Some(Arc::new(GradFill { rect, shape, stops }))
+                } else {
+                    None
+                };
                 let gn = r.u32()? as usize;
                 let mut glyphs = Vec::with_capacity(gn.min(1 << 20));
                 for _ in 0..gn {
                     glyphs.push(ShapedGlyph { face: r.u16()?, gid: r.u16()?, x: r.f32()?, y: r.f32()? });
                 }
-                DisplayItem::Glyphs { x, y, size, color, glyphs: Arc::from(glyphs), synthetic_bold: flags & 1 != 0, synthetic_italic: flags & 2 != 0 }
+                DisplayItem::Glyphs { x, y, size, color, glyphs: Arc::from(glyphs), synthetic_bold: flags & 1 != 0, synthetic_italic: flags & 2 != 0, blur, fill }
             }
-            4 => DisplayItem::Image { rect: r.rect()?, url: Arc::from(r.str()?.as_str()), radii: r.radii()? },
+            4 => DisplayItem::Image { rect: r.rect()?, url: Arc::from(r.str()?.as_str()), radii: r.radii()?, opacity: r.f32()? },
             5 => {
                 let rect = r.rect()?;
-                let angle_deg = r.f32()?;
-                let sn = r.u32()? as usize;
-                let mut stops = Vec::with_capacity(sn.min(4096));
-                for _ in 0..sn {
-                    stops.push((r.color()?, r.f32()?));
-                }
-                DisplayItem::Gradient { rect, angle_deg, stops: Arc::from(stops), radii: r.radii()? }
+                let (shape, stops) = r.gradient()?;
+                DisplayItem::Gradient { rect, shape, stops, radii: r.radii()?, blur: r.f32()? }
             }
+            15 => DisplayItem::PushRoundClip { rect: r.rect()?, radii: r.radii()?, ring: r.f32()? },
+            16 => DisplayItem::PushMask { rect: r.rect()?, url: Arc::from(r.str()?.as_str()) },
+            17 => DisplayItem::PopMask,
             6 => DisplayItem::PushClip(r.rect()?),
             7 => DisplayItem::PopClip,
-            10 => DisplayItem::PushRotate { deg: r.f32()?, cx: r.f32()?, cy: r.f32()? },
-            11 => DisplayItem::PopRotate,
+            10 => DisplayItem::PushTransform([r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?]),
+            11 => DisplayItem::PopTransform,
             12 => DisplayItem::MaskImage { rect: r.rect()?, url: Arc::from(r.str()?.as_str()), color: r.color()? },
             8 => DisplayItem::BeginFixed,
             9 => DisplayItem::EndFixed,
@@ -417,8 +473,17 @@ mod tests {
                     glyphs: Arc::from(vec![ShapedGlyph { face: 1, gid: 42, x: 0.5, y: 0.0 }]),
                     synthetic_bold: true,
                     synthetic_italic: false,
+                    blur: 1.0,
+                    fill: Some(Arc::new(GradFill { rect: Rect::new(0.0, 0.0, 9.0, 9.0), shape: GradShape::Linear(45.0), stops: Arc::from(vec![(Color::WHITE, 0.0), (Color::BLACK, 1.0)]) })),
                 },
-                DisplayItem::Image { rect: Rect::new(0.0, 0.0, 8.0, 8.0), url: Arc::from("https://x/y.png"), radii: [0.0; 4] },
+                DisplayItem::Image { rect: Rect::new(0.0, 0.0, 8.0, 8.0), url: Arc::from("https://x/y.png"), radii: [0.0; 4], opacity: 0.5 },
+                DisplayItem::Gradient { rect: Rect::new(0.0, 0.0, 8.0, 8.0), shape: GradShape::Conic { cx: 1.0, cy: 2.0, from: 3.0 }, stops: Arc::from(vec![(Color::WHITE, 0.0)]), radii: [2.0; 4], blur: 1.0 },
+                DisplayItem::PushRoundClip { rect: Rect::new(0.0, 0.0, 8.0, 8.0), radii: [2.0; 4], ring: 1.0 },
+                DisplayItem::PushMask { rect: Rect::new(0.0, 0.0, 8.0, 8.0), url: Arc::from("https://x/m.png") },
+                DisplayItem::PushTransform([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                DisplayItem::PopTransform,
+                DisplayItem::PopMask,
+                DisplayItem::PopClip,
                 DisplayItem::PopClip,
             ],
         };

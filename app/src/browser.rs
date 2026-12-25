@@ -430,8 +430,8 @@ impl Browser {
         ));
         let mut fonts = FontContext::new();
         let fams = ["system-ui".to_string(), "sans-serif".to_string()];
-        let ui_face = fonts.resolve(&fams, FaceStyle { bold: false, italic: false });
-        let ui_bold = fonts.resolve(&fams, FaceStyle { bold: true, italic: false });
+        let ui_face = fonts.resolve(&fams, FaceStyle::new(false, false));
+        let ui_bold = fonts.resolve(&fams, FaceStyle::new(true, false));
         Browser {
             proxy,
             profile: None,

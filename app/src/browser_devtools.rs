@@ -167,7 +167,7 @@ impl Browser {
                 self.tabs[i].content.send(Cmd::DevAttach(false));
             }
         } else {
-            let mono = self.fonts.resolve(&["monospace".to_string()], FaceStyle { bold: false, italic: false });
+            let mono = self.fonts.resolve(&["monospace".to_string()], FaceStyle::new(false, false));
             self.devtools = Some(DevPanel {
                 tab: 0,
                 tool: tool.unwrap_or(Tool::Console),

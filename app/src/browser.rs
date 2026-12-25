@@ -392,6 +392,8 @@ pub struct Browser {
     start_url: Url,
     cursor: CursorIcon,
     last_title: String,
+    /// The atlas was too small for the last frame: when to clear it again.
+    atlas_retry: Option<Instant>,
     renderer_logged: bool,
     #[cfg(not(target_os = "android"))]
     clipboard: Option<arboard::Clipboard>,
@@ -470,6 +472,7 @@ impl Browser {
             start_url,
             cursor: CursorIcon::Default,
             last_title: String::new(),
+            atlas_retry: None,
             renderer_logged: false,
             #[cfg(not(target_os = "android"))]
             clipboard: arboard::Clipboard::new().ok(),
@@ -2486,9 +2489,17 @@ impl Browser {
             return;
         }
         self.build_scene();
-        if self.scene.overflowed() {
-            self.scene.atlas.clear();
-            self.build_scene();
+        // Large live pictures get smaller each time the atlas is too full.
+        // If that does not help, not every frame is worth another try.
+        if self.scene.overflowed() && self.atlas_retry.map_or(true, |t| Instant::now() >= t) {
+            for _ in 0..4 {
+                self.scene.atlas.clear();
+                self.build_scene();
+                if !self.scene.overflowed() {
+                    break;
+                }
+            }
+            self.atlas_retry = self.scene.overflowed().then(|| Instant::now() + Duration::from_secs(2));
         }
         let gpu = self.gpu.as_mut().unwrap();
         if let Err(e) = gpu.renderer.render(&self.scene.frame, &mut self.scene.atlas) {

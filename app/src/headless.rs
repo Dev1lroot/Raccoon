@@ -250,7 +250,10 @@ pub fn screenshot(url: &Url, out: &std::path::Path, opts: &Options) -> Result<()
         );
     };
     render(&mut scene, &fonts);
-    if scene.overflowed() {
+    for _ in 0..4 {
+        if !scene.overflowed() {
+            break;
+        }
         scene.atlas.clear();
         render(&mut scene, &fonts);
     }
@@ -306,7 +309,10 @@ fn screenshot_direct(url: &Url, out: &std::path::Path, opts: &Options) -> Result
         );
     };
     render(&mut scene);
-    if scene.overflowed() {
+    for _ in 0..4 {
+        if !scene.overflowed() {
+            break;
+        }
         scene.atlas.clear();
         render(&mut scene);
     }

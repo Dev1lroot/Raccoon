@@ -443,10 +443,38 @@ fn matrix_color(c: Color, m: &[f32; 12]) -> Color {
 
 /// Apply CSS filters to the painted items of a subtree. Blurs are applied
 /// to each item by itself, which is exact for a single shape.
+/// A linear gradient larger than the box it is clipped to becomes one of
+/// the box's size, so that a blur is not cut off at the box.
+fn uncrop_gradients(items: &mut Vec<DisplayItem>, start: usize) {
+    let mut i = start;
+    while i + 2 < items.len() {
+        let clip = match &items[i] {
+            DisplayItem::PushClip(r) => Some((*r, [0.0; 4])),
+            DisplayItem::PushRoundClip { rect, radii, ring } if *ring <= 0.0 => Some((*rect, *radii)),
+            _ => None,
+        };
+        if let (Some((to, radii)), DisplayItem::Gradient { rect, shape: GradShape::Linear(deg), stops, blur, .. }, DisplayItem::PopClip) = (clip, &items[i + 1], &items[i + 2]) {
+            let covers = rect.x <= to.x + 0.1 && rect.y <= to.y + 0.1 && rect.right() >= to.right() - 0.1 && rect.bottom() >= to.bottom() - 0.1;
+            let (sn, cs) = deg.to_radians().sin_cos();
+            let len = |r: &Rect| (r.w * sn).abs() + (r.h * cs).abs();
+            let (a, b) = (len(rect), len(&to));
+            if covers && a > 0.0 && b > 0.0 {
+                let mid = |r: &Rect| (r.x + r.w / 2.0) * sn - (r.y + r.h / 2.0) * cs;
+                let shift = (mid(&to) - mid(rect)) / a;
+                let stops = stops.iter().map(|(c, p)| (*c, (p - 0.5 - shift) * a / b + 0.5)).collect();
+                let g = DisplayItem::Gradient { rect: to, shape: GradShape::Linear(*deg), stops, radii, blur: *blur };
+                items.splice(i..i + 3, [g]);
+            }
+        }
+        i += 1;
+    }
+}
+
 fn apply_filters(items: &mut Vec<DisplayItem>, start: usize, filters: &[Filter]) {
     for f in filters {
         match f {
             Filter::Blur(r) if *r > 0.0 => {
+                uncrop_gradients(items, start);
                 for it in &mut items[start..] {
                     match it {
                         // An edge blur of 2 sigma, as in box-shadow.

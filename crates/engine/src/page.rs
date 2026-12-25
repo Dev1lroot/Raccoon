@@ -12,7 +12,7 @@ use crate::dom::{Document, NodeData, NodeId};
 use crate::font::FontContext;
 use crate::layout::{self, ImageSizes, LayoutBox, LayoutCtx, Rect};
 use crate::paint::{self, DisplayList};
-use crate::style::{self, BackgroundImage, Cascade, ElementState, Origin, StyleContext, StyleEngine, Styles};
+use crate::style::{SheetUse, self, BackgroundImage, Cascade, ElementState, Origin, StyleContext, StyleEngine, Styles};
 
 enum SheetSlot {
     Inline(Stylesheet),
@@ -145,9 +145,9 @@ fn absolutize(sheet: &mut Stylesheet, base: &Url) {
             }
         }
     }
-    for (u, _) in &mut sheet.imports {
-        if let Some(abs) = resolve(base, u) {
-            *u = abs.to_string();
+    for i in &mut sheet.imports {
+        if let Some(abs) = resolve(base, &i.url) {
+            i.url = abs.to_string();
         }
     }
 }
@@ -186,11 +186,6 @@ fn scan_sheets(doc: &Document, base: &Url, scripting: bool, extra: &HashMap<Node
                     if let Some(m) = media {
                         for r in &mut sheet.rules {
                             r.media.insert(0, m.clone());
-                        }
-                    }
-                    for (u, m) in sheet.imports.clone() {
-                        if let Ok(url) = Url::parse(&u) {
-                            slots.push(SheetSlot::External { url, media: m.first().cloned().unwrap_or_default() });
                         }
                     }
                     slots.push(SheetSlot::Inline(sheet));
@@ -293,14 +288,15 @@ impl Page {
         let mut out = Vec::new();
         let mut want: Vec<Url> = Vec::new();
         for s in &self.slots {
-            if let SheetSlot::External { url, .. } = s {
-                want.push(url.clone());
+            match s {
+                SheetSlot::External { url, .. } => want.push(url.clone()),
+                SheetSlot::Inline(sheet) => want.extend(sheet.imports.iter().filter_map(|i| Url::parse(&i.url).ok())),
             }
         }
         // @imports of loaded sheets.
         for sheet in self.sheet_cache.values().flatten() {
-            for (u, _) in &sheet.imports {
-                if let Ok(url) = Url::parse(u) {
+            for i in &sheet.imports {
+                if let Ok(url) = Url::parse(&i.url) {
                     want.push(url);
                 }
             }
@@ -320,7 +316,8 @@ impl Page {
         let faces: Vec<css::FontFaceRule> = self
             .author_sheets(env)
             .into_iter()
-            .flat_map(|s| s.font_faces.iter())
+            .filter(|u| !u.names_only)
+            .flat_map(|u| u.sheet.font_faces.iter())
             .filter(|f| f.media.iter().all(|m| m.matches(env)))
             .cloned()
             .collect();
@@ -508,6 +505,21 @@ impl Page {
         self.layout_changed();
     }
 
+    /// A canvas has a picture named `key` with this size. Returns whether
+    /// the page has to be laid out again.
+    pub fn set_canvas(&mut self, node: NodeId, key: &Url, size: (f32, f32)) -> bool {
+        let named = self.doc.element(node).is_some_and(|e| e.attr(crate::build::MEDIA_FRAME_ATTR) == Some(key.as_str()));
+        if named && self.images.image_size(key.as_str()) == Some(size) {
+            return false;
+        }
+        self.set_image_size(key, size.0, size.1);
+        if !named {
+            self.doc.set_attr(node, crate::build::MEDIA_FRAME_ATTR, key.as_str());
+            self.note_attr(node, crate::build::MEDIA_FRAME_ATTR);
+        }
+        true
+    }
+
     pub fn set_image_size(&mut self, url: &Url, w: f32, h: f32) {
         self.images.sizes.insert(url.to_string(), (w, h));
         self.layout_changed();
@@ -517,27 +529,37 @@ impl Page {
         self.dom_changed();
     }
 
-    /// Author sheets in order, with @imports whose media conditions
-    /// do not match `env` left out.
-    fn author_sheets(&self, env: &MediaEnv) -> Vec<&Stylesheet> {
-        fn push<'a>(cache: &'a HashMap<String, Option<Stylesheet>>, url: &str, out: &mut Vec<&'a Stylesheet>, depth: u32, env: &MediaEnv) {
-            if depth > 8 {
-                return;
+    /// Author sheets in order, without those whose media conditions do not
+    /// match `env`. Imported sheets come before the one importing them.
+    fn author_sheets(&self, env: &MediaEnv) -> Vec<SheetUse<'_>> {
+        fn push<'a>(cache: &'a HashMap<String, Option<Stylesheet>>, s: &'a Stylesheet, prefix: &str, out: &mut Vec<SheetUse<'a>>, depth: u32, env: &MediaEnv) {
+            let mut add = |names_only| out.push(SheetUse { origin: Origin::Author, sheet: s, prefix: prefix.to_owned(), names_only });
+            if s.first_layers > 0 {
+                add(true);
             }
-            if let Some(Some(s)) = cache.get(url) {
-                for (imp, media) in &s.imports {
-                    if media.iter().all(|m| m.matches(env)) {
-                        push(cache, imp, out, depth + 1, env);
+            for i in &s.imports {
+                if depth < 8 && i.media.iter().all(|m| m.matches(env)) {
+                    if let Some(Some(inner)) = cache.get(&i.url) {
+                        let prefix = match i.layer {
+                            Some(l) => format!("{prefix}.{}", s.layers[l as usize]),
+                            None => prefix.to_owned(),
+                        };
+                        push(cache, inner, &prefix, out, depth + 1, env);
                     }
                 }
-                out.push(s);
             }
+            out.push(SheetUse { origin: Origin::Author, sheet: s, prefix: prefix.to_owned(), names_only: false });
         }
         let mut out = Vec::new();
         for s in &self.slots {
             match s {
-                SheetSlot::Inline(sheet) => out.push(sheet),
-                SheetSlot::External { url, .. } => push(&self.sheet_cache, url.as_str(), &mut out, 0, env),
+                SheetSlot::Inline(sheet) => push(&self.sheet_cache, sheet, "", &mut out, 0, env),
+                SheetSlot::External { url, media } if media.matches(env) => {
+                    if let Some(Some(s)) = self.sheet_cache.get(url.as_str()) {
+                        push(&self.sheet_cache, s, "", &mut out, 0, env);
+                    }
+                }
+                SheetSlot::External { .. } => {}
             }
         }
         out
@@ -616,34 +638,18 @@ impl Page {
             None => true,
         };
         if regen {
-            // External sheets with media attributes: filter at the sheet level.
-            let mut sheets: Vec<(Origin, &Stylesheet)> = vec![(Origin::UserAgent, style::ua_stylesheet())];
+            let ua = |sheet| SheetUse { origin: Origin::UserAgent, sheet, prefix: String::new(), names_only: false };
+            let mut sheets = vec![ua(style::ua_stylesheet())];
             if self.doc.quirks() {
-                sheets.push((Origin::UserAgent, style::quirks_stylesheet()));
+                sheets.push(ua(style::quirks_stylesheet()));
             }
-            let ext_media: HashMap<String, MediaQueryList> = self
-                .slots
-                .iter()
-                .filter_map(|s| match s {
-                    SheetSlot::External { url, media } => Some((url.to_string(), media.clone())),
-                    _ => None,
-                })
-                .collect();
             let author = self.author_sheets(&env);
-            let used_dark = self.uses_dark_scheme(&author, &env);
+            let used_dark = self.uses_dark_scheme(&author.iter().map(|u| u.sheet).collect::<Vec<_>>(), &env);
             if used_dark {
-                sheets.push((Origin::UserAgent, style::dark_ua_stylesheet()));
+                sheets.push(ua(style::dark_ua_stylesheet()));
             }
-            for s in author {
-                // Find whether this sheet came from a link with a media query.
-                let excluded = ext_media.iter().any(|(u, m)| {
-                    matches!(self.sheet_cache.get(u), Some(Some(cs)) if std::ptr::eq(cs, s)) && !m.matches(&env)
-                });
-                if !excluded {
-                    sheets.push((Origin::Author, s));
-                }
-            }
-            let cascade = Cascade::new(&sheets, &env);
+            sheets.extend(author);
+            let cascade = Cascade::from_uses(&sheets, &env);
             self.used_dark = used_dark;
             self.cascade = Some((cascade, key, self.sheet_generation));
         }
@@ -1051,6 +1057,11 @@ impl Page {
             .into_iter()
             .filter(|&n| self.doc.element(n).and_then(img_src).and_then(|s| resolve(&self.base, &s)).map_or(false, |u| u == *url))
             .collect()
+    }
+
+    /// The absolute URL of an `<img>`'s source.
+    pub fn image_url(&self, node: NodeId) -> Option<Url> {
+        self.doc.element(node).and_then(img_src).and_then(|s| resolve(&self.base, &s))
     }
 
     pub fn natural_image_size(&self, node: NodeId) -> Option<(f32, f32)> {

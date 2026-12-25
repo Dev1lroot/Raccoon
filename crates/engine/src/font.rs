@@ -374,6 +374,11 @@ pub fn bidi_class(text: &str) -> BidiClass {
 /// these go through the full OpenType shaper.
 /// Characters shown as colour pictures by default (Emoji_Presentation),
 /// and the regional indicators and skin tones that combine with them.
+/// How far synthetic bold widens glyphs, in pixels (as in Firefox).
+pub fn faux_bold(size: f32) -> f32 {
+    if size < 48.0 { 0.25 + 0.75 * size / 48.0 } else { size / 48.0 }
+}
+
 fn is_emoji(c: char) -> bool {
     let u = c as u32;
     matches!(u, 0x1F300..=0x1F320 | 0x1F32D..=0x1F335 | 0x1F337..=0x1F37C | 0x1F37E..=0x1F393 | 0x1F3A0..=0x1F3CA | 0x1F3CF..=0x1F3D3
@@ -1051,7 +1056,7 @@ impl FontContext {
         let f = self.face(face);
         let mut a = f.advance(gid, size);
         if f.synthetic_bold {
-            a += (size / 24.0).max(0.5);
+            a += faux_bold(size);
         }
         self.advance_cache.insert(key, a);
         a
@@ -1075,6 +1080,36 @@ impl FontContext {
 
     pub fn line_metrics(&self, face: FaceId, size: f32) -> LineMetrics {
         self.face(face).line_metrics(size).unwrap_or(LineMetrics { ascent: size * 0.8, descent: size * 0.2, line_gap: 0.0 })
+    }
+
+    /// A glyph's outline in ems, y up: 0 x y (move), 1 x y (line), 4
+    /// (close), with curves already flattened.
+    pub fn outline(&mut self, face: FaceId, gid: u16) -> Vec<f32> {
+        const EM: f32 = 256.0;
+        let Some(blob) = self.blob(face) else { return Vec::new() };
+        let vars: &[Variation] = match &self.face(face).glyphs {
+            Glyphs::Raw { vars, .. } => vars,
+            Glyphs::Static(_) => &[],
+        };
+        let Some(f) = Face::raw(&blob, vars) else { return Vec::new() };
+        let mut o = Outline { k: EM / f.units_per_em().max(1) as f32, ..Default::default() };
+        f.outline_glyph(rustybuzz::ttf_parser::GlyphId(gid), &mut o);
+        let mut out = Vec::with_capacity(o.lines.len() * 3);
+        let mut at = None;
+        for (p, q) in &o.lines {
+            if at != Some(*p) {
+                if at.is_some() {
+                    out.push(4.0);
+                }
+                out.extend([0.0, p.0 / EM, p.1 / EM]);
+            }
+            out.extend([1.0, q.0 / EM, q.1 / EM]);
+            at = Some(*q);
+        }
+        if at.is_some() {
+            out.push(4.0);
+        }
+        out
     }
 
     fn blob(&mut self, face: FaceId) -> Option<Arc<Vec<u8>>> {
@@ -1112,7 +1147,7 @@ impl FontContext {
             // Joiners and what they join, variation selectors, skin tones.
             let sequence = joined || matches!(c as u32, 0xFE0E | 0xFE0F | 0x1F3FB..=0x1F3FF | 0x20E3);
             joined = c == '\u{200d}';
-            let attach = sequence || matches!(c as u32, 0x300..=0x36F | 0x200C | 0x200D) || (needs_shaping(c) && !c.is_alphabetic() && !c.is_numeric());
+            let attach = sequence || matches!(c as u32, 0x300..=0x36F | 0x200C | 0x200D) || (needs_shaping(c) && !is_emoji(c) && !c.is_alphabetic() && !c.is_numeric());
             let f = match runs.last() {
                 Some((f, _)) if attach => *f,
                 _ => self.glyph_for(face, c).0,
@@ -1149,7 +1184,7 @@ impl FontContext {
                 out.push(ShapedGlyph { face: f, gid, x: x + pos.x_offset as f32 * k, y: -pos.y_offset as f32 * k });
                 x += pos.x_advance as f32 * k;
                 if bold && pos.x_advance != 0 {
-                    x += (size / 24.0).max(0.5);
+                    x += faux_bold(size);
                 }
             }
         }

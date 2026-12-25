@@ -75,3 +75,27 @@ fn font_faces_are_picked_by_unicode_range() {
     assert_eq!(wanted("abc"), ["/lat.woff2"]);
     assert_eq!(wanted("abc \u{1E01}"), ["/lat.woff2", "/cyr.woff2"]);
 }
+
+/// Colours of the backgrounds painted for `css` applied to `body`.
+fn backgrounds(html: &str) -> Vec<(u8, u8, u8)> {
+    items(html).iter().filter_map(|i| if let DisplayItem::Rect { color, .. } = i { Some((color.r, color.g, color.b)) } else { None }).collect()
+}
+
+#[test]
+fn cascade_layers() {
+    let one = |css: &str| backgrounds(&format!("<style>{css}</style><div id=i class=c></div>")).pop().unwrap();
+    // Later layers win whatever the specificity; no layer beats all.
+    assert_eq!(one("@layer a, b; @layer b { div { background: rgb(1,0,0) } } @layer a { #i { background: rgb(2,0,0) } }"), (1, 0, 0));
+    assert_eq!(one("div { background: rgb(1,0,0) } @layer a { #i { background: rgb(2,0,0) } }"), (1, 0, 0));
+    // A layer's own rules beat those of layers inside it.
+    assert_eq!(one("@layer u { @layer c { .c { background: rgb(1,0,0) } } .c { background: rgb(2,0,0) } @layer d { .c { background: rgb(3,0,0) } } }"), (2, 0, 0));
+    // For !important it is the other way round.
+    assert_eq!(one("@layer a { div { background: rgb(1,0,0) !important } } @layer b { #i { background: rgb(2,0,0) !important } } #i { background: rgb(3,0,0) !important }"), (1, 0, 0));
+}
+
+#[test]
+fn blurred_gradients_are_not_cut_at_the_box() {
+    let l = items("<div style='background:linear-gradient(90deg,red,blue) 0 0/200% auto;filter:blur(12px)'></div>");
+    let g = l.iter().position(|i| matches!(i, DisplayItem::Gradient { blur, .. } if *blur > 0.0)).unwrap();
+    assert!(!l[..g].iter().any(|i| matches!(i, DisplayItem::PushClip(_) | DisplayItem::PushRoundClip { .. })));
+}

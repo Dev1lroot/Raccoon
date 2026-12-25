@@ -739,7 +739,61 @@ struct IndexedRule {
     /// Index into `Cascade::decl_blocks`.
     block: usize,
     origin: Origin,
+    /// Place of its cascade layer; rules in no layer have `NO_LAYER`.
+    layer: u32,
     order: u32,
+}
+
+const NO_LAYER: u32 = u32::MAX;
+
+/// A sheet of the cascade. `prefix` is the layer it was imported into.
+pub struct SheetUse<'a> {
+    pub origin: Origin,
+    pub sheet: &'a Stylesheet,
+    pub prefix: String,
+    /// Only to declare its first layers (what follows are its imports).
+    pub names_only: bool,
+}
+
+/// The order of all layers: by first appearance, those inside a layer
+/// before the layer's own rules.
+fn layer_order(sheets: &[SheetUse]) -> Vec<Vec<u32>> {
+    let mut seen: HashMap<String, (u32, u32)> = HashMap::new(); // name -> (place among siblings, children)
+    let mut top = 0;
+    let mut paths: Vec<Vec<Vec<u32>>> = Vec::new();
+    for (si, s) in sheets.iter().enumerate() {
+        let n = if s.names_only { s.sheet.first_layers } else { s.sheet.layers.len() };
+        let mut mine = Vec::new();
+        for name in s.sheet.layers.iter().take(n).map(String::as_str).chain([""]) {
+            let mut path = Vec::new();
+            let mut full = String::new();
+            let own = name.split('.').map(|p| if p.starts_with('#') { format!("{p}@{si}") } else { p.to_owned() });
+            for seg in s.prefix.split('.').map(str::to_owned).chain(own).filter(|p| !p.is_empty()) {
+                let parent = full.clone();
+                full = format!("{full}.{seg}");
+                let place = match seen.get(&full) {
+                    Some(p) => p.0,
+                    None => {
+                        let count = if parent.is_empty() { &mut top } else { &mut seen.get_mut(&parent).unwrap().1 };
+                        *count += 1;
+                        let p = *count;
+                        seen.insert(full.clone(), (p, 0));
+                        p
+                    }
+                };
+                path.push(place);
+            }
+            path.push(NO_LAYER);
+            mine.push(path);
+        }
+        paths.push(mine);
+    }
+    let mut all: Vec<Vec<u32>> = paths.iter().flatten().cloned().collect();
+    all.sort();
+    all.dedup();
+    // The last entry of each list is for rules in no layer of the sheet.
+    let rank = |p: &Vec<u32>| if p.len() == 1 { NO_LAYER } else { all.binary_search(p).unwrap() as u32 };
+    paths.iter().map(|m| m.iter().map(rank).collect()).collect()
 }
 
 pub struct Cascade {
@@ -777,6 +831,12 @@ pub struct ElementState {
 
 impl Cascade {
     pub fn new(sheets: &[(Origin, &Stylesheet)], env: &MediaEnv) -> Cascade {
+        let uses: Vec<SheetUse> = sheets.iter().map(|(o, s)| SheetUse { origin: *o, sheet: s, prefix: String::new(), names_only: false }).collect();
+        Cascade::from_uses(&uses, env)
+    }
+
+    pub fn from_uses(sheets: &[SheetUse], env: &MediaEnv) -> Cascade {
+        let layers = layer_order(sheets);
         let mut c = Cascade {
             rules: Vec::new(),
             decl_blocks: Vec::new(),
@@ -790,11 +850,15 @@ impl Cascade {
             has_sibling_rules: false,
         };
         let mut order = 0u32;
-        for (origin, sheet) in sheets {
-            for rule in &sheet.rules {
+        for (use_, layers) in sheets.iter().zip(&layers) {
+            if use_.names_only {
+                continue;
+            }
+            for rule in &use_.sheet.rules {
                 if !rule.media.iter().all(|m| m.matches(env)) {
                     continue;
                 }
+                let layer = rule.layer.map_or(*layers.last().unwrap(), |l| layers[l as usize]);
                 let block = c.decl_blocks.len();
                 c.decl_blocks.push(Arc::new(rule.declarations.clone()));
                 for sel in &rule.selectors {
@@ -829,7 +893,7 @@ impl Cascade {
                     } else {
                         c.universal.push(idx);
                     }
-                    c.rules.push(IndexedRule { selector: sel.clone(), block, origin: *origin, order });
+                    c.rules.push(IndexedRule { selector: sel.clone(), block, origin: use_.origin, layer, order });
                     order += 1;
                 }
             }
@@ -2419,10 +2483,10 @@ impl<'a> Applier<'a> {
     }
 
     /// Apply font-size first since em units depend on it.
-    fn font_size(&self, s: &mut ComputedStyle, v: &[Cv]) {
+    /// `pf` is the inherited size, `k` scales the keyword sizes.
+    fn font_size(&self, s: &mut ComputedStyle, v: &[Cv], pf: f32, k: f32) {
         let w = words(v);
         let Some(c) = w.first() else { return };
-        let pf = self.parent.font_size;
         let lctx = LenCtx {
             font_size: pf,
             root_font_size: if self.is_root { 16.0 } else { self.ctx.root_font_size },
@@ -2430,18 +2494,18 @@ impl<'a> Applier<'a> {
             vh: self.ctx.viewport.1,
         };
         let size = match c.ident().map(|s| s.to_ascii_lowercase()).as_deref() {
-            Some("xx-small") => 9.0,
-            Some("x-small") => 10.0,
-            Some("small") => 13.0,
-            Some("medium") => 16.0,
-            Some("large") => 18.0,
-            Some("x-large") => 24.0,
-            Some("xx-large") => 32.0,
-            Some("xxx-large") => 48.0,
+            Some("xx-small") => 9.0 * k,
+            Some("x-small") => 10.0 * k,
+            Some("small") => 13.0 * k,
+            Some("medium") => 16.0 * k,
+            Some("large") => 18.0 * k,
+            Some("x-large") => 24.0 * k,
+            Some("xx-large") => 32.0 * k,
+            Some("xxx-large") => 48.0 * k,
             Some("smaller") => pf / 1.2,
             Some("larger") => pf * 1.2,
             Some("inherit") | Some("unset") => pf,
-            Some("initial") => 16.0,
+            Some("initial") => 16.0 * k,
             _ => match parse_len(c, &lctx) {
                 Some(l) => l.resolve(pf),
                 None => return,
@@ -3488,9 +3552,10 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
     }
 }
 
-/// One matched declaration block, with its cascade priority.
+/// One matched declaration block, with its cascade priority: origin,
+/// layer, specificity, order.
 struct Matched {
-    key: (u8, u32, u32),
+    key: (u8, u32, u32, u32),
     decls: Arc<Vec<Declaration>>,
     important_pass: bool,
 }
@@ -3682,10 +3747,11 @@ impl<'a> StyleEngine<'a> {
             let has_important = decls.iter().any(|d| d.important);
             let ua = r.origin == Origin::UserAgent;
             let normal_rank = if ua { 0 } else if inner { 2 } else { 3 };
-            matched.push(Matched { key: (normal_rank, r.selector.specificity, r.order), decls: decls.clone(), important_pass: false });
+            matched.push(Matched { key: (normal_rank, r.layer, r.selector.specificity, r.order), decls: decls.clone(), important_pass: false });
             if has_important {
                 let imp_rank = if ua { 7 } else if inner { 6 } else { 5 };
-                matched.push(Matched { key: (imp_rank, r.selector.specificity, r.order), decls, important_pass: true });
+                // Among important rules the first layer wins.
+                matched.push(Matched { key: (imp_rank, NO_LAYER - r.layer, r.selector.specificity, r.order), decls, important_pass: true });
             }
         };
         // Document rules; inside a shadow tree only the UA's apply.
@@ -3753,13 +3819,13 @@ impl<'a> StyleEngine<'a> {
         if pseudo.is_none() {
             let hints = presentational_hints(self.doc, id, el);
             if !hints.is_empty() {
-                matched.push(Matched { key: (1, 0, 0), decls: Arc::new(hints), important_pass: false });
+                matched.push(Matched { key: (1, 0, 0, 0), decls: Arc::new(hints), important_pass: false });
             }
             if let Some(inline) = inline_decls(el) {
                 let inline = Arc::new(inline);
-                matched.push(Matched { key: (4, u32::MAX, 0), decls: inline.clone(), important_pass: false });
+                matched.push(Matched { key: (4, 0, u32::MAX, 0), decls: inline.clone(), important_pass: false });
                 if inline.iter().any(|d| d.important) {
-                    matched.push(Matched { key: (5, u32::MAX, u32::MAX), decls: inline, important_pass: true });
+                    matched.push(Matched { key: (5, u32::MAX, u32::MAX, u32::MAX), decls: inline, important_pass: true });
                 }
             }
         }
@@ -3829,9 +3895,27 @@ impl<'a> StyleEngine<'a> {
 
         let applier = Applier { parent, ctx: &self.ctx, is_root };
         // font-size first, then color (for currentColor), then the rest.
+        // The default size of `monospace` alone is 13px instead of 16px.
+        let is_mono = |f: &[String]| f.len() == 1 && f[0].eq_ignore_ascii_case("monospace");
+        let was_mono = is_mono(&parent.font_family);
+        let mono = match longhands.iter().rev().find(|(n, _)| n == "font-family") {
+            Some((_, v)) => match words(v).as_slice() {
+                [c] if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("inherit")) => was_mono,
+                [c] => c.ident().is_some_and(|i| i.eq_ignore_ascii_case("monospace")),
+                _ => false,
+            },
+            None => was_mono,
+        };
+        const MONO: f32 = 13.0 / 16.0;
+        let inherited = match (was_mono, mono) {
+            (false, true) => parent.font_size * MONO,
+            (true, false) => parent.font_size / MONO,
+            _ => parent.font_size,
+        };
+        s.font_size = inherited;
         if let Some((_, v)) = longhands.iter().rev().find(|(n, _)| n == "font-size") {
             let v = v.clone();
-            applier.font_size(&mut s, &v);
+            applier.font_size(&mut s, &v, inherited, if mono { MONO } else { 1.0 });
         }
         if let Some((_, v)) = longhands.iter().rev().find(|(n, _)| n == "color") {
             let v = v.clone();

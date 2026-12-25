@@ -57,8 +57,8 @@ fn anon_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
     Arc::new(s)
 }
 
-/// Attribute the browser puts on a playing `<video>`: the image key of its
-/// current frame.
+/// Attribute the browser puts on a playing `<video>` or a `<canvas>`: the
+/// image key of its current frame.
 pub const MEDIA_FRAME_ATTR: &str = "data-raccoon-frame";
 
 fn is_replaced_element(name: &str) -> bool {
@@ -173,6 +173,13 @@ impl<'a> Builder<'a> {
             }
             return BoxKind::Replaced;
         }
+        if name == "canvas" {
+            // Drawn on (the browser names the image), or still empty.
+            return match self.doc.element(node).and_then(|e| e.attr(MEDIA_FRAME_ATTR)) {
+                Some(f) => BoxKind::Image { url: Some(f.to_owned()) },
+                None => BoxKind::Replaced,
+            };
+        }
         if is_replaced_element(name) {
             if name == "svg" {
                 return BoxKind::Image { url: self.svg_urls.get(&node).cloned() };
@@ -284,6 +291,10 @@ impl<'a> Builder<'a> {
         b
     }
 
+    fn has_pseudos(&self, n: NodeId) -> bool {
+        self.styles.before.contains_key(&n) || self.styles.after.contains_key(&n)
+    }
+
     /// Children of flex/grid containers: every element child is a blockified
     /// item, and contiguous inline content is wrapped in anonymous items.
     fn build_flex_items(&mut self, b: &mut LayoutBox, node: NodeId) {
@@ -316,8 +327,10 @@ impl<'a> Builder<'a> {
             }
         };
         push_items(self, before, &mut run, &mut out);
-        let children = self.doc.flat_children(node);
-        for c in children {
+        // Children of `display: contents` elements are items as well.
+        let mut children: Vec<NodeId> = self.doc.flat_children(node);
+        children.reverse();
+        while let Some(c) = children.pop() {
             match &self.doc.node(c).data {
                 NodeData::Text(t) => run.push(Item::Text(t.clone(), parent.clone(), node)),
                 NodeData::Element(_) => {
@@ -327,6 +340,10 @@ impl<'a> Builder<'a> {
                     }
                     if let Some(bd) = self.backdrop_box(c) {
                         push_items(self, vec![Item::Abs(bd)], &mut run, &mut out);
+                    }
+                    if style.display == Display::Contents && !self.has_pseudos(c) {
+                        children.extend(self.doc.flat_children(c).into_iter().rev());
+                        continue;
                     }
                     if style.display == Display::Contents {
                         let mut tmp = Vec::new();

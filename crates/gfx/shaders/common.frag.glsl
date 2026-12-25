@@ -36,6 +36,13 @@ float sd_round_box(vec2 p, vec2 b, vec4 r, float shrink) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
 }
 
+// Coverage of a rounded box (half size b) blurred with radius `blur`. The
+// product of the axes is exact for square corners and thin boxes.
+float blurred_box(vec2 p, vec2 b, vec4 radii, float blur) {
+    vec2 a = smoothstep(vec2(-blur), vec2(blur), p + b) - smoothstep(vec2(-blur), vec2(blur), p - b);
+    return min(1.0 - smoothstep(-blur, blur, sd_round_box(p, b, radii, 0.0)), a.x * a.y);
+}
+
 void main() {
     vec2 v_local = v_local_uv.xy;
     vec2 v_uv = v_local_uv.zw;
@@ -47,8 +54,7 @@ void main() {
     if (mode == 0) {
         float blur = v_params.y;
         if (blur > 0.0) {
-            float ds = sd_round_box(v_local, v_half - 2.0 * blur, v_radii, 0.0);
-            mask = 1.0 - smoothstep(-blur, blur, ds);
+            mask = blurred_box(v_local, v_half - 2.0 * blur, v_radii, blur);
         }
         if (v_extra.w > 1.5) {
             // Inset shadow: the area outside the (blurred) hole.
@@ -87,7 +93,7 @@ void main() {
             t = fract(atan(p.x, -p.y) / 6.28318530718 - v_extra.x);
         }
         float blur = v_extra.z;
-        if (blur > 0.0) mask = 1.0 - smoothstep(-blur, blur, d + 2.0 * blur);
+        if (blur > 0.0) mask = blurred_box(v_local, v_half - 2.0 * blur, v_radii, blur);
         float t0 = v_params.z;
         float t1 = v_params.w;
         if ((t < t0 && t0 > -0.5) || (t >= t1 && t1 < 1.5)) discard;

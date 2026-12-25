@@ -41,6 +41,12 @@ fn sd_round_box(p: (f32, f32), b: (f32, f32), r: [f32; 4], shrink: f32) -> f32 {
 }
 
 #[inline]
+/// Coverage of a rounded box (half size `b`) blurred with radius `blur`.
+fn blurred_box(p: (f32, f32), b: (f32, f32), radii: [f32; 4], blur: f32) -> f32 {
+    let axis = |p: f32, b: f32| smoothstep(-blur, blur, p + b) - smoothstep(-blur, blur, p - b);
+    (1.0 - smoothstep(-blur, blur, sd_round_box(p, b, radii, 0.0))).min(axis(p.0, b.0) * axis(p.1, b.1))
+}
+
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -101,8 +107,7 @@ fn shade(inst: &Instance, local: (f32, f32), uv: (f32, f32), pos: (f32, f32), at
         0 => {
             let blur = inst.params[1];
             if blur > 0.0 {
-                let ds = sd_round_box(local, (half.0 - 2.0 * blur, half.1 - 2.0 * blur), inst.radii, 0.0);
-                mask = 1.0 - smoothstep(-blur, blur, ds);
+                mask = blurred_box(local, (half.0 - 2.0 * blur, half.1 - 2.0 * blur), inst.radii, blur);
             }
             if inst.extra[3] > 0.5 {
                 let dh = sd_round_box((local.0 - inst.extra[0], local.1 - inst.extra[1]), uv, inst.color2, 0.0);
@@ -139,7 +144,7 @@ fn shade(inst: &Instance, local: (f32, f32), uv: (f32, f32), pos: (f32, f32), at
             };
             let blur = e[2];
             if blur > 0.0 {
-                mask = 1.0 - smoothstep(-blur, blur, d + 2.0 * blur);
+                mask = blurred_box(local, (half.0 - 2.0 * blur, half.1 - 2.0 * blur), inst.radii, blur);
             }
             let (t0, t1) = (inst.params[2], inst.params[3]);
             if (t < t0 && t0 > -0.5) || (t >= t1 && t1 < 1.5) {

@@ -1042,6 +1042,13 @@ impl LayoutBox {
     // Inline formatting
     // -----------------------------------------------------------------
 
+    /// A flex container's baseline is its first item's; an item without
+    /// one has it at the bottom of its box.
+    fn set_flex_baseline(&mut self, item: &LayoutBox) {
+        self.first_baseline = item.first_baseline.or_else(|| Some(item.border_box().bottom()));
+        self.last_baseline = self.first_baseline;
+    }
+
     fn layout_inline(&mut self, ctx: &mut LayoutCtx, floats: &mut FloatCtx, abs: AbsCb, definite_h: Option<f32>) -> f32 {
         let ifc = self.ifc.take().unwrap();
         let x0 = self.content.x;
@@ -1670,7 +1677,7 @@ impl LayoutBox {
             }
             content_h = y - y0;
             if let Some(first) = order.first() {
-                self.first_baseline = children[*first].first_baseline;
+                self.set_flex_baseline(&children[*first]);
             }
         } else {
             // Column direction.
@@ -1830,7 +1837,7 @@ impl LayoutBox {
             }
             content_h = y.max(used);
             if let Some((i, _)) = placed.first() {
-                self.first_baseline = children[*i].first_baseline;
+                self.set_flex_baseline(&children[*i]);
             }
         }
         self.children = children;

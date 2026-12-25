@@ -2,6 +2,7 @@
 //! The Raccoon browser application (desktop and Android).
 
 pub mod browser;
+pub mod canvas;
 pub mod headless;
 pub mod content;
 pub mod loader;

@@ -416,14 +416,44 @@ pub struct StyleRule {
     pub declarations: Vec<Declaration>,
     /// All of these media query lists must match.
     pub media: Vec<MediaQueryList>,
+    /// The cascade layer it is in: an index into `Stylesheet::layers`.
+    pub layer: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Import {
+    /// Unresolved until absolutized.
+    pub url: String,
+    pub media: Vec<MediaQueryList>,
+    pub layer: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
-    /// `@import` URLs (unresolved), with their media conditions.
-    pub imports: Vec<(String, Vec<MediaQueryList>)>,
+    pub imports: Vec<Import>,
+    /// Full names of the cascade layers (`a.b`), in order of appearance.
+    /// Unnamed ones are called `#n`.
+    pub layers: Vec<String>,
+    /// How many of `layers` come before what the first `@import` brings in.
+    pub first_layers: usize,
     pub font_faces: Vec<FontFaceRule>,
+}
+
+impl Stylesheet {
+    /// The index of layer `name` (None: a new unnamed one) inside `parent`.
+    fn layer(&mut self, parent: Option<u32>, name: Option<&str>) -> u32 {
+        let own = name.map_or_else(|| format!("#{}", self.layers.len()), str::to_owned);
+        let full = match parent {
+            Some(p) => format!("{}.{own}", self.layers[p as usize]),
+            None => own,
+        };
+        let i = self.layers.iter().position(|l| *l == full).unwrap_or_else(|| {
+            self.layers.push(full);
+            self.layers.len() - 1
+        });
+        i as u32
+    }
 }
 
 /// An `@font-face` rule.
@@ -527,11 +557,34 @@ fn parse_font_face(decls: &[Declaration], media: &[MediaQueryList]) -> Option<Fo
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
     let cvs = parse_component_values(src);
     let mut sheet = Stylesheet::default();
-    parse_rule_list(&cvs, &[], &mut sheet, true);
+    parse_rule_list(&cvs, &Scope { media: &[], layer: None, top: true }, &mut sheet);
     sheet
 }
 
-fn parse_rule_list(cvs: &[Cv], media: &[MediaQueryList], sheet: &mut Stylesheet, top: bool) {
+/// Where a rule stands: the conditions and the cascade layer around it.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    media: &'a [MediaQueryList],
+    /// Index into `Stylesheet::layers`.
+    layer: Option<u32>,
+    top: bool,
+}
+
+/// Take an at-rule's prelude and block, from after its name.
+fn take_at_rule<'a>(cvs: &'a [Cv], i: &mut usize) -> (Vec<Cv>, Option<&'a [Cv]>) {
+    let mut prelude = Vec::new();
+    while *i < cvs.len() {
+        *i += 1;
+        match &cvs[*i - 1] {
+            Cv::T(Token::Semicolon) => return (prelude, None),
+            Cv::Block('{', b) => return (prelude, Some(b)),
+            other => prelude.push(other.clone()),
+        }
+    }
+    (prelude, None)
+}
+
+fn parse_rule_list(cvs: &[Cv], at: &Scope, sheet: &mut Stylesheet) {
     let mut i = 0;
     while i < cvs.len() {
         match &cvs[i] {
@@ -539,26 +592,9 @@ fn parse_rule_list(cvs: &[Cv], media: &[MediaQueryList], sheet: &mut Stylesheet,
                 i += 1;
             }
             Cv::T(Token::AtKeyword(name)) => {
-                let name = name.clone();
                 i += 1;
-                let mut prelude = Vec::new();
-                let mut block = None;
-                while i < cvs.len() {
-                    match &cvs[i] {
-                        Cv::T(Token::Semicolon) => {
-                            i += 1;
-                            break;
-                        }
-                        Cv::Block('{', b) => {
-                            block = Some(b);
-                            i += 1;
-                            break;
-                        }
-                        other => prelude.push(other.clone()),
-                    }
-                    i += 1;
-                }
-                at_rule(&name, &prelude, block.map(|b| b.as_slice()), media, sheet, top);
+                let (prelude, block) = take_at_rule(cvs, &mut i);
+                at_rule(name, &prelude, block, at, sheet, &mut |b, at, sheet| parse_rule_list(b, at, sheet));
             }
             _ => {
                 let mut prelude = Vec::new();
@@ -576,25 +612,40 @@ fn parse_rule_list(cvs: &[Cv], media: &[MediaQueryList], sheet: &mut Stylesheet,
                 }
                 if let Some(b) = block {
                     if let Some(selectors) = parse_selector_list(&prelude) {
-                        let (declarations, nested) = parse_declarations_and_nested(b);
-                        if !declarations.is_empty() {
-                            sheet.rules.push(StyleRule { selectors: selectors.clone(), declarations, media: media.to_vec() });
-                        }
-                        // CSS nesting: resolve `&` and implicit descendant nesting.
-                        for (nprelude, nblock) in nested {
-                            let nested_sel = nest_selectors(&selectors, &nprelude);
-                            if let Some(ns) = nested_sel {
-                                let (decls, _) = parse_declarations_and_nested(&nblock);
-                                if !decls.is_empty() {
-                                    sheet.rules.push(StyleRule { selectors: ns, declarations: decls, media: media.to_vec() });
-                                }
-                            }
-                        }
+                        style_rule(&selectors, b, at, sheet, 0);
                     }
                 }
             }
         }
     }
+}
+
+/// A style rule's block: its declarations, then the rules nested in it
+/// (`&`, implied descendants, and conditional at-rules).
+fn style_rule(selectors: &[Selector], block: &[Cv], at: &Scope, sheet: &mut Stylesheet, depth: u32) {
+    let (declarations, nested) = parse_declarations_and_nested(block);
+    if !declarations.is_empty() {
+        sheet.rules.push(StyleRule { selectors: selectors.to_vec(), declarations, media: at.media.to_vec(), layer: at.layer });
+    }
+    if depth > 16 {
+        return;
+    }
+    for (prelude, block) in nested {
+        let start = prelude.iter().position(|c| !c.is_ws()).unwrap_or(0);
+        if let Some(Cv::T(Token::AtKeyword(name))) = prelude.get(start) {
+            if matches!(name.as_str(), "media" | "supports" | "layer" | "container" | "scope") {
+                at_rule(name, &prelude[start + 1..], Some(&block), at, sheet, &mut |b, at, sheet| style_rule(selectors, b, at, sheet, depth + 1));
+            }
+        } else if let Some(ns) = nest_selectors(selectors, &prelude) {
+            style_rule(&ns, &block, at, sheet, depth + 1);
+        }
+    }
+}
+
+/// The names in an `@layer` prelude: `a, b.c`.
+fn layer_names(prelude: &[Cv]) -> Vec<String> {
+    let text: String = prelude.iter().filter(|c| !c.is_ws()).map(|c| c.to_string()).collect();
+    text.split(',').filter(|n| !n.is_empty()).map(str::to_owned).collect()
 }
 
 fn nest_selectors(parents: &[Selector], prelude: &[Cv]) -> Option<Vec<Selector>> {
@@ -621,26 +672,36 @@ fn nest_selectors(parents: &[Selector], prelude: &[Cv]) -> Option<Vec<Selector>>
     }
 }
 
-fn at_rule(
-    name: &str,
-    prelude: &[Cv],
-    block: Option<&[Cv]>,
-    media: &[MediaQueryList],
-    sheet: &mut Stylesheet,
-    top: bool,
-) {
+/// `inner` parses the contents of a conditional group.
+fn at_rule(name: &str, prelude: &[Cv], block: Option<&[Cv]>, at: &Scope, sheet: &mut Stylesheet, inner: &mut dyn FnMut(&[Cv], &Scope, &mut Stylesheet)) {
+    let media = at.media;
+    let nested = Scope { top: false, ..*at };
     match name {
         "media" => {
             if let Some(b) = block {
                 let mut m = media.to_vec();
                 m.push(parse_media_query_list(prelude));
-                parse_rule_list(b, &m, sheet, false);
+                inner(b, &Scope { media: &m, ..nested }, sheet);
             }
         }
         "supports" => {
             if let Some(b) = block {
                 if eval_supports(prelude) {
-                    parse_rule_list(b, media, sheet, false);
+                    inner(b, &nested, sheet);
+                }
+            }
+        }
+        "layer" => {
+            let names = layer_names(prelude);
+            match block {
+                Some(b) => {
+                    let id = sheet.layer(at.layer, names.first().map(String::as_str));
+                    inner(b, &Scope { layer: Some(id), ..nested }, sheet);
+                }
+                None => {
+                    for n in names {
+                        sheet.layer(at.layer, Some(&n));
+                    }
                 }
             }
         }
@@ -651,12 +712,12 @@ fn at_rule(
                 }
             }
         }
-        "layer" | "container" | "scope" | "document" | "-moz-document" => {
+        "container" | "scope" | "document" | "-moz-document" => {
             if let Some(b) = block {
-                parse_rule_list(b, media, sheet, false);
+                inner(b, &nested, sheet);
             }
         }
-        "import" if top => {
+        "import" if at.top => {
             let mut url = None;
             let mut rest = Vec::new();
             for c in prelude {
@@ -670,12 +731,35 @@ fn at_rule(
                     other => rest.push(other.clone()),
                 }
             }
+            // `layer`, `layer(name)` and `supports(..)` come before the media.
+            let mut layer = None;
+            rest.retain(|c| match c {
+                Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("layer") => {
+                    layer = Some(None);
+                    false
+                }
+                Cv::Func(f, args) if f.eq_ignore_ascii_case("layer") => {
+                    layer = Some(layer_names(args).into_iter().next());
+                    false
+                }
+                Cv::Func(f, args) if f.eq_ignore_ascii_case("supports") => {
+                    if !eval_supports(args) && !eval_supports(&[Cv::Block('(', args.clone())]) {
+                        url = None;
+                    }
+                    false
+                }
+                _ => true,
+            });
             if let Some(u) = url {
+                let layer = layer.map(|n| sheet.layer(None, n.as_deref()));
+                if sheet.imports.is_empty() {
+                    sheet.first_layers = sheet.layers.len();
+                }
                 let mut m = media.to_vec();
                 if rest.iter().any(|c| !c.is_ws()) {
                     m.push(parse_media_query_list(&rest));
                 }
-                sheet.imports.push((u, m));
+                sheet.imports.push(Import { url: u, media: m, layer });
             }
         }
         _ => {}
@@ -1631,6 +1715,15 @@ impl MediaQueryList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_conditions_and_layers() {
+        let s = parse_stylesheet("@layer a, b; @import 'x.css' layer(a) print; .a { x: y; @media print { x: z; .b & { x: w } } @layer c { x: v } }");
+        assert_eq!(s.layers, ["a", "b", "c"]);
+        assert_eq!((s.first_layers, s.imports[0].layer, s.imports[0].media.len()), (2, Some(0), 1));
+        let r: Vec<_> = s.rules.iter().map(|r| (r.selectors[0].source.trim().to_owned(), r.media.len(), r.layer)).collect();
+        assert_eq!(r, [(".a".to_owned(), 0, None), (".a".to_owned(), 1, None), (".b .a".to_owned(), 1, None), (".a".to_owned(), 0, Some(2))]);
+    }
 
     #[test]
     fn media_without_space() {

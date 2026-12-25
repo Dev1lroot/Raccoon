@@ -413,6 +413,7 @@ struct Doc {
     timers: HashMap<u32, Timer>,
     next_id: u32,
     raf: bool,
+    canvas: crate::canvas::CanvasHost,
     /// requestIdleCallback is waiting for the event loop to go idle.
     idle: bool,
     out: Vec<Update>,
@@ -765,6 +766,8 @@ struct Content {
     dcl_fired: bool,
     load_fired: bool,
     last_frame: Instant,
+    /// How long the last animation frame's callbacks ran.
+    frame_cost: Duration,
     refresh: Option<(Instant, Url)>,
     hover_node: Option<NodeId>,
     hover_link: Option<Url>,
@@ -847,6 +850,7 @@ impl Content {
             dcl_fired: false,
             load_fired: false,
             last_frame: now,
+            frame_cost: Duration::ZERO,
             refresh: None,
             hover_node: None,
             hover_link: None,
@@ -1078,7 +1082,7 @@ impl Content {
         if self.doc.is_some() && !self.styles_ready {
             at(self.load_started + STYLE_TIMEOUT);
         }
-        if self.need_frame {
+        if self.need_frame && self.visible && self.styles_ready {
             if let Some(l) = self.last_layout {
                 at(l + self.settings.render.relayout_interval());
             } else {
@@ -1105,7 +1109,7 @@ impl Content {
                     at(t.due.max(d.started + min));
                 }
                 if d.raf && self.visible {
-                    at(self.last_frame + self.settings.render.frame_interval());
+                    at(self.last_frame + self.raf_interval());
                 }
                 if d.idle {
                     at(Instant::now() + Duration::from_millis(1));
@@ -1455,6 +1459,9 @@ impl Content {
                     self.pending_images = self.pending_images.saturating_sub(1);
                 }
                 let ok = image.is_some();
+                if let Some(img) = &image {
+                    doc.borrow_mut().canvas.add_image(url.as_str(), img);
+                }
                 match image {
                     Some(img) => doc.borrow_mut().page.set_image_size(&url, img.natural.0, img.natural.1),
                     None => doc.borrow_mut().page.set_image_failed(&url),
@@ -1611,6 +1618,7 @@ impl Content {
             timers: HashMap::new(),
             next_id: 1,
             raf: false,
+            canvas: Default::default(),
             idle: false,
             out: Vec::new(),
             dev_log: self.dev_log.clone(),
@@ -1829,6 +1837,12 @@ impl Content {
     // The work done after each batch of messages
     // ------------------------------------------------------------------
 
+    /// Time between animation frames. Pages whose frames take long get
+    /// fewer of them, so that input and layout keep up on slow machines.
+    fn raf_interval(&self) -> Duration {
+        self.settings.render.frame_interval().max(self.frame_cost * 3 / 2)
+    }
+
     fn tick(&mut self) {
         if self.doc.is_none() {
             return;
@@ -1883,7 +1897,7 @@ impl Content {
                 });
             }
             let raf = self.doc.as_ref().map_or(false, |d| d.borrow().raf);
-            if raf && self.visible && self.last_frame.elapsed() >= self.settings.render.frame_interval() {
+            if raf && self.visible && self.last_frame.elapsed() >= self.raf_interval() {
                 self.last_frame = Instant::now();
                 if let Some(d) = &self.doc {
                     d.borrow_mut().raf = false;
@@ -1893,6 +1907,7 @@ impl Content {
                     f.call::<_, ()>(())?;
                     Ok(())
                 });
+                self.frame_cost = self.last_frame.elapsed();
             }
             self.run_idle_callbacks();
         } else if self.js.is_none() && !self.dcl_fired {
@@ -2332,7 +2347,7 @@ impl Content {
                 end = end.min(t.due);
             }
             if d.raf && self.visible {
-                end = end.min(self.last_frame + self.settings.render.frame_interval());
+                end = end.min(self.last_frame + self.raf_interval());
             }
             if end <= now {
                 return;
@@ -2426,8 +2441,42 @@ impl Content {
         self.flush_out();
     }
 
+    /// Send canvases that scripts drew on to the screen.
+    fn flush_canvases(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let mut d = doc.borrow_mut();
+        // Canvases outside the document are only drawn from.
+        let Doc { canvas, page, .. } = &mut *d;
+        let changed = canvas.changed(&|id| {
+            let mut n = Some(NodeId(id as u32));
+            while let Some(x) = n.filter(|x| (x.0 as usize) < page.doc.nodes.len()) {
+                if x == NodeId::ROOT {
+                    return true;
+                }
+                n = page.doc.composed_parent(x);
+            }
+            false
+        });
+        let mut sent = Vec::new();
+        for (id, img) in changed {
+            let key = format!("{}{}-{}-cv{id}", raccoon_gfx::MEDIA_SCHEME, self.tab, self.nav);
+            let Some(n) = d.valid(id) else { continue };
+            if let Ok(u) = Url::parse(&key) {
+                if d.page.set_canvas(n, &u, img.natural) {
+                    self.need_frame = true;
+                }
+            }
+            sent.push(Update::MediaFrame { nav: self.nav, key: key.into(), image: Arc::new(img) });
+        }
+        drop(d);
+        for u in sent {
+            self.send(u);
+        }
+    }
+
     fn flush_out(&mut self) {
         self.flush_dev();
+        self.flush_canvases();
         let Some(doc) = &self.doc else { return };
         let out = std::mem::take(&mut doc.borrow_mut().out);
         for u in out {
@@ -4904,6 +4953,86 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     def!("timerClear", |d, id: u32| -> () {
         d.timers.remove(&id);
     });
+    // --- canvas -------------------------------------------------------
+    // Paths, styles and states come as numbers (see raccoon_gfx::canvas).
+    // Copied out, so nothing borrows script memory while drawing.
+    fn nums(a: &rquickjs::TypedArray<'_, f32>) -> Vec<f32> {
+        // SAFETY: no JavaScript runs while the bytes are copied.
+        let b = unsafe { a.as_bytes() }.unwrap_or_default();
+        b.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+    def!("cvSize", |d, id: i64, w: u32, h: u32| -> () { d.canvas.size(id, w, h) });
+    def!("cvDrop", |d, id: i64| -> () { d.canvas.drop_canvas(id) });
+    def!("cvSave", |d, id: i64| -> () {
+        if let Some(c) = d.canvas.get(id) {
+            c.save();
+        }
+    });
+    def!("cvRestore", |d, id: i64| -> () {
+        if let Some(c) = d.canvas.get(id) {
+            c.restore();
+        }
+    });
+    def!("cvFill", |d, id: i64, p: rquickjs::TypedArray<'js, f32>, even_odd: bool, style: rquickjs::TypedArray<'js, f32>, st: rquickjs::TypedArray<'js, f32>| -> () { d.canvas.fill(id, &nums(&p), even_odd, &nums(&style), &nums(&st)) });
+    def!("cvStroke", |d, id: i64, p: rquickjs::TypedArray<'js, f32>, style: rquickjs::TypedArray<'js, f32>, st: rquickjs::TypedArray<'js, f32>| -> () { d.canvas.stroke(id, &nums(&p), &nums(&style), &nums(&st)) });
+    def!("cvClip", |d, id: i64, p: rquickjs::TypedArray<'js, f32>, even_odd: bool| -> () { d.canvas.clip(id, &nums(&p), even_odd) });
+    def!("cvHit", |d, p: rquickjs::TypedArray<'js, f32>, even_odd: bool, x: f64, y: f64, st: rquickjs::TypedArray<'js, f32>| -> bool {
+        let st = raccoon_gfx::canvas::State::from_numbers(&nums(&st));
+        raccoon_gfx::canvas::path_from_numbers(&nums(&p)).is_some_and(|p| raccoon_gfx::canvas::hit(&p, even_odd, x as f32, y as f32, st.as_ref()))
+    });
+    def!("cvDraw", |d, id: i64, src: i64, is_canvas: bool, r: rquickjs::TypedArray<'js, f32>, st: rquickjs::TypedArray<'js, f32>| -> () {
+        let from = if is_canvas {
+            Ok(src)
+        } else {
+            let Some(n) = d.valid(src) else { return };
+            let (Some(u), Some(size)) = (d.page.image_url(n), d.page.natural_image_size(n)) else { return };
+            // Pixels of other sites may be shown but not read back.
+            let own = matches!(u.scheme(), "data" | "blob") || u.origin() == d.page.url.origin();
+            Err((u.to_string(), size, own))
+        };
+        d.canvas.draw(id, from, &nums(&r), &nums(&st));
+    });
+    def!("cvText", |d, id: i64, text: String, font: String, at: rquickjs::TypedArray<'js, f32>, outline: bool, style: rquickjs::TypedArray<'js, f32>, st: rquickjs::TypedArray<'js, f32>| -> () {
+        let at = nums(&at);
+        let Doc { canvas, fonts, .. } = &mut *d;
+        if let [x, y, squeeze] = *at.as_slice() {
+            canvas.text(fonts, id, &text, &font, x, y, squeeze, outline, &nums(&style), &nums(&st));
+        }
+    });
+    def!("cvMeasure", |d, font: String, text: String| -> Vec<f64> { crate::canvas::measure(&mut d.fonts, &font, &text) });
+    def!("cvFont", |d, font: String| -> bool { crate::canvas::parse_font(&font).is_some() });
+    def!("cvColor", |d, c: String| -> Vec<f64> {
+        let v = raccoon_engine::css::parse_component_values(&c);
+        let mut v = v.iter().filter(|c| !c.is_ws());
+        match (v.next().and_then(raccoon_engine::values::parse_color), v.next()) {
+            (Some(c), None) => c.unwrap_or(raccoon_engine::Color::BLACK).to_f32().iter().map(|v| *v as f64).collect(),
+            _ => Vec::new(),
+        }
+    });
+    def!("cvReadable", |d, id: i64| -> bool { d.canvas.readable(id) });
+    def!("cvPut", |d, id: i64, data: rquickjs::TypedArray<'js, u8>, w: u32, h: u32, x: i32, y: i32, part: Vec<i32>| -> () {
+        if let (&[a, b, c, e], Some(cv)) = (part.as_slice(), d.canvas.get(id)) {
+            // SAFETY: no JavaScript runs while the pixels are copied.
+            let s = unsafe { data.as_bytes() }.unwrap_or_default();
+            cv.put(s, w, h, x, y, [a, b, c, e]);
+        }
+    });
+    {
+        // Results as ArrayBuffers; None when the page may not read them.
+        let dd = doc.clone();
+        h.set("cvGet", Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i64, x: i32, y: i32, w: u32, h: u32| -> rquickjs::Result<rquickjs::ArrayBuffer<'js>> {
+            let mut d = dd.borrow_mut();
+            let ok = d.canvas.readable(id) && w as u64 * h as u64 <= raccoon_gfx::canvas::MAX_AREA;
+            let v = if ok { d.canvas.get(id).map(|c| c.get(x, y, w, h)) } else { None };
+            rquickjs::ArrayBuffer::new(ctx, v.unwrap_or_default())
+        })?)?;
+        let dd = doc.clone();
+        h.set("cvPng", Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i64| -> rquickjs::Result<rquickjs::ArrayBuffer<'js>> {
+            let mut d = dd.borrow_mut();
+            let v = if d.canvas.readable(id) { d.canvas.get(id).map(|c| c.png()) } else { None };
+            rquickjs::ArrayBuffer::new(ctx, v.unwrap_or_default())
+        })?)?;
+    }
     def!("rafRequest", |d| -> () { d.raf = true });
     def!("idleRequest", |d| -> () { d.idle = true });
 

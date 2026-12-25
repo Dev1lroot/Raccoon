@@ -13,6 +13,7 @@ use raccoon_engine::font::FontContext;
 use raccoon_engine::paint::{self, scale_radii, DisplayItem, GradShape};
 use raccoon_engine::{Color, Rect};
 
+pub mod canvas;
 pub mod soft;
 #[cfg(feature = "gl")]
 pub mod gl;
@@ -331,7 +332,19 @@ struct Shelf {
     y: u32,
     h: u32,
     x: u32,
+    end: u32,
 }
+
+/// An area without shelves yet.
+struct Free {
+    x: u32,
+    y: u32,
+    end: u32,
+    bottom: u32,
+}
+
+/// Images taller than this do not share a shelf.
+const BIG: u32 = 200;
 
 /// RGBA atlas holding glyph coverage (as white + alpha) and images.
 pub struct Atlas {
@@ -342,8 +355,20 @@ pub struct Atlas {
     /// Bumped when the atlas is cleared (backends re-upload everything).
     pub generation: u64,
     shelves: Vec<Shelf>,
+    free: Vec<Free>,
     glyphs: HashMap<GlyphKey, Option<GlyphEntry>>,
     images: HashMap<Arc<str>, ImageEntry>,
+    /// Longest edge of video frames and canvases; shrinks if they do not
+    /// fit together.
+    media_edge: u32,
+    /// Longest edge the image being looked up is drawn at, in pixels.
+    want: u32,
+    /// Source sizes of the live pictures in the atlas, and the places kept
+    /// for them when it was last cleared.
+    live: HashMap<Arc<str>, (u32, u32)>,
+    kept: HashMap<Arc<str>, ImageEntry>,
+    /// Counts down the frames begun since it was cleared.
+    retry: u8,
     overflowed: bool,
 }
 
@@ -355,8 +380,14 @@ impl Atlas {
             dirty: Some((0, 0, size, size)),
             generation: 1,
             shelves: Vec::new(),
+            free: vec![Free { x: 0, y: 0, end: size, bottom: size }],
             glyphs: HashMap::new(),
             images: HashMap::new(),
+            media_edge: size * 2 / 3,
+            want: size,
+            live: HashMap::new(),
+            kept: HashMap::new(),
+            retry: 0,
             overflowed: false,
         }
     }
@@ -367,18 +398,46 @@ impl Atlas {
             return;
         }
         self.size = size;
+        self.media_edge = size * 2 / 3;
+        self.overflowed = false;
         self.pixels = vec![0; (size * size * 4) as usize];
         self.pixels.shrink_to_fit();
         self.clear();
     }
 
     pub fn clear(&mut self) {
-        self.pixels.fill(0);
+        // Full again right after it was cleared: live pictures have to get
+        // smaller. Two of half the atlas size fit side by side.
+        if self.live.is_empty() {
+            self.media_edge = self.size * 2 / 3;
+        } else if self.overflowed && self.retry > 0 {
+            let half = self.size / 2 - 4;
+            self.media_edge = if self.media_edge > half { half } else { (self.media_edge * 3 / 4).max(self.size / 8) };
+        }
+        self.retry = 2;
         self.shelves.clear();
+        self.free = vec![Free { x: 0, y: 0, end: self.size, bottom: self.size }];
         self.glyphs.clear();
         self.images.clear();
         self.dirty = Some((0, 0, self.size, self.size));
         self.generation += 1;
+        // Live pictures are large: give them their places first.
+        self.kept.clear();
+        self.overflowed = false;
+        let mut live: Vec<(Arc<str>, u32, u32)> = std::mem::take(&mut self.live)
+            .into_iter()
+            .map(|(url, (sw, sh))| {
+                let (w, h) = self.fitted_size(&url, sw, sh);
+                (url, w, h)
+            })
+            .collect();
+        live.sort_by_key(|(_, w, h)| std::cmp::Reverse(w * h));
+        for (url, w, h) in live {
+            if let Some((x, y)) = self.alloc(w, h) {
+                self.kept.insert(url, ImageEntry { x, y, w, h });
+            }
+        }
+        self.overflowed = false;
     }
 
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
@@ -388,7 +447,7 @@ impl Atlas {
         }
         let mut best: Option<usize> = None;
         for (i, s) in self.shelves.iter().enumerate() {
-            if s.h >= h && s.h <= h + h / 3 + 4 && self.size - s.x >= w {
+            if s.h >= h && s.h <= h + h / 3 + 4 && s.end - s.x >= w {
                 if best.map_or(true, |b| self.shelves[b].h > s.h) {
                     best = Some(i);
                 }
@@ -400,13 +459,21 @@ impl Atlas {
             s.x += w;
             return Some(pos);
         }
-        let y = self.shelves.last().map_or(0, |s| s.y + s.h);
-        if y + h > self.size {
+        // A new shelf, in the narrowest free area it fits in.
+        let fits = |f: &&mut Free| f.end - f.x >= w && f.bottom - f.y >= h;
+        let Some(f) = self.free.iter_mut().filter(fits).min_by_key(|f| f.end - f.x) else {
             self.overflowed = true;
             return None;
+        };
+        let (x, y, end) = (f.x, f.y, f.end);
+        f.y += h;
+        if h > BIG {
+            // Nothing else may be this tall: the rest is an area of its own.
+            self.free.push(Free { x: x + w, y, end, bottom: y + h });
+        } else {
+            self.shelves.push(Shelf { y, h, x: x + w, end });
         }
-        self.shelves.push(Shelf { y, h, x: w });
-        Some((1, y + 1))
+        Some((x + 1, y + 1))
     }
 
     fn mark_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
@@ -440,17 +507,21 @@ impl Atlas {
             return None;
         }
         if key.bold {
-            // Synthetic bold: dilate horizontally by one pixel.
-            let mut out = vec![0u8; ((w + 1) * h) as usize];
+            // Synthetic bold: smear to the right.
+            let by = raccoon_engine::font::faux_bold(size);
+            let (whole, part) = (by as u32, by.fract());
+            let w2 = w + whole + 1;
+            let mut out = vec![0u8; (w2 * h) as usize];
             for y in 0..h {
-                for x in 0..=w {
-                    let a = if x < w { cov[(y * w + x) as usize] } else { 0 };
-                    let b = if x > 0 { cov[(y * w + x - 1) as usize] } else { 0 };
-                    out[(y * (w + 1) + x) as usize] = a.max(b);
+                let at = |x: i64| if x >= 0 && x < w as i64 { cov[(y * w) as usize + x as usize] } else { 0 };
+                for x in 0..w2 as i64 {
+                    let full = (0..=whole as i64).map(|k| at(x - k)).max().unwrap_or(0);
+                    let edge = at(x - whole as i64) as f32 * (1.0 - part) + at(x - whole as i64 - 1) as f32 * part;
+                    out[(y * w2) as usize + x as usize] = full.max(edge as u8);
                 }
             }
             cov = out;
-            w += 1;
+            w = w2;
         }
         let (mut w, mut h, mut pad) = (w, h, 0);
         if key.blur_q > 0 {
@@ -495,9 +566,13 @@ impl Atlas {
     /// allocating a new one every frame.
     pub fn update_image(&mut self, url: &str, src: &RgbaImage) {
         let Some(e) = self.images.get(url).copied() else { return };
-        if e.w != src.width || e.h != src.height {
+        if self.fitted(url, src) != (e.w, e.h) {
             // Size changed: drop the entry; it is re-added on the next draw.
             self.images.remove(url);
+            return;
+        }
+        if (e.w, e.h) != (src.width, src.height) {
+            self.blit(src, e.x, e.y, e.w, e.h);
             return;
         }
         let row = (src.width * 4) as usize;
@@ -525,7 +600,8 @@ impl Atlas {
             return Some((self.image(url, images.image(url)?)?, (0.0, 0.0)));
         };
         // Reduce first: a blurred copy needs little detail.
-        let edge = if blur > 0.0 { 256 } else { quality::atlas_image_edge() };
+        let want = self.want.max(32).next_power_of_two();
+        let edge = if blur > 0.0 { 256 } else { quality::atlas_image_edge().min(want) };
         let (w, h, pad) = {
             let (iw, ih) = self.fx_size(inner, images)?;
             let k = (edge as f32 / iw.max(ih) as f32).min(1.0);
@@ -533,11 +609,13 @@ impl Atlas {
             (w, h, (blur * w as f32 * 3.0).ceil().min(256.0) as u32)
         };
         let ext = (pad as f32 / w as f32, pad as f32 / h as f32);
-        if let Some(e) = self.images.get(url) {
+        if let Some(e) = self.images.get(url).filter(|e| blur > 0.0 || e.w >= w) {
             return Some((*e, ext));
         }
         let inner: Arc<str> = Arc::from(inner);
+        self.want = w.max(h);
         let (base, inner_ext) = self.image_by_url(&inner, images)?;
+        self.want = want.max(w + 2 * pad).max(h + 2 * pad);
         let mut img = self.copy_out(&base, w, h, pad);
         if let Some(m) = matrix {
             for p in img.pixels.chunks_exact_mut(4) {
@@ -579,23 +657,54 @@ impl Atlas {
     }
 
     fn image(&mut self, url: &Arc<str>, src: &RgbaImage) -> Option<ImageEntry> {
-        if let Some(e) = self.images.get(url) {
-            return Some(*e);
+        let (w, h) = self.fitted(url, src);
+        let old = self.images.get(url).copied();
+        if let Some(e) = old.filter(|e| e.w >= w || url.starts_with(MEDIA_SCHEME)) {
+            return Some(e);
         }
-        // Video frames are sized by the player to fit half the atlas.
-        let edge = if url.starts_with(MEDIA_SCHEME) { self.size / 2 } else { quality::atlas_image_edge().min(self.size / 2) };
-        let scale = (edge as f32 / src.width.max(src.height) as f32).min(1.0);
-        let w = ((src.width as f32 * scale).round() as u32).max(1);
-        let h = ((src.height as f32 * scale).round() as u32).max(1);
-        let e = self.store(src, w, h)?;
+        // New, or drawn larger than before.
+        if url.starts_with(MEDIA_SCHEME) {
+            self.live.insert(url.clone(), (src.width, src.height));
+        }
+        let e = match self.kept.remove(url).filter(|k| (k.w, k.h) == (w, h)) {
+            Some(k) => {
+                self.blit(src, k.x, k.y, w, h);
+                k
+            }
+            None => match self.store(src, w, h) {
+                Some(e) => e,
+                None => return old,
+            },
+        };
         self.images.insert(url.clone(), e);
         Some(e)
     }
 
+    /// The size an image is stored at.
+    fn fitted(&self, url: &str, src: &RgbaImage) -> (u32, u32) {
+        self.fitted_size(url, src.width, src.height)
+    }
+
+    fn fitted_size(&self, url: &str, sw: u32, sh: u32) -> (u32, u32) {
+        let edge = if url.starts_with(MEDIA_SCHEME) {
+            self.media_edge
+        } else {
+            // Up to twice the drawn size, so that most size changes fit.
+            quality::atlas_image_edge().min(self.size / 2).min(self.want.max(32).next_power_of_two())
+        };
+        let scale = (edge as f32 / sw.max(sh) as f32).min(1.0);
+        (((sw as f32 * scale).round() as u32).max(1), ((sh as f32 * scale).round() as u32).max(1))
+    }
+
     /// Copy an image into the atlas at w x h.
     fn store(&mut self, src: &RgbaImage, w: u32, h: u32) -> Option<ImageEntry> {
-        let (kx, ky) = (w as f32 / src.width as f32, h as f32 / src.height as f32);
         let (ax, ay) = self.alloc(w, h)?;
+        self.blit(src, ax, ay, w, h);
+        Some(ImageEntry { x: ax, y: ay, w, h })
+    }
+
+    fn blit(&mut self, src: &RgbaImage, ax: u32, ay: u32, w: u32, h: u32) {
+        let (kx, ky) = (w as f32 / src.width as f32, h as f32 / src.height as f32);
         for y in 0..h {
             for x in 0..w {
                 // Box-filter downscale (or plain copy when scale == 1).
@@ -643,7 +752,6 @@ impl Atlas {
             self.pixels[d..d + row.len()].copy_from_slice(&row);
         }
         self.mark_dirty(ax, ay, w, h);
-        Some(ImageEntry { x: ax, y: ay, w, h })
     }
 
     /// Fetch an RGBA texel (used by the software renderer).
@@ -770,6 +878,9 @@ impl SceneBuilder {
         self.masks.clear();
         self.xf = None;
         self.clip_stack.push(ClipEntry { rect: [0.0, 0.0, width as f32, height as f32], shape: None });
+        if !self.atlas.overflowed {
+            self.atlas.retry = self.atlas.retry.saturating_sub(1);
+        }
         self.atlas.overflowed = false;
         self.new_batch();
     }
@@ -1148,6 +1259,8 @@ impl SceneBuilder {
         if !self.visible(&self.xf.map_or(b, |m| mat_bounds(&m, &b))) {
             return None;
         }
+        let zoom = self.xf.map_or(1.0, |m| m[0].hypot(m[1]).max(m[2].hypot(m[3])));
+        self.atlas.want = (r[2].max(r[3]) * zoom).clamp(1.0, self.atlas.size as f32).ceil() as u32;
         let (e, (ex, ey)) = self.atlas.image_by_url(url, images)?;
         let a = self.atlas.size as f32;
         let r = [r[0] - ex * r[2], r[1] - ey * r[3], r[2] * (1.0 + 2.0 * ex), r[3] * (1.0 + 2.0 * ey)];

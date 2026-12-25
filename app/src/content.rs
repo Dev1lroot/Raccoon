@@ -6010,6 +6010,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         h.set(
             "storageSet",
             Function::new(ctx.clone(), move |kind: String, key: String, value: String| -> bool {
+                dd.borrow().used(Feature::Storage);
                 let o = origin_of(&dd.borrow());
                 let put = |m: &mut HashMap<String, String>| {
                     let used: usize = m.iter().filter(|(k, _)| **k != key).map(|(k, v)| k.len() + v.len()).sum();
@@ -6087,11 +6088,13 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         h.set(
             "idbOrigin",
             Function::new(ctx.clone(), move || -> String {
+                dd.borrow().used(Feature::Storage);
                 let o = origin_of(&dd.borrow());
                 if o.starts_with("null") { String::new() } else { o }
             })?,
         )?;
     }
+    crate::zip::install(ctx, &h)?;
     h.set("idbScript", Function::new(ctx.clone(), || -> String { IDB_JS.to_owned() })?)?;
     h.set("idbList", Function::new(ctx.clone(), |o: String| -> String { crate::idb::list(&o) })?)?;
     h.set("idbLoad", Function::new(ctx.clone(), |o: String, name: String| -> NullOr<String> { NullOr(crate::idb::load(&o, &name)) })?)?;

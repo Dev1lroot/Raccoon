@@ -96,6 +96,36 @@ without giving up logins. The `User-Agent`, client hint headers (`Sec-CH-UA*`),
 `user_agent = custom` and `user_agent_custom = …` in `settings.conf`. A page
 picks the change up when it is reloaded.
 
+## Connection and permissions
+
+The shield at the left end of the address field shows how safe the connection
+is: green (encrypted), grey (this computer or a built-in page), amber (parts
+are not encrypted) or red (nothing is). Click it for the certificate and the
+authority that issued it, the protocol and cipher, what the site uses or
+tried to use, and every server the page has contacted. Permissions can be
+changed there.
+
+Sites have to ask for the camera, microphone, location, notifications and
+reading the clipboard at every privacy level. Above Regular they also have to
+ask for WebGL, WebGPU and WebXR, and a page whose scripts keep the processor
+busy (a miner, for example) is slowed down until you allow it. "Allow" and
+"Block" hold until Raccoon is closed; with a profile, "Always" keeps the
+decision encrypted in the profile. Frames may only ask if the page around
+them lets them.
+
+The camera and microphone are not implemented: after "Allow" a site is told
+that there is no device. The location is what you set in `settings.conf`
+(`location = 52.52, 13.40`); without it sites get no location.
+
+## 3D graphics
+
+WebGL 1 and 2 use the OpenGL ES driver, WebGPU uses Vulkan (through wgpu); the
+drivers are loaded when a page asks for them. Sites are not told the name of
+the graphics card, and above Regular WebGPU claims only what every card has.
+WebXR has "inline" sessions; headsets are not supported. Not there: WebGPU in
+workers and offscreen canvases, video textures, timestamp queries.
+`webgl = false` in `settings.conf` turns all of this off.
+
 ## Profiles
 
 A profile is an encrypted container in `<config>/profiles/<name>/`. The
@@ -315,11 +345,15 @@ JavaScript runs in a per-page QuickJS sandbox with a DOM, events, timers,
 Media: `<video>`/`<audio>` and Media Source Extensions with WebM (VP8, VP9,
 Opus); see *Video and audio*.
 
-Not yet: the contents of `<iframe>` (embedded widgets and reCAPTCHA stay
-empty), YouTube's attestation token (playback stops after ~40 s), H.264/AAC
-and AV1, a native media control bar, seeking in plain files beyond what has
-downloaded, WebSocket, IndexedDB, workers, full CSS Grid, parent/child margin
-collapsing, text selection in pages, a caret inside page text fields.
+Frames (`<iframe>`) run in a thread and script sandbox of their own, with
+`postMessage`, `sandbox`, `X-Frame-Options`/`frame-ancestors` and storage kept
+apart for each site around them. The widgets of reCAPTCHA, hCaptcha and
+Cloudflare Turnstile work with their public test keys. Whether a real check
+lets you through is up to the service, which also looks at the address and at
+how unusual the browser is.
+
+Not yet: camera and microphone capture, headsets, Web Audio, service workers,
+full CSS Grid, parent/child margin collapsing.
 
 ## Shaders
 

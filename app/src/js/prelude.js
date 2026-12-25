@@ -3474,11 +3474,108 @@
       const make = () => new ReadableStream({ start(c) { out.push(c); }, pull, cancel(why) { if (++dropped === 2) return rd.cancel(why); } });
       return [make(), make()];
     }
-    async pipeTo(to) { const rd = this.getReader(), w = to.getWriter(); for (;;) { const { done, value } = await rd.read(); if (done) break; await w.write(value); } await w.close(); }
-    pipeThrough(t) { this.pipeTo(t.writable).catch(() => {}); return t.readable; }
+    async pipeTo(to, { preventClose, preventAbort, preventCancel, signal } = {}) {
+      const rd = this.getReader(), w = to.getWriter(); let stop; const aborted = new Promise((_, no) => { stop = () => no(signal.reason); }); aborted.catch(() => {});
+      if (signal) { if (signal.aborted) stop(); else signal.addEventListener("abort", stop); }
+      try {
+        for (;;) {
+          await Promise.race([w.ready, aborted]);
+          let r; try { r = await Promise.race([rd.read(), aborted, w.closed.then(() => { throw new TypeError("The destination is closed"); })]); } catch (e) { if (this.__rc_s.state === "errored") { if (!preventAbort) await w.abort(e).catch(() => {}); } else { if (!preventCancel) await rd.cancel(e).catch(() => {}); if (signal && signal.aborted && !preventAbort) await w.abort(e).catch(() => {}); } throw e; }
+          if (r.done) break; w.write(r.value).catch(() => {});
+        }
+        if (!preventClose) await w.close();
+      } finally { if (signal) signal.removeEventListener("abort", stop); rd.releaseLock(); w.releaseLock(); }
+    }
+    pipeThrough(t, o) { this.pipeTo(t.writable, o).catch(() => {}); return t.readable; }
+    static from(l) { const i = l[Symbol.asyncIterator] ? l[Symbol.asyncIterator]() : l[Symbol.iterator](); return new ReadableStream({ async pull(c) { const { done, value } = await i.next(); if (done) c.close(); else c.enqueue(await value); }, async cancel(why) { if (i.return) await i.return(why); } }, { highWaterMark: 0 }); }
     async *values() { const rd = this.getReader(); try { for (;;) { const { done, value } = await rd.read(); if (done) return; yield value; } } finally { rd.releaseLock(); } }
     [Symbol.asyncIterator]() { return this.values(); }
   }
+  // Where chunks go, one at a time.
+  class WritableStreamDefaultController {
+    constructor(k, s) { if (k !== CV_KEY) illegal(); hidden(this, "__rc_s", s); }
+    get signal() { return this.__rc_s.stop.signal; }
+    error(e) { sinkFail(this.__rc_s, e); }
+  }
+  const later = () => { const p = {}; p.promise = new Promise((a, b) => { p.resolve = a; p.reject = b; }); p.promise.catch(() => {}); return p; };
+  const sinkFail = (s, e) => { if (s.state === "errored" || s.state === "closed") return; s.state = "errored"; s.error = e; for (const q of s.queue.splice(0)) q.done.reject(e); s.ready.reject(e); if (s.ready.settled) { s.ready = later(); s.ready.reject(e); } s.closed.reject(e); };
+  const sinkReady = s => { const room = s.high - s.size > 0; if (room && !s.ready.settled) { s.ready.settled = true; s.ready.resolve(); } else if (!room && s.ready.settled) s.ready = later(); };
+  const sinkNext = s => {
+    if (s.busy || !s.started || !s.queue.length || s.state === "errored") return;
+    const q = s.queue.shift(); s.busy = true;
+    new Promise(r => r(q.close ? s.sink.close && s.sink.close() : s.sink.write && s.sink.write(q.chunk, s.controller))).then(() => {
+      s.busy = false; if (q.close && s.state !== "errored") { s.state = "closed"; s.closed.resolve(); } else s.size -= q.size; q.done.resolve(); if (s.state === "writable") sinkReady(s); sinkNext(s);
+    }, e => { s.busy = false; q.done.reject(e); sinkFail(s, e); });
+  };
+  const sinkClose = s => { if (s.state === "errored") return Promise.reject(s.error); if (s.state !== "writable") return Promise.reject(new TypeError("The stream is already closing")); s.state = "closing"; const done = later(); s.queue.push({ close: true, done }); sinkNext(s); return done.promise; };
+  const sinkAbort = async (s, why) => { if (s.state === "errored" || s.state === "closed") return; s.stop.abort(why); sinkFail(s, why); if (s.sink.abort) await s.sink.abort(why); };
+  class WritableStreamDefaultWriter {
+    constructor(stream) { const s = stream.__rc_s; if (s.writer) throw new TypeError("The stream is already locked"); s.writer = this; hidden(this, "__rc_s", s); }
+    get closed() { return this.__rc_s ? this.__rc_s.closed.promise : Promise.reject(new TypeError("The writer was released")); }
+    get ready() { return this.__rc_s ? this.__rc_s.ready.promise : Promise.reject(new TypeError("The writer was released")); }
+    get desiredSize() { const s = this.__rc_s; if (!s) throw new TypeError("The writer was released"); return s.state === "errored" ? null : s.state === "closed" ? 0 : s.high - s.size; }
+    write(chunk) {
+      const s = this.__rc_s; if (!s) return Promise.reject(new TypeError("The writer was released")); if (s.state === "errored") return Promise.reject(s.error); if (s.state !== "writable") return Promise.reject(new TypeError("The stream is closed"));
+      let size; try { size = s.measure ? +s.measure(chunk) : 1; } catch (e) { sinkFail(s, e); return Promise.reject(e); }
+      const done = later(); s.size += size; s.queue.push({ chunk, size, done }); sinkReady(s); sinkNext(s); return done.promise;
+    }
+    close() { return this.__rc_s ? sinkClose(this.__rc_s) : Promise.reject(new TypeError("The writer was released")); }
+    abort(why) { return this.__rc_s ? sinkAbort(this.__rc_s, why) : Promise.reject(new TypeError("The writer was released")); }
+    releaseLock() { if (this.__rc_s) this.__rc_s.writer = null; this.__rc_s = null; }
+  }
+  class WritableStream {
+    constructor(sink, strategy) {
+      const s = { sink: sink || {}, high: strategy && strategy.highWaterMark !== undefined ? +strategy.highWaterMark : 1, measure: strategy && strategy.size, size: 0, queue: [], state: "writable", busy: false, started: false, writer: null, stop: new AbortController(), closed: later(), ready: later() };
+      hidden(this, "__rc_s", s); s.controller = new WritableStreamDefaultController(CV_KEY, s); sinkReady(s);
+      const r = s.sink.start ? s.sink.start(s.controller) : undefined; Promise.resolve(r).then(() => { s.started = true; sinkNext(s); }, e => sinkFail(s, e));
+    }
+    get locked() { return !!this.__rc_s.writer; }
+    getWriter() { return new WritableStreamDefaultWriter(this); }
+    close() { return this.locked ? Promise.reject(new TypeError("The stream is locked")) : sinkClose(this.__rc_s); }
+    abort(why) { return this.locked ? Promise.reject(new TypeError("The stream is locked")) : sinkAbort(this.__rc_s, why); }
+  }
+  class TransformStreamDefaultController {
+    constructor(k, s) { if (k !== CV_KEY) illegal(); hidden(this, "__rc_s", s); }
+    get desiredSize() { return this.__rc_s.out.desiredSize; } enqueue(v) { this.__rc_s.wanted = false; this.__rc_s.out.enqueue(v); }
+    error(e) { this.__rc_s.out.error(e); this.__rc_s.into.error(e); } terminate() { const s = this.__rc_s; s.out.close(); s.into.error(new TypeError("The stream was terminated")); }
+  }
+  class TransformStream {
+    constructor(t, inner, outer) {
+      t = t || {}; const s = { out: null, into: null, wake: null }, c = new TransformStreamDefaultController(CV_KEY, s); let begun;
+      // Writing waits until the other side wants more.
+      const room = async () => { while (s.out.desiredSize !== null && s.out.desiredSize <= 0 && !s.wanted) await new Promise(f => { s.wake = f; }); };
+      const readable = new ReadableStream({ start(o) { s.out = o; }, pull() { s.wanted = true; if (s.wake) { s.wake(); s.wake = null; } }, async cancel(why) { s.into.error(why); if (t.cancel) await t.cancel(why); } }, outer || { highWaterMark: 0 });
+      const writable = new WritableStream({ start(i) { s.into = i; return begun = Promise.resolve(t.start ? t.start(c) : undefined); },
+        async write(v) { await room(); try { if (t.transform) await t.transform(v, c); else c.enqueue(v); } catch (e) { s.out.error(e); throw e; } },
+        async close() { try { if (t.flush) await t.flush(c); } catch (e) { s.out.error(e); throw e; } if (s.out.desiredSize !== null) try { s.out.close(); } catch (e) {} },
+        async abort(why) { s.out.error(why); if (t.cancel) await t.cancel(why); } }, inner);
+      hidden(this, "__rc_io", [readable, writable]);
+    }
+    get readable() { return this.__rc_io[0]; } get writable() { return this.__rc_io[1]; }
+  }
+  // A transform with a name of its own.
+  const through = (o, t) => { const s = new TransformStream(t); hidden(o, "__rc_io", s.__rc_io); };
+  class TextDecoderStream {
+    constructor(label, o) { const d = new TextDecoder(label, o); hidden(this, "__rc_d", d); through(this, { transform(b, c) { const t = d.decode(b, { stream: true }); if (t) c.enqueue(t); }, flush(c) { const t = d.decode(); if (t) c.enqueue(t); } }); }
+    get encoding() { return this.__rc_d.encoding; } get fatal() { return this.__rc_d.fatal; } get ignoreBOM() { return this.__rc_d.ignoreBOM; } get readable() { return this.__rc_io[0]; } get writable() { return this.__rc_io[1]; }
+  }
+  class TextEncoderStream {
+    constructor() {
+      let half = ""; // the first part of a surrogate pair
+      through(this, { transform(t, c) { t = half + String(t); half = ""; const l = t.charCodeAt(t.length - 1); if (l >= 0xd800 && l < 0xdc00) { half = t.slice(-1); t = t.slice(0, -1); } if (t) c.enqueue(utf8Encode(t)); }, flush(c) { if (half) c.enqueue(new Uint8Array([0xef, 0xbf, 0xbd])); } });
+    }
+    get encoding() { return "utf-8"; } get readable() { return this.__rc_io[0]; } get writable() { return this.__rc_io[1]; }
+  }
+  const zip = (o, format, pack) => {
+    if (!["gzip", "deflate", "deflate-raw"].includes(format)) throw new TypeError(`'${format}' is not a valid CompressionFormat`);
+    const id = H.zipNew(format, pack), push = (b, end, c) => { const r = H.zipPush(id, b, end); if (!r) throw new TypeError("The compressed data is not valid"); if (r.length) c.enqueue(r); };
+    // In small pieces: a little data can unpack to a lot.
+    through(o, { transform(v, c) { const b = toBytes(v); for (let i = 0; i < b.length; i += 16384) push(b.slice(i, i + 16384), false, c); }, flush(c) { push(new Uint8Array(0), true, c); }, cancel() { H.zipPush(id, new Uint8Array(0), true); } });
+  };
+  class CompressionStream { constructor(f) { zip(this, String(f), true); } get readable() { return this.__rc_io[0]; } get writable() { return this.__rc_io[1]; } }
+  class DecompressionStream { constructor(f) { zip(this, String(f), false); } get readable() { return this.__rc_io[0]; } get writable() { return this.__rc_io[1]; } }
+  class CountQueuingStrategy { constructor(o) { hidden(this, "__rc_n", +o.highWaterMark); } get highWaterMark() { return this.__rc_n; } get size() { return () => 1; } }
+  class ByteLengthQueuingStrategy { constructor(o) { hidden(this, "__rc_n", +o.highWaterMark); } get highWaterMark() { return this.__rc_n; } get size() { return c => c.byteLength; } }
   // The bytes as a stream of one chunk.
   const streamOf = b => new ReadableStream({ start(c) { if (b.length) c.enqueue(b); c.close(); } });
   class Response {
@@ -3837,7 +3934,7 @@
     arrayBuffer() { return Promise.resolve(this.__rc_b.slice().buffer); }
     bytes() { return Promise.resolve(this.__rc_b.slice()); }
     slice(a, b, type) { const x = new Blob([], { type: type || "" }); x.__rc_b = this.__rc_b.slice(a, b); return x; }
-    stream() { const b = this.__rc_b; return { getReader() { let done = false; return { read() { if (done) return Promise.resolve({ done: true, value: undefined }); done = true; return Promise.resolve({ done: false, value: b }); }, releaseLock() {}, cancel() { return Promise.resolve(); } }; } }; }
+    stream() { return streamOf(this.__rc_b); }
   }
   class FileReader extends EventTarget {
     constructor() { super(); this.readyState = 0; this.result = null; this.error = null; for (const e of ["load", "loadend", "loadstart", "error", "abort", "progress"]) this["on" + e] = null; }
@@ -5128,7 +5225,8 @@
   Object.assign(extraInterfaces, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming,
     PerformanceTiming, PerformanceNavigation, EventCounts, Performance });
   extraInterfaces.ShadowRoot = ShadowRoot;
-  Object.assign(extraInterfaces, { ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController });
+  Object.assign(extraInterfaces, { ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController,
+    TransformStream, TransformStreamDefaultController, TextDecoderStream, TextEncoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy });
   Object.assign(extraInterfaces, { TreeWalker, NodeIterator, CustomStateSet });
   Object.assign(extraInterfaces, { CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, TextMetrics, Path2D, ImageData,
     ImageBitmap, OffscreenCanvas, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly });

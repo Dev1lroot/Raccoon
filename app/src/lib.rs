@@ -15,6 +15,7 @@ pub mod memory;
 pub mod media;
 pub mod idb;
 pub mod viewer;
+mod zip;
 pub mod pug;
 pub mod devtools;
 

@@ -125,3 +125,14 @@ fn size_containment_hides_the_content_width() {
     assert_eq!(width(""), 300.0);
     assert_eq!(width("container: card / inline-size;padding:0 5px"), 10.0);
 }
+
+#[test]
+fn custom_property_initial_values() {
+    let one = |css: &str, body: &str| backgrounds(&format!("<style>{css}</style>{body}")).pop().unwrap();
+    let div = "<div class=o><div class=c></div></div>";
+    // `initial` makes a custom property invalid: the fallback is used.
+    assert_eq!(one(".o { --c: rgb(1,0,0) } .c { --c: initial; background: var(--c, rgb(2,0,0)) }", div), (2, 0, 0));
+    // Registered: not inherited, starts at its initial value.
+    let reg = "@property --c { syntax: '*'; inherits: false; initial-value: rgb(3,0,0) }";
+    assert_eq!(one(&format!("{reg} .o {{ --c: rgb(1,0,0) }} .c {{ background: var(--c) }}"), div), (3, 0, 0));
+}

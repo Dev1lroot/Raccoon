@@ -814,6 +814,8 @@ pub struct Cascade {
     /// Some selector depends on siblings (`+`, `~`, `:nth-child`, `:empty`…),
     /// so a change can restyle elements next to it.
     pub has_sibling_rules: bool,
+    /// Registered custom properties (`@property`).
+    properties: Vec<css::PropertyRule>,
 }
 
 /// Dynamic element state used for :hover and friends.
@@ -852,11 +854,17 @@ impl Cascade {
             has_selection_rules: false,
             has_has_rules: false,
             has_sibling_rules: false,
+            properties: Vec::new(),
         };
         let mut order = 0u32;
         for (use_, layers) in sheets.iter().zip(&layers) {
             if use_.names_only {
                 continue;
+            }
+            for p in &use_.sheet.properties {
+                // The last rule for a name counts.
+                c.properties.retain(|q| q.name != p.name);
+                c.properties.push(p.clone());
             }
             for rule in &use_.sheet.rules {
                 if !rule.media.iter().all(|m| m.matches(env)) {
@@ -3864,13 +3872,39 @@ impl<'a> StyleEngine<'a> {
 
         // Custom properties first.
         let mut custom: Option<HashMap<String, Vec<Cv>>> = None;
+        // Registered ones start from their initial value unless inherited.
+        for p in &self.cascade.properties {
+            let old = parent.custom.get(&p.name);
+            if (p.inherits && old.is_some()) || old == p.initial.as_ref() {
+                continue;
+            }
+            let map = custom.get_or_insert_with(|| (*parent.custom).clone());
+            match &p.initial {
+                Some(v) => map.insert(p.name.clone(), v.clone()),
+                None => map.remove(&p.name),
+            };
+        }
         for m in &matched {
             for d in m.decls.iter() {
                 if d.important != m.important_pass || !d.name.starts_with("--") {
                     continue;
                 }
                 let map = custom.get_or_insert_with(|| (*parent.custom).clone());
-                map.insert(d.name.clone(), d.value.clone());
+                let keyword = match words(&d.value).as_slice() {
+                    [c] => c.ident().map(str::to_ascii_lowercase),
+                    _ => None,
+                };
+                let reg = self.cascade.properties.iter().find(|p| p.name == d.name);
+                let value = match keyword.as_deref() {
+                    Some("initial") => reg.and_then(|p| p.initial.clone()),
+                    Some("unset") if reg.map_or(false, |p| !p.inherits) => reg.and_then(|p| p.initial.clone()),
+                    Some("inherit") | Some("unset") => parent.custom.get(&d.name).cloned(),
+                    _ => Some(d.value.clone()),
+                };
+                match value {
+                    Some(v) => map.insert(d.name.clone(), v),
+                    None => map.remove(&d.name),
+                };
             }
         }
         if let Some(map) = custom {

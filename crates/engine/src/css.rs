@@ -438,6 +438,8 @@ pub struct Stylesheet {
     /// How many of `layers` come before what the first `@import` brings in.
     pub first_layers: usize,
     pub font_faces: Vec<FontFaceRule>,
+    /// `@property` rules.
+    pub properties: Vec<PropertyRule>,
 }
 
 impl Stylesheet {
@@ -454,6 +456,14 @@ impl Stylesheet {
         });
         i as u32
     }
+}
+
+/// An `@property` rule: a custom property with a starting value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyRule {
+    pub name: String,
+    pub inherits: bool,
+    pub initial: Option<Vec<Cv>>,
 }
 
 /// An `@font-face` rule.
@@ -703,6 +713,18 @@ fn at_rule(name: &str, prelude: &[Cv], block: Option<&[Cv]>, at: &Scope, sheet: 
                         sheet.layer(at.layer, Some(&n));
                     }
                 }
+            }
+        }
+        "property" => {
+            let name = prelude.iter().find_map(|c| c.ident()).filter(|n| n.starts_with("--"));
+            if let (Some(name), Some(b)) = (name, block) {
+                let decls = parse_declarations(b);
+                let get = |n: &str| decls.iter().find(|d| d.name == n).map(|d| &d.value);
+                sheet.properties.push(PropertyRule {
+                    name: name.to_owned(),
+                    inherits: get("inherits").map_or(false, |v| v.iter().any(|c| c.ident() == Some("true"))),
+                    initial: get("initial-value").cloned(),
+                });
             }
         }
         "font-face" => {

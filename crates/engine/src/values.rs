@@ -126,6 +126,11 @@ impl CalcVal {
 fn calc_term(c: &Cv, ctx: &LenCtx) -> Option<CalcVal> {
     match c {
         Cv::T(Token::Number(n)) => Some(CalcVal::Num(*n)),
+        // Large enough for any use ("as round as possible"), and finite.
+        Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("infinity") => Some(CalcVal::Num(1e6)),
+        Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("-infinity") => Some(CalcVal::Num(-1e6)),
+        Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("pi") => Some(CalcVal::Num(std::f32::consts::PI)),
+        Cv::T(Token::Ident(i)) if i.eq_ignore_ascii_case("e") => Some(CalcVal::Num(std::f32::consts::E)),
         Cv::T(Token::Percentage(p)) => Some(CalcVal::Len(Len::pct(*p))),
         Cv::T(Token::Dimension(v, u)) => Some(CalcVal::Len(Len::px(unit_to_px(*v, u, ctx)?))),
         Cv::Block('(', inner) => calc_sum(inner, ctx),

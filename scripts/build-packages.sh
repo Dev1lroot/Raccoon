@@ -136,8 +136,10 @@ EOF
   local sq="$WORK/$name.squashfs"
   rm -f "$sq"
   mksquashfs "$app" "$sq" -root-owned -noappend -comp zstd -quiet >/dev/null
-  cat "$(appimage_runtime "$aiarch")" "$sq" > "$dest/$name.AppImage"
-  chmod 755 "$dest/$name.AppImage"
+  cat "$(appimage_runtime "$aiarch")" "$sq" > "$dest/.$name.AppImage.new"
+  chmod 755 "$dest/.$name.AppImage.new"
+  # Renamed into place: the old one may be running.
+  mv -f "$dest/.$name.AppImage.new" "$dest/$name.AppImage"
   rm -f "$sq"
   BUILT+=("$dest/$name.deb" "$dest/$name.AppImage")
 }

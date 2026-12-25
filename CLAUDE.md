@@ -18,6 +18,13 @@
 - QuickJS bindings for cross targets are bundled in
   `vendor/rquickjs-sys/src/bindings/` (see `vendor/rquickjs-sys/RACCOON.md`).
 - Plain dev build: `cargo build --release -p raccoon` -> `target/release/raccoon`.
+- Never put build output in `/tmp` or the session scratchpad: `/tmp` is a tmpfs,
+  so it uses up RAM and swap (old Rust builds there once took over 10 GB).
+  This covers `CARGO_TARGET_DIR`, `--target-dir`, and git worktrees or source
+  copies that get built. Use the default `target/`; if a separate one is really
+  needed (other flags, a baseline to compare), use `target/alt-NAME` with an
+  absolute path, and delete it when done. The scratchpad is for small files
+  such as screenshots and logs.
 
 ## Workflow
 

@@ -20,6 +20,7 @@ pub mod html;
 pub mod layout;
 pub mod page;
 pub mod paint;
+pub mod pug;
 pub mod scroll;
 pub mod selection;
 pub mod style;

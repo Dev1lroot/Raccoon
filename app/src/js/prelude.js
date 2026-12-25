@@ -2993,11 +2993,11 @@
     const now = H.now();
     for (const cb of cbs) { try { cb(now); } catch (e) { reportError(e); } }
   };
-  H.hookFetchDone = function (id, status, url, ctype, body, error) {
+  H.hookFetchDone = function (id, status, url, headers, body, error, type) {
     const p = FETCHES.get(id);
     if (!p) return;
     FETCHES.delete(id);
-    p(status, url, ctype, body, error);
+    p(status, url, headers, body, error, type);
   };
   const USER_ACTIVATION = { has: false, at: -1e9 };
   // Mouse input, as Firefox fires it: pointer events before mouse events,
@@ -3213,8 +3213,10 @@
       this.method = (init.method || (src && src.method) || "GET").toUpperCase();
       this.headers = new Headers(init.headers || (src && src.headers));
       this.signal = init.signal || (src && src.signal) || null;
-      this.credentials = init.credentials || "same-origin";
-      this.mode = init.mode || "cors";
+      this.credentials = init.credentials || (src && src.credentials) || "same-origin";
+      this.mode = init.mode || (src && src.mode) || "cors";
+      if (this.mode === "navigate") throw new TypeError("Request: mode 'navigate' is not allowed");
+      if (this.mode === "no-cors" && !/^(GET|HEAD|POST)$/.test(this.method)) throw new TypeError("Request: method " + this.method + " needs CORS");
       this.__rc_body = bodyText(init.body !== undefined ? init.body : src ? src.__rc_body : undefined, this.headers);
     }
     clone() { return new Request(this); }
@@ -3242,12 +3244,13 @@
       }
       const hdrs = []; req.headers.forEach((v, k) => hdrs.push([k, v]));
       const body = req.method === "GET" || req.method === "HEAD" || req.__rc_body === undefined ? undefined : Array.from(toBytes(req.__rc_body));
-      const id = H.fetchStart(req.url, req.method, hdrs, body);
+      const id = H.fetchStart(req.url, req.method, hdrs, body, String(req.mode), String(req.credentials));
       if (id < 0) return reject(new TypeError("Failed to fetch"));
       if (req.signal) req.signal.addEventListener("abort", () => { if (FETCHES.delete(id)) reject(req.signal.reason); });
-      FETCHES.set(id, (status, url, ctype, body, error) => {
-        if (error) reject(new TypeError("Failed to fetch: " + error));
-        else resolve(new Response(body, { status, url, headers: { "content-type": ctype } }));
+      FETCHES.set(id, (status, url, headers, body, error, type) => {
+        // Why is for the console only: it would tell pages about other sites.
+        if (error) { console.error("Request to " + req.url + " failed: " + error); return reject(new TypeError("NetworkError when attempting to fetch resource.")); }
+        const r = new Response(body, { status, url, headers }); r.type = type; resolve(r);
       });
     });
   }
@@ -3335,15 +3338,15 @@
     constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ""; this.responseText = ""; this.response = ""; this.responseType = ""; this.responseURL = ""; this.timeout = 0; this.withCredentials = false; this.__rc_h = {}; this.upload = new EventTarget(); }
     open(method, url) { this.__rc_m = String(method).toUpperCase(); this.__rc_u = new URL(url, G.document.baseURI).href; this.readyState = 1; this.__rc_fire("readystatechange"); }
     setRequestHeader(k, v) { this.__rc_h[k] = v; }
-    getResponseHeader(k) { return String(k).toLowerCase() === "content-type" ? this.__rc_ct || null : null; }
-    getAllResponseHeaders() { return this.__rc_ct ? "content-type: " + this.__rc_ct + "\r\n" : ""; }
+    getResponseHeader(k) { return this.__rc_rh ? this.__rc_rh.get(k) : null; }
+    getAllResponseHeaders() { return this.__rc_rh ? [...this.__rc_rh].map(([k, v]) => k + ": " + v + "\r\n").sort().join("") : ""; }
     overrideMimeType() {}
     abort() { this.__rc_aborted = true; }
     __rc_fire(t) { this.dispatchEvent(new ProgressEvent(t)); }
     send(body) {
-      fetch(this.__rc_u, { method: this.__rc_m, headers: this.__rc_h, body: this.__rc_m === "GET" || this.__rc_m === "HEAD" ? undefined : body }).then(r => Promise.resolve().then(() => {
+      fetch(this.__rc_u, { credentials: this.withCredentials ? "include" : "same-origin", method: this.__rc_m, headers: this.__rc_h, body: this.__rc_m === "GET" || this.__rc_m === "HEAD" ? undefined : body }).then(r => Promise.resolve().then(() => {
         if (this.__rc_aborted) return;
-        this.status = r.status; this.responseURL = r.url; this.__rc_ct = r.headers.get("content-type");
+        this.status = r.status; this.responseURL = r.url; this.__rc_rh = r.headers; this.__rc_ct = r.headers.get("content-type");
         const rt = this.responseType;
         if (rt === "arraybuffer") this.response = r.__rc_bytes().slice().buffer;
         else if (rt === "blob") this.response = new Blob([r.__rc_bytes()], { type: this.__rc_ct || "" });
@@ -3647,7 +3650,7 @@
       const headers = new Headers();
       const body = bodyText(data === undefined ? null : data, headers);
       const hdrs = []; headers.forEach((v, k) => hdrs.push([k, v]));
-      const id = H.fetchStart(abs.href, "POST", hdrs, body === undefined ? undefined : Array.from(toBytes(body)));
+      const id = H.fetchStart(abs.href, "POST", hdrs, body === undefined ? undefined : Array.from(toBytes(body)), "no-cors", "include");
       if (id >= 0) FETCHES.set(id, () => {});
       return id >= 0;
     },

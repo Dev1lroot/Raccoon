@@ -707,14 +707,7 @@ struct UrlLoader {
 impl ModLoader for UrlLoader {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _attrs: Option<rquickjs::loader::ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
         let url = Url::parse(name).map_err(|_| rquickjs::Error::new_loading(name))?;
-        let req = raccoon_net::Request {
-            url,
-            method: "GET".into(),
-            headers: Vec::new(),
-            body: None,
-            dest: raccoon_net::Dest::Script,
-            referrer: Some(self.referrer.clone()),
-        };
+        let req = crate::loader::module_request(url, Some(self.referrer.clone()));
         let resp = raccoon_net::request(&req).map_err(|e| rquickjs::Error::new_loading_message(name, e))?;
         if resp.status >= 400 {
             return Err(rquickjs::Error::new_loading_message(name, format!("HTTP {}", resp.status)));
@@ -1149,8 +1142,8 @@ impl Content {
                 self.referrer = referrer.clone();
                 self.send(Update::Loading(true));
                 match post {
-                    Some(body) => self.loader.document_post(NavId { tab: self.tab, nav }, url, referrer.as_ref(), body),
-                    None => self.loader.document(NavId { tab: self.tab, nav }, url, referrer.as_ref()),
+                    Some(body) => self.loader.document_post(NavId { tab: self.tab, nav }, url, referrer.as_ref(), body, self.settings.javascript),
+                    None => self.loader.document(NavId { tab: self.tab, nav }, url, referrer.as_ref(), self.settings.javascript),
                 }
             }
             Cmd::LoadHtml { nav, url, html } => {
@@ -1159,7 +1152,7 @@ impl Content {
                 self.loading = true;
                 self.anchor = None;
                 self.referrer = None;
-                let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), shared: false };
+                let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), ..Default::default() };
                 self.commit(url, Ok(resp));
             }
             Cmd::Autofill { site, logins, fields } => self.autofill(&site, &logins, &fields),
@@ -1582,7 +1575,7 @@ impl Content {
             Ok(r) => raccoon_net::error_page(r.url.as_str(), &format!("Raccoon can't display files of type \"{}\" yet.", r.mime())),
             Err(e) => raccoon_net::error_page(requested.as_str(), e),
         };
-        let is_doc = matches!(&result, Ok(r) if r.is_html());
+        let is_doc = matches!(&result, Ok(r) if r.is_html() && !r.inert);
         let ok = matches!(&result, Ok(r) if r.status < 400);
         let final_url = result.as_ref().map(|r| r.url.clone()).unwrap_or(requested);
         let referrer = self.referrer.take();
@@ -1682,7 +1675,7 @@ impl Content {
                     d.started_scripts.insert(s.node);
                     if let Some(src) = &s.src {
                         d.pending_scripts += 1;
-                        self.loader.script(nav, src.clone(), Some(&final_url));
+                        self.loader.script(nav, src.clone(), Some(&final_url), s.module);
                     }
                     let job = ScriptJob {
                         node: s.node,
@@ -2106,16 +2099,26 @@ impl Content {
                             Err(e) => eprintln!("raccoon[js tab {}]: fetch {id} failed: {e}", self.tab),
                         }
                     }
-                    let (status, url, ct, body, err) = match result {
+                    let (status, url, headers, body, err, kind) = match result {
+                        // Scripts learn only that there was an answer.
+                        Ok(r) if r.opaque => (0, String::new(), Vec::new(), FetchBody::Text(String::new()), None, "opaque"),
                         Ok(r) => {
+                            let kind = match &self.doc {
+                                Some(d) if d.borrow().page.url.origin() != r.url.origin() => "cors",
+                                _ => "basic",
+                            };
                             let body = if is_textual(&r.content_type) {
                                 FetchBody::Text(raccoon_net::decode_text(&r.body, &r.content_type))
                             } else {
                                 FetchBody::Bytes(r.body)
                             };
-                            (r.status as u32, r.url.to_string(), r.content_type.clone(), body, None)
+                            let mut headers: Vec<Vec<String>> = r.headers.into_iter().map(|(k, v)| vec![k, v]).collect();
+                            if headers.is_empty() && !r.content_type.is_empty() {
+                                headers.push(vec!["content-type".into(), r.content_type.clone()]);
+                            }
+                            (r.status as u32, r.url.to_string(), headers, body, None, kind)
                         }
-                        Err(e) => (0, String::new(), String::new(), FetchBody::Text(String::new()), Some(e)),
+                        Err(e) => (0, String::new(), Vec::new(), FetchBody::Text(String::new()), Some(e), "error"),
                     };
                     self.call_js(move |ctx| {
                         let f: Function = hook(&ctx, "hookFetchDone")?;
@@ -2123,7 +2126,7 @@ impl Content {
                             FetchBody::Text(t) => t.into_js(ctx)?,
                             FetchBody::Bytes(b) => rquickjs::ArrayBuffer::new(ctx.clone(), b)?.into_value(),
                         };
-                        f.call::<_, ()>((id, status, url, ct, body, err))?;
+                        f.call::<_, ()>((id, status, url, headers, body, err, kind))?;
                         Ok(())
                     });
                 }
@@ -5194,7 +5197,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             h.send(raccoon_net::ws::WsCommand::Close(code, reason));
         }
     });
-    def!("fetchStart", |d, url: String, method: String, headers: Vec<Vec<String>>, body: Option<Vec<u8>>| -> i64 {
+    def!("fetchStart", |d, url: String, method: String, headers: Vec<Vec<String>>, body: Option<Vec<u8>>, mode: String, credentials: String| -> i64 {
         let Ok(u) = d.page.base.join(&url) else { return -1 };
         if !matches!(u.scheme(), "http" | "https" | "data") {
             return -1;
@@ -5211,6 +5214,16 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             body,
             dest: raccoon_net::Dest::Empty,
             referrer: Some(d.page.url.clone()),
+            mode: match mode.as_str() {
+                "no-cors" => raccoon_net::Mode::NoCors,
+                "same-origin" => raccoon_net::Mode::SameOrigin,
+                _ => raccoon_net::Mode::Cors,
+            },
+            credentials: match credentials.as_str() {
+                "omit" => raccoon_net::Credentials::Omit,
+                "include" => raccoon_net::Credentials::Include,
+                _ => raccoon_net::Credentials::SameOrigin,
+            },
         };
         if js_log_enabled() {
             let body = req.body.as_ref().map(|b| String::from_utf8_lossy(&b[..b.len().min(3000)]).into_owned()).unwrap_or_default();
@@ -5268,7 +5281,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
                             d.pending_scripts += 1;
                             let nav = d.nav_id();
                             let referrer = d.page.url.clone();
-                            d.loader.script(nav, src.clone(), Some(&referrer));
+                            d.loader.script(nav, src.clone(), Some(&referrer), s.module);
                             d.inserted.push(ScriptJob { node: n, src: Some(src), text: None, module: s.module, failed: false });
                             None
                         }
@@ -5300,7 +5313,11 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     // --- storage ---------------------------------------------------------
     let origin_of = |d: &Doc| match d.page.url.scheme() {
         "file" => "file://".to_string(),
-        _ => d.page.url.origin().ascii_serialization(),
+        // Without an origin (data:), storage is the document's own.
+        _ => match d.page.url.origin() {
+            o if o.is_tuple() => o.ascii_serialization(),
+            _ => format!("null {} {}", d.tab, d.nav),
+        },
     };
     {
         let dd = doc.clone();
@@ -5402,7 +5419,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             "idbOrigin",
             Function::new(ctx.clone(), move || -> String {
                 let o = origin_of(&dd.borrow());
-                if o == "null" { String::new() } else { o }
+                if o.starts_with("null") { String::new() } else { o }
             })?,
         )?;
     }

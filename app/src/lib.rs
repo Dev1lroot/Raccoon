@@ -13,6 +13,7 @@ pub mod memory;
 pub mod media;
 pub mod idb;
 pub mod viewer;
+pub mod pug;
 pub mod devtools;
 
 use raccoon_net::Url;

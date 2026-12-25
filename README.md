@@ -156,6 +156,49 @@ plays. After about 40 s, though, its servers ask for an attestation token
 (YouTube's BotGuard "proof of origin") that Raccoon's script environment
 does not produce yet, and the player stops with "Something went wrong".
 
+## Pug pages
+
+Raccoon opens [Pug](https://pugjs.org) templates like HTML pages, with no
+build step: from the disk, or from a server that sends them as `text/x-pug`.
+
+```pug
+doctype html
+html
+  head
+    title Hello
+  body
+    each name in ['One', 'Two']
+      p Hello, #{name}
+```
+
+- All of the language works: includes, `extends` and blocks, mixins,
+  conditions, loops, code. Filters: `:markdown-it`, `:cdata`, `:verbatim`,
+  `:escape`. Values given to `&attributes` are escaped, unlike in Pug.
+- Template code runs before the page exists, in a JavaScript runtime of its
+  own with no access to the page, network or files, for up to 3 seconds.
+  Nothing passes data in: unknown names are `undefined`. Scripts for the
+  page itself go in `script.` as usual. Templates without code also work with
+  JavaScript turned off.
+- Includes must be on the page's own site. A page from the disk can include
+  other templates, but other types of files only from its own folder.
+- A `.pug` file sent without a type (`application/octet-stream`) is shown, but
+  its page scripts do not run, as visitors may have uploaded it. As
+  `text/plain` it is shown as text.
+- Set the type with `types { text/x-pug pug; }` (nginx) or
+  `AddType text/x-pug .pug` (Apache). Other browsers do not read Pug.
+
+## Separation of sites
+
+- Scripts read other origins only if the server agrees (CORS, with preflight
+  requests, checked again at every redirect).
+- Cookies follow `SameSite` (`Lax` if not given), `Secure`, `HttpOnly` and the
+  `__Host-`/`__Secure-` prefixes, and cannot be set for a public suffix such
+  as `co.uk`.
+- HTTPS pages do not load scripts, styles, fonts or data over plain HTTP.
+- Storage belongs to one origin.
+- Not there yet: Content-Security-Policy, `integrity` checks and a process for
+  each site.
+
 ## Viewers and developer tools
 
 - **JSON and Markdown** open in a viewer instead of as plain text:

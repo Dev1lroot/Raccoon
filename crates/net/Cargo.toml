@@ -15,3 +15,4 @@ base64 = "0.22"
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 webpki-roots = "0.26"
+psl = "2"

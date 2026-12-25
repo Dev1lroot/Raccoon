@@ -312,7 +312,7 @@ pub fn allow_cookies(url: &Url, page: Option<&Url>, top_level: bool) -> bool {
         return true;
     }
     match (page.and_then(|p| p.host_str()), url.host_str()) {
-        (Some(p), Some(u)) => crate::registrable(p) == crate::registrable(u),
+        (Some(p), Some(u)) => crate::isolation::registrable(p) == crate::isolation::registrable(u),
         _ => true,
     }
 }
@@ -323,7 +323,7 @@ pub fn allow_referrer(from: &Url, to: &Url) -> bool {
         return true;
     }
     match (from.host_str(), to.host_str()) {
-        (Some(a), Some(b)) => crate::registrable(a) == crate::registrable(b),
+        (Some(a), Some(b)) => crate::isolation::registrable(a) == crate::isolation::registrable(b),
         _ => false,
     }
 }

@@ -7,13 +7,14 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read;
-use std::sync::{Mutex, OnceLock};
-
-use cookie_store::{CookieStore, RawCookie};
+use std::sync::OnceLock;
 use std::time::Duration;
 
+pub use isolation::{is_loopback, Credentials, Mode};
+use isolation::{Context, Gate};
 pub use url::Url;
 
+mod isolation;
 pub mod privacy;
 pub mod ws;
 
@@ -34,6 +35,18 @@ pub struct Response {
     /// Every server on the way lets all sites read this (`*`), and none
     /// was told who is asking.
     pub shared: bool,
+    /// From another site that was not asked: scripts may know nothing of it.
+    pub opaque: bool,
+    /// The headers scripts may read.
+    pub headers: Vec<(String, String)>,
+    /// A document whose scripts must not run.
+    pub inert: bool,
+}
+
+impl Default for Response {
+    fn default() -> Response {
+        Response { url: Url::parse("about:blank").unwrap(), status: 200, content_type: String::new(), body: Vec::new(), shared: false, opaque: false, headers: Vec::new(), inert: false }
+    }
 }
 
 impl Response {
@@ -170,7 +183,7 @@ fn data_url(url: &Url) -> Result<Response, String> {
     } else {
         decoded
     };
-    Ok(Response { url: url.clone(), status: 200, content_type: mime.to_owned(), body, shared: false })
+    Ok(Response { url: url.clone(), status: 200, content_type: mime.to_owned(), body, ..Response::default() })
 }
 
 fn percent_decode(s: &str) -> Vec<u8> {
@@ -215,12 +228,13 @@ fn file_url(url: &Url) -> Result<Response, String> {
         if !u.path().ends_with('/') {
             u.set_path(&format!("{}/", u.path()));
         }
-        return Ok(Response { url: u, status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), shared: false });
+        return Ok(Response { url: u, status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), ..Response::default() });
     }
     let body = std::fs::read(&path).map_err(|e| e.to_string())?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let ct = match ext.as_str() {
         "html" | "htm" | "xhtml" => "text/html",
+        "pug" | "jade" => "text/x-pug",
         "css" => "text/css",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -232,7 +246,7 @@ fn file_url(url: &Url) -> Result<Response, String> {
         "txt" | "md" | "rs" | "toml" | "c" | "h" | "cpp" | "py" | "json" | "log" | "sh" => "text/plain",
         _ => "application/octet-stream",
     };
-    Ok(Response { url: url.clone(), status: 200, content_type: ct.into(), body, shared: false })
+    Ok(Response { url: url.clone(), status: 200, content_type: ct.into(), body, ..Response::default() })
 }
 
 /// What a request is for; sets the Accept and Sec-Fetch-* headers like a
@@ -245,6 +259,8 @@ pub enum Dest {
     Script,
     /// Web fonts (@font-face).
     Font,
+    /// Audio and video.
+    Media,
     /// fetch()/XMLHttpRequest from a page.
     Empty,
 }
@@ -256,7 +272,7 @@ impl Dest {
             Dest::Style => "text/css,*/*;q=0.1",
             Dest::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
             Dest::Font => "application/font-woff2;q=1.0,application/font-woff;q=0.9,*/*;q=0.8",
-            Dest::Script | Dest::Empty => "*/*",
+            Dest::Script | Dest::Media | Dest::Empty => "*/*",
         }
     }
     fn name(self) -> &'static str {
@@ -266,6 +282,7 @@ impl Dest {
             Dest::Image => "image",
             Dest::Script => "script",
             Dest::Font => "font",
+            Dest::Media => "video",
             Dest::Empty => "empty",
         }
     }
@@ -278,7 +295,7 @@ pub fn fetch(url: &Url) -> Result<Response, String> {
 
 /// Fetch a resource of the given kind on behalf of `referrer`'s page.
 pub fn fetch_as(url: &Url, dest: Dest, referrer: Option<&Url>) -> Result<Response, String> {
-    request(&Request { url: url.clone(), method: "GET".into(), headers: Vec::new(), body: None, dest, referrer: referrer.cloned() })
+    request(&Request { url: url.clone(), method: "GET".into(), headers: Vec::new(), body: None, dest, referrer: referrer.cloned(), mode: if dest == Dest::Font { Mode::Cors } else { Mode::NoCors }, credentials: if dest == Dest::Font { Credentials::SameOrigin } else { Credentials::Include } })
 }
 
 /// A request issued on behalf of a page (navigations, subresources, fetch()).
@@ -290,49 +307,27 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub dest: Dest,
+    /// The page the request is made for.
     pub referrer: Option<Url>,
+    pub mode: Mode,
+    pub credentials: Credentials,
 }
 
 const MAX_REDIRECTS: usize = 10;
-
-fn cookie_jar() -> &'static Mutex<CookieStore> {
-    static JAR: OnceLock<Mutex<CookieStore>> = OnceLock::new();
-    JAR.get_or_init(|| Mutex::new(CookieStore::default()))
-}
-
-fn cookie_header(url: &Url, include_http_only: bool) -> String {
-    let jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
-    jar.matches(url)
-        .into_iter()
-        .filter(|c| include_http_only || !c.http_only().unwrap_or(false))
-        .map(|c| format!("{}={}", c.name(), c.value()))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
 
 /// `document.cookie` getter: cookies visible to scripts on `url`.
 pub fn script_cookies(url: &Url) -> String {
     if !matches!(url.scheme(), "http" | "https") {
         return String::new();
     }
-    cookie_header(url, false)
+    isolation::cookie_header(&isolation::jar(), url, false, Context::SameSite)
 }
 
-/// `document.cookie` setter. HttpOnly cookies cannot be set from script.
+/// `document.cookie` setter.
 pub fn set_script_cookie(url: &Url, cookie: &str) {
-    if !matches!(url.scheme(), "http" | "https") || cookie.len() > 4096 {
-        return;
+    if matches!(url.scheme(), "http" | "https") {
+        isolation::store_cookie(&mut isolation::jar(), cookie, url, Context::SameSite, true);
     }
-    let Ok(raw) = RawCookie::parse(cookie.to_owned()) else { return };
-    if raw.http_only().unwrap_or(false) {
-        return;
-    }
-    let mut jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
-    // Script may not overwrite an HttpOnly cookie either.
-    if jar.matches(url).iter().any(|c| c.name() == raw.name() && c.http_only().unwrap_or(false)) {
-        return;
-    }
-    let _ = jar.insert_raw(&raw, url);
 }
 
 fn is_forbidden_header(name: &str) -> bool {
@@ -352,7 +347,7 @@ pub fn request(r: &Request) -> Result<Response, String> {
     match url.scheme() {
         "about" => {
             let html = about_page(url.path()).ok_or_else(|| format!("unknown page about:{}", url.path()))?;
-            Ok(Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.as_bytes().to_vec(), shared: false })
+            Ok(Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.as_bytes().to_vec(), ..Response::default() })
         }
         // Page source: the inner URL fetched like a navigation, handed back
         // as `application/x-raccoon-source` for the source viewer. Web pages
@@ -376,11 +371,11 @@ pub fn request(r: &Request) -> Result<Response, String> {
                 status: resp.status,
                 content_type: format!("application/x-raccoon-source; type={}", if mime.is_empty() { "text/html" } else { &mime }),
                 body: resp.body,
-                shared: false,
+                ..Response::default()
             })
         }
         "data" => data_url(url),
-        "blob" => blobs().get(url.as_str()).map(|(t, b)| Response { url: url.clone(), status: 200, content_type: t.clone(), body: b.to_vec(), shared: false }).ok_or_else(|| "no such blob".into()),
+        "blob" => blobs().get(url.as_str()).map(|(t, b)| Response { url: url.clone(), status: 200, content_type: t.clone(), body: b.to_vec(), ..Response::default() }).ok_or_else(|| "no such blob".into()),
         "file" => {
             // Pages from the network may not read local files.
             if r.referrer.as_ref().map_or(false, |p| p.scheme() != "file") {
@@ -399,21 +394,47 @@ fn http_request(r: &Request) -> Result<Response, String> {
     if privacy::should_block(&r.url, top_level) {
         return Err(format!("blocked tracker {}", r.url.host_str().unwrap_or("")));
     }
-    // The page the request is made for (for third-party cookie decisions).
-    let page = r.referrer.clone();
+    // The page the request is made for.
+    let page = r.referrer.as_ref();
+    let mut gate = Gate::new(r);
     // Navigations (and their redirects) lose tracking parameters.
     let mut url = if top_level { privacy::clean_url(&r.url) } else { r.url.clone() };
     let mut method = r.method.to_ascii_uppercase();
+    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+        return Err(format!("method {method} is not allowed"));
+    }
     let mut body = r.body.clone();
-    let mut referrer = r.referrer.clone();
+    let mut headers: Vec<(String, String)> = r.headers.iter().filter(|(k, _)| !is_forbidden_header(k)).cloned().collect();
     let mut shared = true;
+    // How far from the page the request has been.
+    let mut site = "none";
     for _ in 0..=MAX_REDIRECTS {
-        let site = match &referrer {
-            None => "none",
-            Some(p) if p.origin() == url.origin() => "same-origin",
-            Some(p) if p.host_str().map(registrable) == url.host_str().map(registrable) => "same-site",
-            Some(_) => "cross-site",
-        };
+        gate.enter(&url)?;
+        if gate.opaque() {
+            if !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+                return Err(format!("method {method} needs CORS"));
+            }
+            headers.retain(|(k, v)| isolation::is_simple(k, v));
+        }
+        if let Some(p) = page.filter(|p| p.scheme() != "about") {
+            let now = match () {
+                _ if p.origin() == url.origin() => "same-origin",
+                _ if isolation::same_site(p, &url) => "same-site",
+                _ => "cross-site",
+            };
+            site = match (site, now) {
+                ("cross-site", _) => "cross-site",
+                ("same-site", "same-origin") => "same-site",
+                _ => now,
+            };
+        }
+        if privacy::should_block(&url, top_level) {
+            return Err(format!("blocked tracker {}", url.host_str().unwrap_or("")));
+        }
+        let origin = gate.origin().unwrap_or_else(|| page.map_or("null".into(), |p| p.origin().ascii_serialization()));
+        if gate.asks() {
+            isolation::preflight(agent(), &url, &method, &headers, &origin, gate.credentials())?;
+        }
         let mut req = agent()
             .request(&method, url.as_str())
             .set("User-Agent", privacy::user_agent())
@@ -422,38 +443,35 @@ fn http_request(r: &Request) -> Result<Response, String> {
             .set("DNT", "1")
             .set("Sec-GPC", "1")
             .set("Sec-Fetch-Dest", dest.name())
-            .set("Sec-Fetch-Mode", match dest {
-                Dest::Document => "navigate",
-                Dest::Image | Dest::Style | Dest::Script => "no-cors",
-                Dest::Empty | Dest::Font => "cors",
+            .set("Sec-Fetch-Mode", match (top_level, r.mode) {
+                (true, _) => "navigate",
+                (_, Mode::NoCors) => "no-cors",
+                (_, Mode::Cors) => "cors",
+                (_, Mode::SameOrigin) => "same-origin",
             })
             .set("Sec-Fetch-Site", site);
-        if dest == Dest::Document {
+        if top_level {
             req = req.set("Sec-Fetch-User", "?1").set("Upgrade-Insecure-Requests", "1");
         }
-        for (k, v) in &r.headers {
-            if !is_forbidden_header(k) {
-                req = req.set(k, v);
-            }
+        for (k, v) in &headers {
+            req = req.set(k, v);
         }
-        if dest == Dest::Empty && method != "GET" && method != "HEAD" {
-            if let Some(p) = &referrer {
-                req = req.set("Origin", &p.origin().ascii_serialization());
-            }
+        if page.is_some() && (gate.asks() || (method != "GET" && method != "HEAD")) {
+            req = req.set("Origin", &origin);
         }
-        if privacy::should_block(&url, top_level) {
-            return Err(format!("blocked tracker {}", url.host_str().unwrap_or("")));
-        }
-        let cookies_ok = privacy::allow_cookies(&url, page.as_ref(), top_level);
-        let cookies = if cookies_ok { cookie_header(&url, true) } else { String::new() };
+        let ctx = Context::of(page, &url, top_level, &method);
+        let cookies_ok = gate.credentials() && privacy::allow_cookies(&url, page, top_level);
+        let cookies = if cookies_ok { isolation::cookie_header(&isolation::jar(), &url, true, ctx) } else { String::new() };
         if !cookies.is_empty() {
             req = req.set("Cookie", &cookies);
         }
-        if let Some(p) = referrer.as_ref().filter(|p| matches!(p.scheme(), "http" | "https")) {
+        if let Some(p) = page.filter(|p| matches!(p.scheme(), "http" | "https")) {
             // strict-origin-when-cross-origin
             let value = if p.origin() == url.origin() {
                 let mut p = p.clone();
                 p.set_fragment(None);
+                let _ = p.set_username("");
+                let _ = p.set_password(None);
                 p.to_string()
             } else {
                 format!("{}/", p.origin().ascii_serialization())
@@ -477,29 +495,41 @@ fn http_request(r: &Request) -> Result<Response, String> {
         shared &= cookies.is_empty() && resp.header("access-control-allow-origin").map_or(false, |v| v.trim() == "*");
         // Keep cookies from every hop, including redirects.
         if cookies_ok {
-            let mut jar = cookie_jar().lock().unwrap_or_else(|e| e.into_inner());
+            // A link's answer comes from the site itself.
+            let ctx = if top_level { Context::SameSite } else { ctx };
+            let mut jar = isolation::jar();
             for h in resp.all("set-cookie") {
-                if let Ok(c) = RawCookie::parse(h.to_owned()) {
-                    let _ = jar.insert_raw(&c, &url);
-                }
+                isolation::store_cookie(&mut jar, h, &url, ctx, false);
             }
         }
+        if gate.asks() {
+            isolation::allows_origin(&resp, &origin, gate.credentials())?;
+        }
         let status = resp.status();
-        if (300..400).contains(&status) && status != 304 {
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(next) = resp.header("location").and_then(|l| url.join(l).ok()) {
-                if matches!(status, 301 | 302 | 303) && method != "GET" && method != "HEAD" {
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(format!("blocked redirect to a {}: address", next.scheme()));
+                }
+                if (matches!(status, 301 | 302) && method == "POST") || (status == 303 && method != "GET" && method != "HEAD") {
                     method = "GET".into();
                     body = None;
+                    headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("content-"));
                 }
-                referrer = Some(url.clone());
+                if next.origin() != url.origin() {
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                }
+                gate.redirect(&url, &next);
                 url = if top_level { privacy::clean_url(&next) } else { next };
                 continue;
             }
         }
+        gate.check(&resp)?;
         let ct = resp.header("content-type").unwrap_or("").to_owned();
+        let headers = if gate.opaque() { Vec::new() } else { isolation::visible_headers(&resp, gate.crossed, gate.credentials()) };
         let mut data = Vec::new();
         resp.into_reader().take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
-        return Ok(Response { url, status, content_type: ct, body: data, shared });
+        return Ok(Response { url, status, content_type: ct, body: data, shared, opaque: gate.opaque(), headers, inert: false });
     }
     Err("too many redirects".into())
 }
@@ -534,16 +564,6 @@ impl Drop for BlobUrls {
         for u in &self.0 {
             all.remove(u);
         }
-    }
-}
-
-/// Rough registrable domain (last two labels) for Sec-Fetch-Site.
-pub(crate) fn registrable(host: &str) -> &str {
-    let mut dots = host.rmatch_indices('.');
-    dots.next();
-    match dots.next() {
-        Some((i, _)) => &host[i + 1..],
-        None => host,
     }
 }
 

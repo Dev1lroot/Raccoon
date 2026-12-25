@@ -34,12 +34,14 @@ pub enum LoadEvent {
 }
 
 enum Kind {
-    Document,
+    /// Whether scripts are on.
+    Document(bool),
     /// A form POST navigation.
-    DocumentPost(raccoon_net::Request),
+    DocumentPost(raccoon_net::Request, bool),
     Stylesheet,
     Image,
-    Script,
+    /// Whether it is a module.
+    Script(bool),
     Font,
     Fetch(u32, raccoon_net::Request),
 }
@@ -81,11 +83,11 @@ impl Loader {
         }
     }
 
-    pub fn document(&self, id: NavId, url: Url, referrer: Option<&Url>) {
-        self.send(id, url, referrer, Kind::Document);
+    pub fn document(&self, id: NavId, url: Url, referrer: Option<&Url>, scripts: bool) {
+        self.send(id, url, referrer, Kind::Document(scripts));
     }
     /// Navigate by submitting a urlencoded form body.
-    pub fn document_post(&self, id: NavId, url: Url, referrer: Option<&Url>, body: Vec<u8>) {
+    pub fn document_post(&self, id: NavId, url: Url, referrer: Option<&Url>, body: Vec<u8>, scripts: bool) {
         let req = raccoon_net::Request {
             url: url.clone(),
             method: "POST".into(),
@@ -93,8 +95,10 @@ impl Loader {
             body: Some(body),
             dest: raccoon_net::Dest::Document,
             referrer: referrer.cloned(),
+            mode: raccoon_net::Mode::NoCors,
+            credentials: raccoon_net::Credentials::Include,
         };
-        self.send(id, url, referrer, Kind::DocumentPost(req));
+        self.send(id, url, referrer, Kind::DocumentPost(req, scripts));
     }
     pub fn stylesheet(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Stylesheet);
@@ -102,8 +106,8 @@ impl Loader {
     pub fn image(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Image);
     }
-    pub fn script(&self, id: NavId, url: Url, referrer: Option<&Url>) {
-        self.send(id, url, referrer, Kind::Script);
+    pub fn script(&self, id: NavId, url: Url, referrer: Option<&Url>, module: bool) {
+        self.send(id, url, referrer, Kind::Script(module));
     }
     pub fn font(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Font);
@@ -124,6 +128,12 @@ impl Drop for Loader {
             let _ = w.join();
         }
     }
+}
+
+/// Modules are fetched with CORS, unlike classic scripts.
+pub fn module_request(url: Url, referrer: Option<Url>) -> raccoon_net::Request {
+    use raccoon_net::{Credentials, Dest, Mode};
+    raccoon_net::Request { url, method: "GET".into(), headers: Vec::new(), body: None, dest: Dest::Script, referrer, mode: Mode::Cors, credentials: Credentials::SameOrigin }
 }
 
 fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
@@ -152,15 +162,17 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
             res.as_ref().ok().filter(|r| r.status < 400).map(|r| raccoon_net::decode_text(&r.body, &r.content_type))
         };
         match kind {
-            Kind::Document => {
+            Kind::Document(scripts) => {
                 let result = fetch_as(&url, Dest::Document, r);
                 let net = record("GET", "document", &url, &result);
+                let result = result.map(|r| crate::pug::render(r, scripts));
                 sink(LoadEvent::Document { id, requested: url, result });
                 sink(net);
             }
-            Kind::DocumentPost(req) => {
+            Kind::DocumentPost(req, scripts) => {
                 let result = raccoon_net::request(&req);
                 let net = record("POST", "document", &url, &result);
+                let result = result.map(|r| crate::pug::render(r, scripts));
                 sink(LoadEvent::Document { id, requested: url, result });
                 sink(net);
             }
@@ -172,8 +184,8 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                 sink(LoadEvent::Stylesheet { id, url, text });
                 sink(net);
             }
-            Kind::Script => {
-                let res = fetch_as(&url, Dest::Script, r);
+            Kind::Script(module) => {
+                let res = if module { raccoon_net::request(&module_request(url.clone(), referrer.clone())) } else { fetch_as(&url, Dest::Script, r) };
                 let net = record("GET", "script", &url, &res);
                 let text = text_of(&res);
                 drop(res);

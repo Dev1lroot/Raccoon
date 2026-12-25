@@ -281,8 +281,10 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
                     method: "GET".into(),
                     headers: vec![("Range".into(), format!("bytes={}-{}", offset, offset + CHUNK - 1))],
                     body: None,
-                    dest: raccoon_net::Dest::Empty,
+                    dest: raccoon_net::Dest::Media,
                     referrer: referrer.clone(),
+                    mode: raccoon_net::Mode::NoCors,
+                    credentials: raccoon_net::Credentials::Include,
                 };
                 let resp = match raccoon_net::request(&req) {
                     Ok(r) if r.status == 206 || r.status == 200 => r,

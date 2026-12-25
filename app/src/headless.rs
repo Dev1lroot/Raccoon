@@ -29,7 +29,7 @@ pub fn load_page(url: &Url, opts: &Options, fonts: &mut FontContext) -> Result<(
         let _ = tx.send(e);
     }));
     let id = NavId { tab: 1, nav: 1 };
-    loader.document(id, url.clone(), None);
+    loader.document(id, url.clone(), None, true);
     let deadline = Instant::now() + opts.timeout;
     let resp = match rx.recv_timeout(opts.timeout).map_err(|e| e.to_string())? {
         LoadEvent::Document { result, .. } => result?,

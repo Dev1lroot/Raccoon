@@ -100,6 +100,9 @@ pub fn connect(url: Url, protocols: Vec<String>, page: Url, on_event: Box<dyn Fn
 }
 
 fn open(url: &Url, protocols: &[String], page: &Url) -> Result<(WebSocket<Box<dyn Stream>>, String, String), String> {
+    if crate::isolation::is_mixed(page, url) {
+        return Err("insecure connection from a secure page".into());
+    }
     let host = url.host_str().ok_or("no host")?.to_owned();
     let secure = url.scheme() == "wss";
     let port = url.port().unwrap_or(if secure { 443 } else { 80 });
@@ -132,7 +135,8 @@ fn open(url: &Url, protocols: &[String], page: &Url) -> Result<(WebSocket<Box<dy
     // Cookies go with the handshake like with any request to the host.
     let http = Url::parse(&url.as_str().replacen("ws", "http", 1)).ok();
     if let Some(http) = http.filter(|u| privacy::allow_cookies(u, Some(page), false)) {
-        let c = crate::cookie_header(&http, true);
+        let ctx = crate::isolation::Context::of(Some(page), &http, false, "GET");
+        let c = crate::isolation::cookie_header(&crate::isolation::jar(), &http, true, ctx);
         if !c.is_empty() {
             set("Cookie", &c);
         }

@@ -301,6 +301,8 @@ pub struct LayoutBox {
     pub kind: BoxKind,
     /// Natively drawn control parts (see [`Widget`]).
     pub widget: Option<Widget>,
+    /// An `<iframe>`.
+    pub frame: bool,
     /// Buttons: content is centred vertically in a taller box.
     pub center_v: bool,
     /// Form controls: their baseline is their text's, even though they
@@ -365,6 +367,7 @@ impl LayoutBox {
         LayoutBox {
             kind,
             widget: None,
+            frame: false,
             center_v: false,
             text_baseline: false,
             baseline_from_bottom: None,

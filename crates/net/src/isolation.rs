@@ -70,6 +70,128 @@ pub(crate) fn is_mixed(page: &Url, url: &Url) -> bool {
     page.scheme() == "https" && matches!(url.scheme(), "http" | "ws") && !is_loopback(url)
 }
 
+// --- frames ---------------------------------------------------------------------
+
+thread_local! {
+    /// The pages around the framed document this thread works for: its
+    /// parent first, the page in the tab last. Empty outside frames.
+    static EMBEDDING: std::cell::RefCell<Vec<Url>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Say which pages surround the document this thread now works for.
+pub fn set_embedding(ancestors: Vec<Url>) {
+    EMBEDDING.with(|e| *e.borrow_mut() = ancestors);
+}
+
+pub fn embedding() -> Vec<Url> {
+    EMBEDDING.with(|e| e.borrow().clone())
+}
+
+/// Is `url` of another site than a page around the current document?
+pub fn third_party(url: &Url) -> bool {
+    EMBEDDING.with(|e| e.borrow().iter().any(|a| !same_site(a, url)))
+}
+
+/// Does a `frame-ancestors` source cover `page`? `own` is the framed URL.
+fn ancestor_matches(source: &str, page: &Url, own: &Url) -> bool {
+    let s = source.to_ascii_lowercase();
+    match s.as_str() {
+        "*" => return matches!(page.scheme(), "http" | "https") || page.scheme() == own.scheme(),
+        "'self'" => return page.origin() == own.origin(),
+        "'none'" => return false,
+        _ => {}
+    }
+    if let Some(scheme) = s.strip_suffix(':') {
+        return page.scheme() == scheme;
+    }
+    let (scheme, rest) = s.split_once("://").map_or((None, s.as_str()), |(a, b)| (Some(a), b));
+    let scheme_ok = match scheme {
+        Some("http") => matches!(page.scheme(), "http" | "https"),
+        Some(x) => page.scheme() == x,
+        None => page.scheme() == own.scheme() || page.scheme() == "https",
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let (host, port) = match host.rsplit_once(':') {
+        Some((h, p)) if p == "*" || p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
+        _ => (host, None),
+    };
+    let have = page.host_str().unwrap_or("").to_ascii_lowercase();
+    let host_ok = match host.strip_prefix("*.") {
+        Some(base) => have.strip_suffix(base).is_some_and(|h| h.ends_with('.')),
+        None => host == "*" || have == host,
+    };
+    let port_ok = match port {
+        Some("*") => true,
+        Some(p) => page.port_or_known_default().map(|v| v.to_string()).as_deref() == Some(p),
+        None => page.port().is_none(),
+    };
+    scheme_ok && host_ok && port_ok
+}
+
+/// May `url` be shown in a frame of `ancestors`? A page that says no is
+/// protected from being overlaid and clicked through (clickjacking).
+pub(crate) fn may_frame(url: &Url, ancestors: &[Url], csp: &[&str], xfo: &[&str]) -> bool {
+    let mut said = false;
+    for policy in csp.iter().flat_map(|p| p.split(',')) {
+        for d in policy.split(';') {
+            let mut w = d.split_ascii_whitespace();
+            if !w.next().is_some_and(|n| n.eq_ignore_ascii_case("frame-ancestors")) {
+                continue;
+            }
+            said = true;
+            let sources: Vec<&str> = w.collect();
+            if !ancestors.iter().all(|a| sources.iter().any(|s| ancestor_matches(s, a, url))) {
+                return false;
+            }
+            break;
+        }
+    }
+    // The newer header replaces the older one.
+    said || xfo.iter().flat_map(|v| v.split(',')).all(|v| match v.trim().to_ascii_lowercase().as_str() {
+        "deny" => false,
+        "sameorigin" => ancestors.iter().all(|a| a.origin() == url.origin()),
+        _ => true,
+    })
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    fn u(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn who_may_frame() {
+        let own = u("https://bank.example/login");
+        let evil = [u("https://evil.example/")];
+        let me = [u("https://bank.example/")];
+        assert!(may_frame(&own, &evil, &[], &[]));
+        assert!(!may_frame(&own, &evil, &[], &["DENY"]));
+        assert!(!may_frame(&own, &me, &[], &["deny"]));
+        assert!(!may_frame(&own, &evil, &[], &["SAMEORIGIN"]));
+        assert!(may_frame(&own, &me, &[], &["SAMEORIGIN"]));
+        assert!(!may_frame(&own, &evil, &["default-src 'self'; frame-ancestors 'self'"], &[]));
+        assert!(may_frame(&own, &evil, &["frame-ancestors https://*.example https://evil.example"], &["DENY"]));
+        assert!(may_frame(&own, &[u("https://a.b.shop.com/")], &["frame-ancestors *.shop.com"], &[]));
+        assert!(!may_frame(&own, &[u("https://notshop.com/")], &["frame-ancestors *.shop.com"], &[]));
+        // Every page around it counts.
+        assert!(!may_frame(&own, &[me[0].clone(), evil[0].clone()], &["frame-ancestors 'self'"], &[]));
+    }
+
+    #[test]
+    fn framed_sites_are_guests() {
+        set_embedding(vec![u("https://shop.example/")]);
+        let bank = u("https://bank.example/");
+        // A framed bank asking its own server still gets no Lax cookies.
+        assert_eq!(Context::of(Some(&bank), &bank, false, "GET"), Context::CrossSite);
+        set_embedding(vec![u("https://www.bank.example/")]);
+        assert_eq!(Context::of(Some(&bank), &bank, false, "GET"), Context::SameSite);
+        set_embedding(Vec::new());
+    }
+}
+
 // --- cookies --------------------------------------------------------------------
 
 /// How a request relates to the site that caused it.
@@ -87,6 +209,9 @@ impl Context {
             // Typed, or from one of the browser's own pages.
             None => Context::SameSite,
             Some(p) if p.scheme() == "about" => Context::SameSite,
+            // Inside a frame, a site is at home only if every page around
+            // it is of the same site.
+            _ if !top_level && third_party(url) => Context::CrossSite,
             Some(p) if same_site(p, url) => Context::SameSite,
             _ if top_level && matches!(method, "GET" | "HEAD") => Context::Link,
             _ => Context::CrossSite,
@@ -304,7 +429,7 @@ pub(crate) struct Gate {
 
 impl Gate {
     pub fn new(r: &Request) -> Gate {
-        let page = r.referrer.clone().filter(|_| r.dest != Dest::Document);
+        let page = r.referrer.clone().filter(|_| !r.dest.navigates());
         Gate { origin: page.as_ref().map(Url::origin), mode: r.mode, credentials: r.credentials, dest: r.dest, page, crossed: false, hidden: false }
     }
 

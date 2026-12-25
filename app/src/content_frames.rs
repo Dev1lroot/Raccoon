@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Frames in a page: `<iframe>` documents, each in a content thread of its
+//! own. This side starts and stops them, puts their display lists into the
+//! page's, and passes input in and requests out.
+
+use super::*;
+use crate::frames::{self, Msg, Place, Sandbox, WinId};
+use raccoon_engine::scroll::ScrollRegion;
+use raccoon_engine::{paint, DisplayItem, Rect};
+
+/// Most frames one document may have.
+const MAX_FRAMES: usize = 48;
+/// Frames hold back the page's `load` event for this long at most.
+pub(super) const LOAD_WAIT: Duration = Duration::from_secs(10);
+/// Scroll containers inside frames, as the browser names them.
+const VIRTUAL: u32 = 0xf000_0000;
+/// The `<select>` of a frame, as the browser names it.
+const FRAME_POPUP: i64 = i64::MAX >> 12;
+
+pub(super) struct Frame {
+    pub window: WinId,
+    pub handle: ContentHandle,
+    nav: u64,
+    /// The `src` or `srcdoc` it was loaded for.
+    key: String,
+    list: Option<Arc<DisplayList>>,
+    height: f32,
+    size: (f32, f32),
+    scroll_y: f32,
+    scrollers: Vec<ScrollRegion>,
+    pub loaded: bool,
+}
+
+pub(super) struct FrameHost {
+    pub frames: HashMap<NodeId, Frame>,
+    /// The document may have gained, lost or changed frames.
+    pub dirty: bool,
+    /// The document has had an `<iframe>` at all.
+    pub any: bool,
+    /// A `loading=lazy` frame waits to come near the viewport.
+    lazy: bool,
+    pub settings: Settings,
+    pub place: Place,
+    pub frozen: Arc<AtomicBool>,
+    /// What `VIRTUAL + i` means: a frame and a node in it (-1: its page).
+    regions: Vec<(NodeId, i64)>,
+}
+
+impl FrameHost {
+    pub fn new(settings: Settings, place: Place, frozen: Arc<AtomicBool>, any: bool) -> FrameHost {
+        FrameHost { frames: HashMap::new(), dirty: any, any, lazy: false, settings, place, frozen, regions: Vec::new() }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.frames.values().any(|f| !f.loaded)
+    }
+
+    fn by_window(&mut self, w: WinId) -> Option<(NodeId, &mut Frame)> {
+        self.frames.iter_mut().find(|(_, f)| f.window == w).map(|(n, f)| (*n, f))
+    }
+
+    pub fn broadcast(&self, c: impl Fn() -> Cmd) {
+        for f in self.frames.values() {
+            f.handle.send(c());
+        }
+    }
+}
+
+enum Source {
+    Url(Url),
+    Html(String),
+}
+
+impl Doc {
+    /// The origin messages and storage go by; "null" for a sandboxed frame.
+    pub(super) fn origin(&self) -> String {
+        if self.opaque() { "null".into() } else { self.page.url.origin().ascii_serialization() }
+    }
+
+    /// A sandboxed frame without its real origin.
+    pub(super) fn opaque(&self) -> bool {
+        !self.frames.place.sandbox.same_origin
+    }
+
+    /// The page's address as other servers may see it in requests.
+    pub(super) fn request_referrer(&self) -> Url {
+        if self.opaque() { Url::parse("data:,").unwrap() } else { self.page.url.clone() }
+    }
+
+    /// What `<iframe>` `n` shows; None for an empty one (about:blank), whose
+    /// window js/prelude.js makes.
+    fn frame_source(&self, n: NodeId) -> Option<(String, Source)> {
+        let e = self.page.doc.element(n)?;
+        if let Some(html) = e.attr("srcdoc") {
+            return Some((format!("doc:{html}"), Source::Html(html.to_owned())));
+        }
+        let src = e.attr("src")?.trim();
+        if src.is_empty() {
+            return None;
+        }
+        let url = self.page.base.join(src).ok()?;
+        let ok = match url.scheme() {
+            "http" | "https" | "data" | "blob" => true,
+            "file" => self.page.url.scheme() == "file",
+            _ => false,
+        };
+        ok.then(|| (format!("src:{url}"), Source::Url(url)))
+    }
+
+    fn iframes(&self) -> Vec<NodeId> {
+        let doc = &self.page.doc;
+        let mut out = Vec::new();
+        let mut stack = vec![NodeId::ROOT];
+        while let Some(n) = stack.pop() {
+            if doc.tag_name(n) == Some("iframe") {
+                out.push(n);
+                continue;
+            }
+            stack.extend(doc.node(n).children.iter().rev().copied());
+            stack.extend(doc.shadow_root(n));
+        }
+        out
+    }
+
+    /// Start, stop and navigate frames as the document says.
+    pub(super) fn sync_frames(&mut self) {
+        if !std::mem::take(&mut self.frames.dirty) || !self.frames.any {
+            return;
+        }
+        let nodes = self.iframes();
+        self.frames.frames.retain(|n, _| nodes.contains(n));
+        self.frames.lazy = false;
+        for n in nodes {
+            let Some((key, source)) = self.frame_source(n) else {
+                self.frames.frames.remove(&n);
+                continue;
+            };
+            let (name, lazy, sandbox, allow) = {
+                let e = self.page.doc.element(n).unwrap();
+                let own = |a: &str| e.attr(a).unwrap_or("").to_owned();
+                (own("name"), own("loading").eq_ignore_ascii_case("lazy"), Sandbox::parse(e.attr("sandbox")), own("allow"))
+            };
+            if let Some(f) = self.frames.frames.get_mut(&n) {
+                frames::set_name(f.window, &name);
+                if f.key == key {
+                    continue;
+                }
+                f.key = key;
+            } else {
+                if self.frames.frames.len() >= MAX_FRAMES || frames::depth(self.frames.place.window) + 1 >= frames::MAX_DEPTH {
+                    continue;
+                }
+                if lazy {
+                    let far = self.page.needs_layout()
+                        || self.page.root_box().is_none()
+                        || self.page.element_rect_page(n, self.scroll_y).map_or(true, |r| r.y > self.scroll_y + 2.5 * self.viewport.1);
+                    if far {
+                        self.frames.lazy = true;
+                        continue;
+                    }
+                }
+                let window = frames::new_id();
+                let place = Place { window, parent: Some(self.frames.place.window), name, sandbox: sandbox.within(self.frames.place.sandbox), allow };
+                let tx = self.inbox.clone();
+                let sink: UpdateSink = Arc::new(move |_, update| {
+                    // The rest is of use only to the browser around a tab.
+                    if !matches!(update, Update::Stats(_) | Update::Title(_) | Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. }) {
+                        let _ = tx.send(Cmd::Frame { window, update });
+                    }
+                });
+                let handle = ContentHandle::spawn_at(place, window, self.loader.clone(), self.frames.settings.clone(), sink, self.visible, self.frames.frozen.clone());
+                self.frames.frames.insert(n, Frame { window, handle, nav: 0, key, list: None, height: 0.0, size: (-1.0, -1.0), scroll_y: 0.0, scrollers: Vec::new(), loaded: false });
+                self.size_frame(n);
+            }
+            let referrer = (!self.opaque()).then(|| self.page.url.clone());
+            match source {
+                Source::Url(url) => self.go_frame(n, url, referrer, None),
+                Source::Html(html) => {
+                    let url = self.page.url.clone();
+                    let Some(f) = self.frames.frames.get_mut(&n) else { continue };
+                    f.nav += 1;
+                    f.loaded = false;
+                    f.scroll_y = 0.0;
+                    f.handle.send(Cmd::LoadHtml { nav: f.nav, url, html });
+                }
+            }
+        }
+    }
+
+    pub(super) fn go_frame(&mut self, n: NodeId, url: Url, referrer: Option<Url>, post: Option<Vec<u8>>) {
+        if !matches!(url.scheme(), "http" | "https" | "data" | "blob" | "file") || (url.scheme() == "file" && self.page.url.scheme() != "file") {
+            return;
+        }
+        let Some(f) = self.frames.frames.get_mut(&n) else { return };
+        f.nav += 1;
+        f.loaded = false;
+        f.scroll_y = 0.0;
+        f.handle.send(Cmd::Navigate { nav: f.nav, url, referrer, post });
+    }
+
+    /// The content box of an `<iframe>`, in viewport coordinates.
+    pub(super) fn frame_box(&mut self, n: NodeId) -> Option<Rect> {
+        let sy = self.scroll_y;
+        let r = self.page.element_rect_page(n, sy)?;
+        let st = self.page.computed_style(n)?;
+        let [bt, br, bb, bl] = st.border_width;
+        let [pt, pr, pb, pl] = [0, 1, 2, 3].map(|i| st.padding[i].px);
+        Some(Rect::new(r.x + bl + pl, r.y - sy + bt + pt, (r.w - bl - br - pl - pr).max(0.0), (r.h - bt - bb - pt - pb).max(0.0)))
+    }
+
+    fn size_frame(&mut self, n: NodeId) {
+        if self.page.root_box().is_none() || self.page.needs_layout() {
+            return;
+        }
+        let (w, h) = self.frame_box(n).map_or((0.0, 0.0), |r| (r.w, r.h));
+        if let Some(f) = self.frames.frames.get_mut(&n).filter(|f| f.size != (w, h)) {
+            f.size = (w, h);
+            f.handle.send(Cmd::Viewport { w, h });
+        }
+    }
+
+    /// After layout: tell frames their sizes, and put their contents into
+    /// the page's display list.
+    pub(super) fn compose(&mut self, list: DisplayList) -> DisplayList {
+        if self.frames.lazy {
+            self.frames.dirty = true;
+            self.sync_frames();
+        }
+        if self.frames.frames.is_empty() {
+            return list;
+        }
+        for n in self.frames.frames.keys().copied().collect::<Vec<_>>() {
+            self.size_frame(n);
+        }
+        let mut items = Vec::with_capacity(list.items.len());
+        for it in list.items {
+            match it {
+                DisplayItem::Frame { rect, node } => {
+                    if let Some((f, l)) = self.frames.frames.get(&NodeId(node)).and_then(|f| Some((f, f.list.as_ref()?))) {
+                        paint::embed(&mut items, rect, l, f.scroll_y);
+                    }
+                }
+                it => items.push(it),
+            }
+        }
+        DisplayList { items, ..list }
+    }
+
+    /// Scroll containers in frames, for the mouse wheel.
+    pub(super) fn frame_regions(&mut self, out: &mut Vec<ScrollRegion>) {
+        self.frames.regions.clear();
+        let mut nodes: Vec<NodeId> = self.frames.frames.keys().copied().collect();
+        nodes.sort();
+        for n in nodes {
+            let Some(b) = self.frame_box(n) else { continue };
+            let port = Rect::new(b.x, b.y + self.scroll_y, b.w, b.h);
+            let f = &self.frames.frames[&n];
+            let max = (f.height - b.h).max(0.0);
+            if max > 1.0 {
+                out.push(ScrollRegion { node: NodeId(VIRTUAL + self.frames.regions.len() as u32), rect: port, fixed: false, user: true, x: 0.0, y: f.scroll_y, max_x: 0.0, max_y: max });
+                self.frames.regions.push((n, -1));
+            }
+            for r in &f.scrollers {
+                let dy = if r.fixed { 0.0 } else { f.scroll_y };
+                let (x0, y0) = ((r.rect.x + port.x).max(port.x), (r.rect.y + port.y - dy).max(port.y));
+                let (x1, y1) = ((r.rect.right() + port.x).min(port.right()), (r.rect.bottom() + port.y - dy).min(port.bottom()));
+                if x1 > x0 && y1 > y0 {
+                    out.push(ScrollRegion { node: NodeId(VIRTUAL + self.frames.regions.len() as u32), rect: Rect::new(x0, y0, x1 - x0, y1 - y0), fixed: false, ..*r });
+                    self.frames.regions.push((n, r.node.0 as i64));
+                }
+            }
+        }
+    }
+}
+
+impl Content {
+    /// The frame at a point of the viewport, and the point in it.
+    fn frame_at(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
+        let doc = self.doc.as_ref()?;
+        let mut d = doc.borrow_mut();
+        if d.frames.frames.is_empty() || d.page.root_box().is_none() {
+            return None;
+        }
+        let n = element_at(&d, x, y).filter(|n| d.frames.frames.contains_key(n))?;
+        let b = d.frame_box(n)?;
+        b.contains(x, y).then_some((n, x - b.x, y - b.y))
+    }
+
+    fn local(&self, n: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+        let b = self.doc.as_ref()?.borrow_mut().frame_box(n)?;
+        Some((x - b.x, y - b.y))
+    }
+
+    fn to_frame(&self, n: NodeId, c: Cmd) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        let d = doc.borrow();
+        d.frames.frames.get(&n).map(|f| f.handle.send(c)).is_some()
+    }
+
+    /// Input that belongs to a frame goes there. Returns what is left for
+    /// the page itself.
+    pub(super) fn route_input(&mut self, c: Cmd) -> Option<Cmd> {
+        match c {
+            Cmd::PointerMove { x, y } => {
+                let over = match self.frame_press {
+                    Some(n) => self.local(n, x, y).map(|(x, y)| (n, x, y)),
+                    None if self.drag.is_some() => None,
+                    None => self.frame_at(x, y),
+                };
+                let old = std::mem::replace(&mut self.frame_hover, over.map(|o| o.0));
+                if let Some(o) = old.filter(|o| Some(*o) != self.frame_hover) {
+                    self.to_frame(o, Cmd::PointerLeave);
+                }
+                if let Some((n, lx, ly)) = over {
+                    self.to_frame(n, Cmd::PointerMove { x: lx, y: ly });
+                    if self.frame_press.is_some() {
+                        return None;
+                    }
+                }
+                Some(c)
+            }
+            Cmd::PointerLeave => {
+                if let Some(n) = self.frame_hover.take() {
+                    self.to_frame(n, Cmd::PointerLeave);
+                }
+                Some(c)
+            }
+            Cmd::MouseDown { x, y, button, mods } => {
+                let Some((n, lx, ly)) = self.frame_at(x, y) else {
+                    self.leave_frame();
+                    return Some(c);
+                };
+                self.leave_frame_unless(n);
+                self.frame_press = Some(n);
+                self.frame_focus = Some(n);
+                self.set_page_focus(Some(n));
+                self.to_frame(n, Cmd::MouseDown { x: lx, y: ly, button, mods });
+                None
+            }
+            Cmd::Click { x, y, button, mods } => match self.frame_press.take() {
+                Some(n) => {
+                    if let Some((lx, ly)) = self.local(n, x, y) {
+                        self.to_frame(n, Cmd::Click { x: lx, y: ly, button, mods });
+                    }
+                    None
+                }
+                None => Some(c),
+            },
+            Cmd::ContextMenu { x, y } => match self.frame_at(x, y) {
+                Some((n, x, y)) => {
+                    self.leave_frame_unless(n);
+                    self.frame_focus = Some(n);
+                    self.to_frame(n, Cmd::ContextMenu { x, y });
+                    None
+                }
+                None => Some(c),
+            },
+            Cmd::Key { .. } | Cmd::Edit(_) => match self.frame_focus {
+                Some(n) if self.doc.as_ref().is_some_and(|d| d.borrow().frames.frames.contains_key(&n)) => {
+                    self.to_frame(n, c);
+                    None
+                }
+                _ => Some(c),
+            },
+            Cmd::SelectChoose { node: FRAME_POPUP, option, toggle } => {
+                if let Some((n, node)) = self.frame_popup.take() {
+                    self.to_frame(n, Cmd::SelectChoose { node, option, toggle });
+                }
+                None
+            }
+            Cmd::ScrollBox { node, dx, dy } if node >= VIRTUAL as i64 => {
+                if let Some(doc) = self.doc.clone() {
+                    let mut d = doc.borrow_mut();
+                    let Some(&(n, inner)) = d.frames.regions.get((node - VIRTUAL as i64) as usize) else { return None };
+                    let Some(f) = d.frames.frames.get_mut(&n) else { return None };
+                    if inner >= 0 {
+                        f.handle.send(Cmd::ScrollBox { node: inner, dx, dy });
+                    } else {
+                        let y = (f.scroll_y + dy).clamp(0.0, (f.height - f.size.1).max(0.0));
+                        if y != f.scroll_y {
+                            f.scroll_y = y;
+                            f.handle.send(Cmd::Scroll(y));
+                            self.need_frame = true;
+                        }
+                    }
+                }
+                None
+            }
+            c => Some(c),
+        }
+    }
+
+    fn leave_frame_unless(&mut self, n: NodeId) {
+        if self.frame_focus.is_some_and(|f| f != n) {
+            self.leave_frame();
+        }
+    }
+
+    /// Keyboard focus leaves the frame that has it.
+    fn leave_frame(&mut self) {
+        if let Some(n) = self.frame_focus.take() {
+            self.to_frame(n, Cmd::Unfocus);
+            self.send(Update::Editing(self.editing));
+        }
+    }
+
+    /// Something happened in a frame.
+    pub(super) fn on_frame(&mut self, window: WinId, update: Update) {
+        let Some(doc) = self.doc.clone() else { return };
+        let mut d = doc.borrow_mut();
+        let popups = d.frames.place.sandbox.popups;
+        let Some((n, f)) = d.frames.by_window(window) else { return };
+        match update {
+            Update::Frame { nav, list, height } if nav == f.nav => {
+                f.list = Some(list);
+                f.height = height;
+                let y = f.scroll_y.min((height - f.size.1).max(0.0));
+                if y != f.scroll_y {
+                    f.scroll_y = y;
+                    f.handle.send(Cmd::Scroll(y));
+                }
+                self.need_frame = true;
+            }
+            // Pictures are drawn by the window, whoever loaded them.
+            Update::MediaFrame { nav, key, image } if nav == f.nav => self.send(Update::MediaFrame { nav: self.nav, key, image }),
+            Update::Loading(false) if !f.loaded => {
+                f.loaded = true;
+                self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "load".into(), init: "{}".into() });
+            }
+            Update::ScrollTo(y) => {
+                f.scroll_y = y.clamp(0.0, (f.height - f.size.1).max(0.0));
+                self.need_frame = true;
+            }
+            Update::Scrollers(r) => {
+                f.scrollers = r;
+                self.need_frame = true;
+            }
+            Update::Navigate { url, new_tab: false, referrer, post, .. } => d.go_frame(n, url, referrer, post),
+            u @ Update::Navigate { .. } if popups => self.send(u),
+            Update::SelectPopup { node, rect, items, selected, font_size } => {
+                self.frame_popup = Some((n, node));
+                if let Some(b) = d.frame_box(n) {
+                    self.send(Update::SelectPopup { node: FRAME_POPUP, rect: [rect[0] + b.x, rect[1] + b.y, rect[2], rect[3]], items, selected, font_size });
+                }
+            }
+            Update::ContextMenu { x, y, info } => {
+                if let Some(b) = d.frame_box(n) {
+                    self.send(Update::ContextMenu { x: x + b.x, y: y + b.y, info });
+                }
+            }
+            u @ Update::Editing(_) if self.frame_focus == Some(n) => self.send(u),
+            Update::Fullscreen(on) => {
+                d.page.set_fullscreen(on.then_some(n));
+                self.need_frame = true;
+                self.send(Update::Fullscreen(on));
+            }
+            u @ (Update::Hover { .. } | Update::Copy(_) | Update::FormSubmitted { .. } | Update::Playing(_)) => self.send(u),
+            _ => {}
+        }
+    }
+
+    /// Follow a link or submit a form into another window (`target`).
+    /// False if it is for this one.
+    pub(super) fn go_target(&mut self, target: &str, url: &Url, referrer: &Option<Url>, post: &Option<Vec<u8>>) -> bool {
+        let place = &self.place;
+        let to = match target.to_ascii_lowercase().as_str() {
+            "" | "_self" | "_blank" => return false,
+            "_top" => frames::top(place.window),
+            "_parent" => place.parent.unwrap_or(place.window),
+            // A frame of this page or of a page around it.
+            _ => {
+                let mut at = Some(place.window);
+                loop {
+                    let Some(w) = at else { return false };
+                    if let Some((_, c)) = frames::children(w).into_iter().find(|(n, _)| n == target) {
+                        break c;
+                    }
+                    at = frames::parent(w);
+                }
+            }
+        };
+        if to == place.window {
+            return false;
+        }
+        if place.sandbox.top_navigation || frames::parent(to).is_some() {
+            frames::send(to, Cmd::Go { url: url.clone(), referrer: referrer.clone(), post: post.clone(), replace: false });
+        }
+        true
+    }
+}
+
+/// Numbers of windows and ports go to scripts as doubles.
+fn id(v: f64) -> u64 {
+    v as u64
+}
+
+fn message(json: String, buffers: Vec<rquickjs::TypedArray<'_, u8>>, ports: Vec<f64>) -> Msg {
+    // SAFETY: no JavaScript runs while the bytes are copied.
+    let buffers = buffers.iter().map(|b| unsafe { b.as_bytes() }.unwrap_or_default().to_vec()).collect();
+    Msg { json, buffers, ports: ports.into_iter().map(id).collect() }
+}
+
+/// What js/prelude.js needs to reach other windows.
+pub(super) fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>, doc: &Rc<RefCell<Doc>>) -> rquickjs::Result<()> {
+    macro_rules! def {
+        ($name:literal, |$d:ident $(, $a:ident : $t:ty)*| -> $ret:ty $body:block) => {{
+            let dd = doc.clone();
+            h.set($name, Function::new(ctx.clone(), move |$($a: $t),*| -> $ret {
+                #[allow(unused_mut, unused_variables)]
+                let mut $d = dd.borrow_mut();
+                $body
+            })?)?;
+        }};
+    }
+    // [this window, its parent (0: none), the top one]
+    def!("winSelf", |d| -> Vec<f64> {
+        let w = d.frames.place.window;
+        vec![w as f64, d.frames.place.parent.unwrap_or(0) as f64, frames::top(w) as f64]
+    });
+    def!("winOrigin", |d| -> String { d.origin() });
+    def!("winName", |d| -> String { d.frames.place.name.clone() });
+    def!("winOpen", |_d, w: f64| -> bool { frames::exists(id(w)) });
+    def!("winParent", |_d, w: f64| -> f64 { frames::parent(id(w)).unwrap_or(0) as f64 });
+    // Name and window of each child, one after the other.
+    def!("winChildren", |_d, w: f64| -> Vec<String> { frames::children(id(w)).into_iter().flat_map(|(n, c)| [n, c.to_string()]).collect() });
+    def!("winPost", |d, w: f64, target: String, json: String, buffers: Vec<rquickjs::TypedArray<'js, u8>>, ports: Vec<f64>| -> () {
+        let c = Cmd::Message { from: d.frames.place.window, origin: d.origin(), target, msg: message(json, buffers, ports) };
+        frames::send(id(w), c);
+    });
+    // Another window's `location = ...`. A frame may move the page it is in
+    // only if the user just did something in it.
+    def!("winGo", |d, w: f64, url: String, replace: bool| -> () {
+        let Ok(url) = d.page.base.join(&url) else { return };
+        let mine = frames::children(d.frames.place.window).iter().any(|(_, c)| *c == id(w));
+        let acted = d.last_input.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if mine || (acted && d.frames.place.sandbox.top_navigation) {
+            let referrer = (!d.opaque()).then(|| d.page.url.clone());
+            frames::send(id(w), Cmd::Go { url, referrer, post: None, replace });
+        }
+    });
+    // The window of an <iframe> (0: none of its own), started if need be.
+    def!("frameWin", |d, node: i64| -> f64 {
+        d.sync_frames();
+        d.valid(node).and_then(|n| d.frames.frames.get(&n)).map_or(0, |f| f.window) as f64
+    });
+    def!("portPair", |_d| -> Vec<f64> {
+        let (a, b) = frames::port_pair();
+        vec![a as f64, b as f64]
+    });
+    def!("portOwn", |d, p: f64, own: bool| -> () { frames::port_own(id(p), own.then(|| d.inbox.clone())) });
+    def!("portPost", |_d, p: f64, json: String, buffers: Vec<rquickjs::TypedArray<'js, u8>>, ports: Vec<f64>| -> () { frames::port_post(id(p), message(json, buffers, ports)) });
+    def!("portReturn", |_d, p: f64, json: String, buffers: Vec<rquickjs::TypedArray<'js, u8>>, ports: Vec<f64>| -> () { frames::port_return(id(p), message(json, buffers, ports)) });
+    def!("portClose", |_d, p: f64| -> () { frames::port_close(id(p)) });
+    Ok(())
+}

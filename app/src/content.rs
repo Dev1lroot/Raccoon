@@ -37,6 +37,11 @@ use rquickjs::{CatchResultExt, Context, Ctx, Function, IntoJs, Module, Object, R
 use crate::loader::{LoadEvent, Loader, NavId};
 use crate::settings::Settings;
 
+#[path = "content_frames.rs"]
+mod content_frames;
+use content_frames::FrameHost;
+use crate::frames::{self, Place};
+
 const PRELUDE: &str = include_str!("js/prelude.js");
 const INTL: &str = include_str!("js/intl.js");
 const MEDIA_JS: &str = include_str!("js/media.js");
@@ -217,6 +222,16 @@ pub enum Cmd {
     DevEval(String),
     /// The inspector wants the children of a node (-1: the document).
     DevDom(i64),
+    /// From the content thread of a frame in this page.
+    Frame { window: frames::WinId, update: Update },
+    /// postMessage from another window, for a document of origin `target`.
+    Message { from: frames::WinId, origin: String, target: String, msg: frames::Msg },
+    /// Something arrived at a message port this page holds.
+    PortMessage { port: u64, msg: frames::Msg },
+    /// Another window navigates this one.
+    Go { url: Url, referrer: Option<Url>, post: Option<Vec<u8>>, replace: bool },
+    /// Keyboard focus moved out of this frame.
+    Unfocus,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -312,6 +327,7 @@ pub type UpdateSink = Arc<dyn Fn(u64, Update) + Send + Sync>;
 // ----------------------------------------------------------------------
 
 pub struct ContentHandle {
+    window: frames::WinId,
     tx: Sender<Cmd>,
     frozen: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -320,20 +336,27 @@ pub struct ContentHandle {
 
 impl ContentHandle {
     pub fn spawn(tab: u64, loader: Arc<Loader>, settings: Settings, sink: UpdateSink, visible: bool, frozen: bool) -> ContentHandle {
+        ContentHandle::spawn_at(Place::top(), tab, loader, settings, sink, visible, Arc::new(AtomicBool::new(frozen)))
+    }
+
+    /// The same for a document at `place`; frames share the `frozen` flag
+    /// of the page they are in.
+    fn spawn_at(place: Place, tab: u64, loader: Arc<Loader>, settings: Settings, sink: UpdateSink, visible: bool, frozen_flag: Arc<AtomicBool>) -> ContentHandle {
         let (tx, rx) = channel();
         let inbox = tx.clone();
-        let frozen_flag = Arc::new(AtomicBool::new(frozen));
+        let window = place.window;
+        frames::register(window, tx.clone(), place.parent, &place.name);
         let shutdown = Arc::new(AtomicBool::new(false));
         let (f2, s2) = (frozen_flag.clone(), shutdown.clone());
         let thread = std::thread::Builder::new()
             .name(format!("raccoon-tab-{tab}"))
             .stack_size(32 << 20)
             .spawn(move || {
-                let mut c = Content::new(tab, loader, settings, sink, f2, s2, visible, inbox);
+                let mut c = Content::new(place, tab, loader, settings, sink, f2, s2, visible, inbox);
                 c.run(rx);
             })
             .expect("spawn content thread");
-        ContentHandle { tx, frozen: frozen_flag, shutdown, thread: Some(thread) }
+        ContentHandle { window, tx, frozen: frozen_flag, shutdown, thread: Some(thread) }
     }
 
     pub fn send(&self, c: Cmd) {
@@ -357,6 +380,7 @@ impl Drop for ContentHandle {
         // blocking module fetch must not hang the UI. It frees everything
         // it owns when it returns.
         self.shutdown.store(true, Ordering::SeqCst);
+        frames::unregister(self.window);
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
         }
@@ -514,6 +538,8 @@ enum Task {
     Key { key: String, code: String, mods: Mods, text: Option<String> },
     PopState(Option<String>),
     HashChange,
+    Message { from: frames::WinId, origin: String, msg: frames::Msg },
+    PortMessage { port: u64, msg: frames::Msg },
 }
 
 struct Doc {
@@ -571,6 +597,9 @@ struct Doc {
     /// `blob:` URLs the loader can open.
     blobs: raccoon_net::BlobUrls,
     media: crate::media::MediaHost,
+    frames: FrameHost,
+    /// When the user last pressed a button or key here.
+    last_input: Option<Instant>,
 }
 
 impl Doc {
@@ -665,10 +694,14 @@ impl Doc {
     fn changed_attr(&mut self, node: NodeId, name: &str) {
         self.page.note_attr(node, name);
         self.check_sheets(node);
+        if self.frames.any && matches!(name, "src" | "srcdoc" | "name" | "sandbox" | "loading") && self.page.doc.tag_name(node) == Some("iframe") {
+            self.frames.dirty = true;
+        }
     }
 
     /// The children of `node` changed; `moved` was inserted there.
     fn changed_children(&mut self, node: NodeId, moved: Option<NodeId>) {
+        self.frames.dirty = self.frames.any;
         self.page.note_children(node, moved);
         self.check_sheets(node);
     }
@@ -867,6 +900,14 @@ fn describe_error(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 // ----------------------------------------------------------------------
 
 struct Content {
+    place: Place,
+    /// The frame the pointer is over, the one a button went down in, and
+    /// the one that gets the keys.
+    frame_hover: Option<NodeId>,
+    frame_press: Option<NodeId>,
+    frame_focus: Option<NodeId>,
+    /// The frame an open drop-down belongs to, and its node there.
+    frame_popup: Option<(NodeId, i64)>,
     /// This tab's own command channel (WebSocket threads report here).
     inbox: Sender<Cmd>,
     tab: u64,
@@ -945,6 +986,7 @@ struct Content {
 
 impl Content {
     fn new(
+        place: Place,
         tab: u64,
         loader: Arc<Loader>,
         settings: Settings,
@@ -956,6 +998,11 @@ impl Content {
     ) -> Content {
         let now = Instant::now();
         Content {
+            place,
+            frame_hover: None,
+            frame_press: None,
+            frame_focus: None,
+            frame_popup: None,
             inbox,
             tab,
             nav: 0,
@@ -1257,6 +1304,9 @@ impl Content {
             }
             at(Instant::now() + Duration::from_secs(1)); // stats
         }
+        if !self.load_fired && self.doc.as_ref().is_some_and(|d| d.borrow().frames.busy()) {
+            at((self.load_started + content_frames::LOAD_WAIT).max(Instant::now() + Duration::from_millis(5)));
+        }
         if self.doc.as_ref().map_or(false, |d| !d.borrow().media.is_empty()) {
             at(self.last_media_poll + MEDIA_POLL);
         }
@@ -1264,7 +1314,29 @@ impl Content {
     }
 
     fn handle(&mut self, c: Cmd) {
+        let Some(c) = self.route_input(c) else { return };
         match c {
+            Cmd::Frame { window, update } => self.on_frame(window, update),
+            Cmd::Message { from, origin, target, msg } => {
+                if self.js.is_some() && self.doc.as_ref().is_some_and(|d| target == "*" || target == d.borrow().origin()) {
+                    self.tasks.push_back(Task::Message { from, origin, msg });
+                }
+            }
+            Cmd::PortMessage { port, msg } => {
+                if self.js.is_some() {
+                    self.tasks.push_back(Task::PortMessage { port, msg });
+                }
+            }
+            Cmd::Go { url, referrer, post, replace } => {
+                if matches!(url.scheme(), "http" | "https" | "data" | "blob" | "file") {
+                    self.send(Update::Navigate { url, replace, new_tab: false, referrer, post });
+                }
+            }
+            Cmd::Unfocus => {
+                self.set_focus(None);
+                self.set_page_focus(None);
+                self.need_frame = true;
+            }
             Cmd::Navigate { nav, url, referrer, post } => {
                 self.nav = nav;
                 self.load_started = Instant::now();
@@ -1272,10 +1344,7 @@ impl Content {
                 self.anchor = url.fragment().map(str::to_owned);
                 self.referrer = referrer.clone();
                 self.send(Update::Loading(true));
-                match post {
-                    Some(body) => self.loader.document_post(NavId { tab: self.tab, nav }, url, referrer.as_ref(), body, self.settings.javascript),
-                    None => self.loader.document(NavId { tab: self.tab, nav }, url, referrer.as_ref(), self.settings.javascript),
-                }
+                self.loader.navigate(NavId { tab: self.tab, nav }, url, referrer.as_ref(), post, self.settings.javascript && self.place.sandbox.scripts);
             }
             Cmd::LoadHtml { nav, url, html } => {
                 self.nav = nav;
@@ -1322,6 +1391,9 @@ impl Content {
                 }
             }
             Cmd::ExitFullscreen => {
+                if let Some(d) = &self.doc {
+                    d.borrow().frames.broadcast(|| Cmd::ExitFullscreen);
+                }
                 if self.doc.as_ref().map_or(false, |d| d.borrow().page.state.fullscreen.is_some()) {
                     self.call_js(|ctx| {
                         let f: Function = hook(&ctx, "hookExitFullscreen")?;
@@ -1349,7 +1421,10 @@ impl Content {
                 if y != self.scroll_y {
                     self.scroll_y = y;
                     if let Some(doc) = &self.doc {
-                        doc.borrow_mut().scroll_y = y;
+                        let mut d = doc.borrow_mut();
+                        d.scroll_y = y;
+                        // Frames that load when they come near.
+                        d.frames.dirty = d.frames.any;
                     }
                     self.scroll_event_pending = true;
                 }
@@ -1386,6 +1461,7 @@ impl Content {
             }
             Cmd::MouseDown { x, y, button, mods } => {
                 if let Some(d) = &self.doc {
+                    d.borrow_mut().last_input = Some(Instant::now());
                     d.borrow_mut().keyboard_input = false;
                 }
                 let (t, px, py, n) = self.last_press;
@@ -1410,6 +1486,7 @@ impl Content {
             }
             Cmd::Key { key, code, mods, text } => {
                 if let Some(d) = &self.doc {
+                    d.borrow_mut().last_input = Some(Instant::now());
                     d.borrow_mut().keyboard_input = true;
                 }
                 if self.js.is_some() {
@@ -1423,6 +1500,7 @@ impl Content {
                     self.visible = v;
                     if let Some(doc) = &self.doc {
                         doc.borrow_mut().visible = v;
+                        doc.borrow().frames.broadcast(|| Cmd::Visible(v));
                     }
                     if v {
                         self.need_frame = true;
@@ -1450,17 +1528,26 @@ impl Content {
                     }
                 }
                 if let Some(doc) = &self.doc {
-                    doc.borrow_mut().max_nodes = max_nodes(&s);
+                    let mut d = doc.borrow_mut();
+                    d.max_nodes = max_nodes(&s);
+                    d.frames.settings = s.clone();
+                    d.frames.broadcast(|| Cmd::Settings(s.clone()));
                 }
                 self.settings = s;
                 self.last_stats = None;
             }
             Cmd::Stop => {
+                if let Some(d) = &self.doc {
+                    d.borrow().frames.broadcast(|| Cmd::Stop);
+                }
                 self.loading = false;
                 self.styles_ready = true;
                 self.send(Update::Loading(false));
             }
             Cmd::Wake => {
+                if let Some(d) = &self.doc {
+                    d.borrow().frames.broadcast(|| Cmd::Wake);
+                }
                 self.last_stats = None;
             }
             Cmd::DevAttach(on) => {
@@ -1599,6 +1686,9 @@ impl Content {
                     self.pending_images = self.pending_images.saturating_sub(1);
                 }
                 let ok = image.is_some();
+                if let Some(img) = image.as_ref().filter(|_| self.place.parent.is_some()) {
+                    self.send(Update::MediaFrame { nav: self.nav, key: url.as_str().into(), image: img.clone() });
+                }
                 if let Some(img) = &image {
                     doc.borrow_mut().canvas.add_image(url.as_str(), img, shared);
                 }
@@ -1736,9 +1826,15 @@ impl Content {
         self.pending_images = 0;
         self.last_layout = None;
         self.scroll_y = 0.0;
+        self.frame_hover = None;
+        self.frame_press = None;
+        self.frame_focus = None;
+        self.frame_popup = None;
+        frames::set_url(self.place.window, &final_url);
+        raccoon_net::set_embedding(frames::ancestors(self.place.window));
 
         let mut page = Page::new(final_url.clone(), &html);
-        let scripting = self.settings.javascript && is_doc;
+        let scripting = self.settings.javascript && is_doc && self.place.sandbox.scripts;
         page.set_scripting(scripting);
         let mut fonts = FontContext::new();
         fonts.sync();
@@ -1784,6 +1880,8 @@ impl Content {
             detached_images: HashMap::new(),
             blobs: Default::default(),
             media: self.media_host(),
+            frames: FrameHost::new(self.settings.clone(), self.place.clone(), self.frozen.clone(), html.contains("<iframe") || html.contains("<IFRAME")),
+            last_input: None,
         };
         let doc = Rc::new(RefCell::new(doc));
         {
@@ -2086,6 +2184,9 @@ impl Content {
             self.last_anim = anim_start;
             self.run_animations();
         }
+        if let Some(d) = &self.doc {
+            d.borrow_mut().sync_frames();
+        }
         self.check_load_complete();
         self.flush_out();
         if self.doc.as_ref().map_or(false, |d| {
@@ -2158,7 +2259,8 @@ impl Content {
             (d.pending_sheets, d.pending_scripts, d.inserted.len())
         };
         let _ = fetches;
-        let done = self.dcl_fired && self.async_scripts.is_empty() && sheets == 0 && scripts == 0 && self.pending_images == 0 && (self.last_layout.is_some() || !self.visible);
+        let done = self.dcl_fired && self.async_scripts.is_empty() && sheets == 0 && scripts == 0 && self.pending_images == 0 && (self.last_layout.is_some() || !self.visible)
+            && (self.load_started.elapsed() > content_frames::LOAD_WAIT || !doc.borrow().frames.busy());
         if done && !self.load_fired {
             self.load_fired = true;
             let doc = doc.clone();
@@ -2470,6 +2572,20 @@ impl Content {
                         let f: Function = hook(&ctx, "hookDispatch")?;
                         f.call::<_, Value>((-1, "popstate", o))?;
                         Ok(())
+                    });
+                }
+                Task::Message { from, origin, msg } => {
+                    self.call_js(move |ctx| {
+                        let f: Function = hook(&ctx, "hookMessage")?;
+                        let (json, buffers, ports) = msg_parts(ctx, msg)?;
+                        f.call::<_, ()>((from as f64, origin, json, buffers, ports))
+                    });
+                }
+                Task::PortMessage { port, msg } => {
+                    self.call_js(move |ctx| {
+                        let f: Function = hook(&ctx, "hookPort")?;
+                        let (json, buffers, ports) = msg_parts(ctx, msg)?;
+                        f.call::<_, ()>((port as f64, json, buffers, ports))
                     });
                 }
                 Task::HashChange => {
@@ -2977,10 +3093,15 @@ impl Content {
                                 return;
                             }
                             if let Some(url) = d.page.base.join(h.trim()).ok() {
-                                let blank = e.attr("target").map_or(false, |t| t.eq_ignore_ascii_case("_blank"));
-                                let new_tab = button == 1 || mods.ctrl || mods.meta || blank;
+                                let target = link_target(&d, e);
+                                let blank = target.eq_ignore_ascii_case("_blank");
+                                let asked = button == 1 || mods.ctrl || mods.meta;
+                                let new_tab = asked || blank;
                                 let referrer = Some(d.page.url.clone());
                                 drop(d);
+                                if !asked && (self.go_target(&target, &url, &referrer, &None) || (blank && !self.place.sandbox.popups)) {
+                                    return;
+                                }
                                 self.send(Update::Navigate { url, replace: false, new_tab, referrer, post: None });
                             }
                             return;
@@ -3191,10 +3312,14 @@ impl Content {
 
     /// Submit without a `submit` event (form.submit(), or after one).
     fn submit_form_now(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        if !self.place.sandbox.forms {
+            return;
+        }
         let Some(doc) = self.doc.clone() else { return };
         let d = doc.borrow();
         let dom = &d.page.doc;
         let Some(fe) = dom.element(form) else { return };
+        let target = link_target(&d, fe);
         let method = fe.attr("method").unwrap_or("get").to_ascii_lowercase();
         let action = fe.attr("action").filter(|a| !a.trim().is_empty()).unwrap_or(d.page.url.as_str());
         let Ok(mut url) = d.page.base.join(action.trim()) else { return };
@@ -3288,7 +3413,9 @@ impl Content {
             None
         };
         self.set_focus(None);
-        self.send(Update::Navigate { url, replace: false, new_tab: false, referrer, post });
+        if !self.go_target(&target, &url, &referrer, &post) {
+            self.send(Update::Navigate { url, replace: false, new_tab: false, referrer, post });
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3799,7 +3926,9 @@ impl Content {
         self.need_frame = false;
         let Doc { page, fonts, .. } = &mut *d;
         let Some(list) = page.display_list(fonts) else { return };
-        let list = Arc::new(list.clone());
+        let list = list.clone();
+        let list = Arc::new(d.compose(list));
+        let Doc { page, fonts, .. } = &mut *d;
         let height = page.content_height;
         fonts.trim_caches();
         if let Some(path) = std::env::var_os("RACCOON_DUMP_DOM") {
@@ -3814,7 +3943,9 @@ impl Content {
             }
         }
         self.send(Update::Frame { nav: self.nav, list, height });
-        let regions: Vec<_> = page.scroll_regions.iter().filter(|r| r.user).copied().collect();
+        let mut regions: Vec<_> = page.scroll_regions.iter().filter(|r| r.user).copied().collect();
+        d.frame_regions(&mut regions);
+        let page = &mut d.page;
         if regions != self.last_scrollers {
             self.last_scrollers = regions.clone();
             self.send(Update::Scrollers(regions));
@@ -3971,6 +4102,12 @@ fn mouse_init<'js>(ctx: &Ctx<'js>, (x, y, button, mods): (f32, f32, u8, Mods), b
 fn max_nodes(s: &Settings) -> usize {
     // DOM nodes live outside the script heap; bound them by the same budget.
     (s.js_memory_mb as usize * 8192).max(200_000)
+}
+
+/// A message as js/prelude.js takes it.
+fn msg_parts<'js>(ctx: &Ctx<'js>, m: frames::Msg) -> rquickjs::Result<(String, Vec<rquickjs::ArrayBuffer<'js>>, Vec<f64>)> {
+    let buffers = m.buffers.into_iter().map(|b| rquickjs::ArrayBuffer::new(ctx.clone(), b)).collect::<rquickjs::Result<_>>()?;
+    Ok((m.json, buffers, m.ports.into_iter().map(|p| p as f64).collect()))
 }
 
 enum FetchBody {
@@ -4136,6 +4273,12 @@ fn time_zone() -> String {
         }
     }
     "UTC".into()
+}
+
+/// Where a link or form opens: its `target`, or the page's default.
+fn link_target(d: &Doc, e: &raccoon_engine::dom::ElementData) -> String {
+    let base = || d.page.doc.elements_by_tag("base").into_iter().find_map(|b| d.page.doc.element(b)?.attr("target").map(str::to_owned));
+    e.attr("target").map(str::to_owned).or_else(base).unwrap_or_default().trim().to_owned()
 }
 
 fn element_at(d: &Doc, x: f32, y: f32) -> Option<NodeId> {
@@ -4325,6 +4468,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         }};
     }
 
+    content_frames::install(ctx, &h, &doc)?;
+
     // --- tree ---------------------------------------------------------
     def!("nodeType", |d, id: i64| -> i32 {
         match d.valid(id).map(|n| &d.page.doc.node(n).data) {
@@ -4489,6 +4634,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             return -1;
         }
         let name = if name.is_empty() { "unknown".to_string() } else { name.to_ascii_lowercase() };
+        d.frames.any |= name == "iframe";
         d.page.doc.create(NodeData::Element(raccoon_engine::dom::ElementData::new(name, Vec::new()))).0 as i64
     });
     def!("createText", |d, s: String| -> i64 { if d.can_create() { d.page.doc.create(NodeData::Text(s)).0 as i64 } else { -1 } });
@@ -4603,6 +4749,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         if !d.can_create() {
             return;
         }
+        d.frames.any |= html.contains("<iframe");
         let context = d.page.doc.tag_name(n).unwrap_or("div").to_owned();
         let (frag, root) = raccoon_engine::html::parse_fragment(&context, &html);
         for c in d.page.doc.node(n).children.clone() {
@@ -4620,6 +4767,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         if !d.can_create() {
             return -1;
         }
+        d.frames.any |= html.contains("<iframe");
         let parsed = raccoon_engine::html::parse(&html);
         let root = d.page.doc.create(NodeData::Element(raccoon_engine::dom::ElementData::new("#fragment".into(), Vec::new())));
         for c in parsed.node(NodeId::ROOT).children.clone() {
@@ -4648,6 +4796,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         if d.ready_state == "complete" || !d.can_create() {
             return;
         }
+        d.frames.any |= html.contains("<iframe");
         let ctxname = d.page.doc.tag_name(parent).unwrap_or("body").to_owned();
         let (frag, root) = raccoon_engine::html::parse_fragment(&ctxname, &html);
         for c in frag.node(root).children.clone() {
@@ -5095,8 +5244,12 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         let ms = d.started.elapsed().as_secs_f64() * 1000.0;
         (ms / res).floor() * res
     });
-    def!("cookie", |d| -> String { raccoon_net::script_cookies(&d.page.url) });
-    def!("setCookie", |d, c: String| -> () { raccoon_net::set_script_cookie(&d.page.url, &c) });
+    def!("cookie", |d| -> String { if d.opaque() { String::new() } else { raccoon_net::script_cookies(&d.page.url) } });
+    def!("setCookie", |d, c: String| -> () {
+        if !d.opaque() {
+            raccoon_net::set_script_cookie(&d.page.url, &c)
+        }
+    });
     def!("navigate", |d, url: String, replace: bool| -> () {
         if let Ok(u) = d.page.base.join(&url) {
             if u.scheme() == "javascript" {
@@ -5473,7 +5626,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             headers: headers.into_iter().filter(|p| p.len() == 2).map(|mut p| (p.remove(0), p.remove(0))).collect(),
             body,
             dest: raccoon_net::Dest::Empty,
-            referrer: Some(d.page.url.clone()),
+            referrer: Some(d.request_referrer()),
             mode: match mode.as_str() {
                 "no-cors" => raccoon_net::Mode::NoCors,
                 "same-origin" => raccoon_net::Mode::SameOrigin,
@@ -5571,11 +5724,16 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     }
 
     // --- storage ---------------------------------------------------------
+    // Storage of a framed site is kept apart by the site it is framed in.
     let origin_of = |d: &Doc| match d.page.url.scheme() {
+        _ if d.opaque() => format!("null {} {}", d.tab, d.nav),
         "file" => "file://".to_string(),
         // Without an origin (data:), storage is the document's own.
         _ => match d.page.url.origin() {
-            o if o.is_tuple() => o.ascii_serialization(),
+            o if o.is_tuple() => match raccoon_net::embedding().last().filter(|_| raccoon_net::third_party(&d.page.url)) {
+                Some(top) => format!("{} in {}", o.ascii_serialization(), top.origin().ascii_serialization()),
+                None => o.ascii_serialization(),
+            },
             _ => format!("null {} {}", d.tab, d.nav),
         },
     };

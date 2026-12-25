@@ -1185,6 +1185,7 @@
   // Named access on Window (HTML §7.2.2.3): `window.foo` / `foo` find the
   // element with id "foo" unless a real global of that name exists.
   H.hookNamedAccess = function () {
+    nameFrames();
     for (const id of H.newIds()) {
       if (id in G) continue;
       try {
@@ -1443,7 +1444,7 @@
     val("name", el.getAttribute("name") || "");
     val("length", 0);
     val("location", { href: "about:blank", protocol: "about:", host: "", hostname: "", port: "", pathname: "blank", search: "", hash: "",
-      origin: G.location.origin, ancestorOrigins: [G.location.origin], toString() { return "about:blank"; }, assign() {}, replace() {}, reload() {} });
+      origin: G.location.origin, ancestorOrigins: [G.location.origin], toString() { return "about:blank"; }, assign(u) { el.src = u; }, replace(u) { el.src = u; }, reload() {} });
     // The frame's own Function.prototype.toString must also see built-ins.
     const t = function toString() { return nativeToString.call(this); };
     NATIVE.add(t);
@@ -1454,13 +1455,15 @@
   class HTMLIFrameElement extends HTMLElement {
     get contentWindow() {
       if (!this.isConnected) return null;
-      const src = (this.getAttribute("src") || "").trim();
-      if (src && src !== "about:blank") return null;
-      return frameWindow(this);
+      const w = H.frameWin(this.__rc_id);
+      nameFrames();
+      return w ? windowOf(w) : frameWindow(this);
     }
-    get contentDocument() { const w = this.contentWindow; return w ? w.document : null; }
+    // Loaded documents are in a sandbox of their own, out of reach.
+    get contentDocument() { return !this.isConnected || H.frameWin(this.__rc_id) ? null : frameWindow(this).document; }
   }
   reflectUrl(HTMLIFrameElement, ["src"]);
+  reflect(HTMLIFrameElement, ["name", "srcdoc", "allow", "width", "height", "scrolling", "loading", "referrerPolicy"]);
   // Canvas 2D. State and paths live here; paths are kept in canvas pixels
   // (each point goes through the transform when it is added, as the
   // standard says) and drawn natively (H.cv*).
@@ -4152,8 +4155,216 @@
   class Option extends HTMLOptionElement { constructor(t, v) { const o = G.document.createElement("option"); if (t) o.textContent = t; if (v !== undefined) o.value = v; return o; } }
   class Worker extends EventTarget { constructor() { super(); throw new DOMException("Workers are not supported yet", "NotSupportedError"); } }
   class BroadcastChannel extends EventTarget { constructor(n) { super(); this.name = n; } postMessage() {} close() {} }
-  class MessageChannel { constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1.__rc_other = this.port2; this.port2.__rc_other = this.port1; } }
-  class MessagePort extends EventTarget { postMessage(d) { const o = this.__rc_other; if (o) setTimeout(() => { const e = new MessageEvent("message", { data: d }); o.dispatchEvent(e); if (typeof o.onmessage === "function") {} }, 0); } start() {} close() {} }
+  // Other windows. Each document runs in a sandbox of its own, so all a page
+  // ever holds of another window (a frame's, its parent's) is a stand-in
+  // that can send messages and navigate; anything else is refused, as it is
+  // between origins in every browser.
+  const [SELF_WIN, PARENT_WIN, TOP_WIN] = H.winSelf();
+  const WINS = new Map();
+  const noAccess = k => { throw new DOMException("Permission denied to access property " + JSON.stringify(String(k)) + " on cross-origin object", "SecurityError"); };
+  const winKids = id => { const l = H.winChildren(id), out = []; for (let i = 0; i < l.length; i += 2) out.push([l[i], +l[i + 1]]); return out; };
+  const childOf = (id, k) => {
+    if (typeof k !== "string") return undefined;
+    const kids = winKids(id), c = /^\d+$/.test(k) ? kids[+k] : k ? kids.find(e => e[0] === k) : undefined;
+    return c ? windowOf(c[1]) : undefined;
+  };
+  const targetOrigin = o => {
+    o = String(o);
+    if (o === "*") return o;
+    if (o === "/") return H.winOrigin();
+    try { return new URL(o).origin; } catch (e) { throw new DOMException("Invalid target origin '" + o + "' in a call to 'postMessage'", "SyntaxError"); }
+  };
+  // postMessage(message, options), postMessage(message, target, transfer)
+  const postArgs = (n, target, transfer) => {
+    if (!n) throw new TypeError("Window.postMessage: At least 1 argument required, but only 0 passed");
+    if (target !== null && typeof target === "object") { transfer = target.transfer; target = target.targetOrigin; }
+    return [target === undefined ? "/" : target, transfer ? [...transfer] : []];
+  };
+  function windowOf(id) {
+    if (!id) return null;
+    if (id === SELF_WIN) return G;
+    let w = WINS.get(id);
+    if (w) return w;
+    const go = (url, replace) => H.winGo(id, String(url), !!replace);
+    const locMembers = { assign(u) { go(u); }, replace(u) { go(u, true); } };
+    const guard = (members, set) => new Proxy({}, {
+      get(_, k) { const m = Object.prototype.hasOwnProperty.call(members, k) ? Object.getOwnPropertyDescriptor(members, k) : null; if (m) return m.get ? m.get() : m.value;
+        const c = members === locMembers ? undefined : childOf(id, k); if (c) return c;
+        if (k === "then" || k === Symbol.toStringTag || k === Symbol.hasInstance || k === Symbol.isConcatSpreadable) return undefined; return noAccess(k); },
+      set(_, k, v) { if (k in set) { set[k](v); return true; } return noAccess(k); },
+      has(_, k) { if (k in members || childOf(id, k)) return true; if (k === "then" || typeof k === "symbol") return false; return noAccess(k); },
+      ownKeys: () => [], getPrototypeOf: () => null, setPrototypeOf: (_, v) => v === null,
+      deleteProperty: (_, k) => noAccess(k), defineProperty: (_, k) => noAccess(k),
+      getOwnPropertyDescriptor(_, k) { return k in members ? { value: undefined, configurable: true, writable: false, enumerable: false } : k === "then" || typeof k === "symbol" ? undefined : noAccess(k); },
+    });
+    const loc = guard(locMembers, { href: v => go(v) });
+    const members = {
+      postMessage(message, target, transfer) {
+        const [o, t] = postArgs(arguments.length, target, transfer);
+        const to = targetOrigin(o), p = packMessage(message, t);
+        H.winPost(id, to, p.json, p.buffers, p.ports);
+      },
+      focus() {}, blur() {}, close() {},
+      get window() { return w; }, get self() { return w; }, get frames() { return w; }, get location() { return loc; },
+      get parent() { return windowOf(H.winParent(id)) || w; }, get top() { return windowOf(TOP_WIN); },
+      get opener() { return null; }, get closed() { return !H.winOpen(id); }, get length() { return winKids(id).length; },
+    };
+    w = guard(members, { location: v => go(v) });
+    WINS.set(id, w);
+    return w;
+  }
+  // Structured clones between windows: plain JSON with the types JSON lacks
+  // as tagged arrays, and binary data beside it.
+  const cloneError = what => { throw new DOMException(what + " could not be cloned.", "DataCloneError"); };
+  const VIEWS = { Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView };
+  const ERRORS = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+  function packMessage(value, transfer = []) {
+    const buffers = [], ports = [], seen = new Map();
+    for (const t of transfer) {
+      if (t instanceof MessagePort) { if (t.__rc_gone || ports.includes(t)) cloneError("A message port that was already transferred"); ports.push(t); }
+      else if (!(t instanceof ArrayBuffer) && !(t instanceof ImageBitmap)) cloneError("The transferred object");
+    }
+    const bytes = b => { buffers.push(b); return buffers.length - 1; };
+    const enc = v => {
+      switch (typeof v) {
+        case "string": case "boolean": return v;
+        case "number": return Number.isFinite(v) && !Object.is(v, -0) ? v : ["n", Object.is(v, -0) ? "-0" : String(v)];
+        case "undefined": return ["u"];
+        case "bigint": return ["i", String(v)];
+        case "function": return cloneError("Function object");
+        case "symbol": return cloneError("Symbol");
+      }
+      if (v === null) return null;
+      if (seen.has(v)) return ["x", seen.get(v)];
+      seen.set(v, seen.size);
+      if (Array.isArray(v)) { const a = new Array(v.length); for (let i = 0; i < v.length; i++) a[i] = i in v ? enc(v[i]) : ["h"]; return ["a", a]; }
+      const pr = Object.getPrototypeOf(v);
+      if (pr !== Object.prototype && pr !== null) {
+        if (v instanceof MessagePort) { const i = ports.indexOf(v); if (i < 0) cloneError("A message port that is not in the transfer list"); return ["p", i]; }
+        if (v instanceof Date) return ["d", v.getTime()];
+        if (v instanceof RegExp) return ["r", v.source, v.flags];
+        if (v instanceof ArrayBuffer) return ["b", bytes(new Uint8Array(v))];
+        if (ArrayBuffer.isView(v)) return ["t", v instanceof DataView ? "DataView" : v[Symbol.toStringTag], enc(v.buffer), v.byteOffset, v instanceof DataView ? v.byteLength : v.length];
+        if (v instanceof Map) { const l = []; for (const [k, x] of v) l.push(enc(k), enc(x)); return ["m", l]; }
+        if (v instanceof Set) return ["e", [...v].map(enc)];
+        if (v instanceof Blob) return ["B", v.type, bytes(v.__rc_b), v instanceof File ? v.name : null];
+        if (v instanceof ImageData) return ["I", v.width, v.height, bytes(new Uint8Array(v.data.buffer, v.data.byteOffset, v.data.byteLength))];
+        if (v instanceof Error) return ["E", ERRORS[v.name] ? v.name : "Error", String(v.message), String(v.stack || "")];
+        if (v instanceof Boolean || v instanceof Number || v instanceof String) return ["w", enc(v.valueOf())];
+        if (v instanceof EventTarget || v instanceof Event || v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) cloneError((v[Symbol.toStringTag] || "The") + " object");
+      }
+      const l = [];
+      for (const k of Object.keys(v)) l.push(k, enc(v[k]));
+      return ["o", l];
+    };
+    const json = JSON.stringify(enc(value));
+    // Copy what is about to be detached, then move the ports.
+    const out = buffers.map(b => transfer.length ? b.slice() : b);
+    for (const t of transfer) if (t instanceof ArrayBuffer && t.transfer) t.transfer();
+    return { json, buffers: out, ports: ports.map(movePort) };
+  }
+  function unpackMessage(json, buffers, ports) {
+    const got = ports.map(heldPort), objs = [];
+    const keep = o => { objs.push(o); return o; };
+    const dec = v => {
+      if (!Array.isArray(v)) return v;
+      switch (v[0]) {
+        case "u": case "h": return undefined;
+        case "n": return v[1] === "-0" ? -0 : Number(v[1]);
+        case "i": return BigInt(v[1]);
+        case "x": return objs[v[1]];
+        case "a": { const o = keep(new Array(v[1].length)); v[1].forEach((x, i) => { if (!(Array.isArray(x) && x[0] === "h")) o[i] = dec(x); }); return o; }
+        case "o": { const o = keep({}); for (let i = 0; i < v[1].length; i += 2) Object.defineProperty(o, v[1][i], { value: dec(v[1][i + 1]), writable: true, enumerable: true, configurable: true }); return o; }
+        case "d": return keep(new Date(v[1]));
+        case "r": return keep(new RegExp(v[1], v[2]));
+        case "b": return keep(buffers[v[1]]);
+        case "t": { const at = objs.length; objs.push(null); return objs[at] = new VIEWS[v[1]](dec(v[2]), v[3], v[4]); }
+        case "m": { const o = keep(new Map()); for (let i = 0; i < v[1].length; i += 2) o.set(dec(v[1][i]), dec(v[1][i + 1])); return o; }
+        case "e": { const o = keep(new Set()); for (const x of v[1]) o.add(dec(x)); return o; }
+        case "B": return keep(v[3] === null ? new Blob([buffers[v[2]]], { type: v[1] }) : new File([buffers[v[2]]], v[3], { type: v[1] }));
+        case "I": return keep(new ImageData(new Uint8ClampedArray(buffers[v[3]]), v[1], v[2]));
+        case "E": { const e = keep(new ERRORS[v[1]](v[2])); try { Object.defineProperty(e, "stack", { value: v[3], writable: true, configurable: true }); } catch (x) {} return e; }
+        case "w": return keep(Object(dec(v[1])));
+        case "p": return keep(got[v[1]]);
+      }
+    };
+    return { data: dec(JSON.parse(json)), ports: got };
+  }
+  const messageEvent = (data, ports, origin, source) => { const ev = new MessageEvent("message", { data, ports, origin, source }); ev.__rc_trusted = true; return ev; };
+  // Message ports. A pair made here stays here (`__rc_other`); once one of
+  // them is sent to another window both get a number to reach each other.
+  const PORTS = new Map();
+  class MessagePort extends EventTarget {
+    constructor(key) {
+      super();
+      if (key !== PORTS) illegal();
+      hidden(this, "__rc_other", null); hidden(this, "__rc_gid", 0); hidden(this, "__rc_queue", []); hidden(this, "__rc_on", false);
+      hidden(this, "__rc_gone", false); hidden(this, "__rc_handler", null);
+    }
+    postMessage(message, transfer) {
+      if (!arguments.length) throw new TypeError("MessagePort.postMessage: At least 1 argument required, but only 0 passed");
+      const t = transfer ? [...(transfer[Symbol.iterator] ? transfer : transfer.transfer || [])] : [];
+      if (t.includes(this)) cloneError("The port the message is sent through");
+      if (this.__rc_gone) return;
+      if (this.__rc_gid) { const p = packMessage(message, t); H.portPost(this.__rc_gid, p.json, p.buffers, p.ports); return; }
+      const o = this.__rc_other;
+      if (!o) return;
+      if ((typeof message !== "object" && typeof message !== "function") || message === null) return portArrived(o, { data: message, ports: [] });
+      const p = packMessage(message, t);
+      portArrived(o, p);
+    }
+    start() { if (this.__rc_on) return; this.__rc_on = true; const q = this.__rc_queue.splice(0); for (const m of q) portDeliver(this, m); }
+    close() { const o = this.__rc_other; if (this.__rc_gid) { H.portClose(this.__rc_gid); PORTS.delete(this.__rc_gid); } this.__rc_other = null; this.__rc_gone = true; if (o) o.__rc_other = null; }
+    get onmessage() { return this.__rc_handler; }
+    set onmessage(f) { this.__rc_handler = typeof f === "function" ? f : null; this.start(); }
+  }
+  const portArrived = (port, m) => { if (port.__rc_on || port.__rc_gone) portDeliver(port, m); else port.__rc_queue.push(m); };
+  const portDeliver = (port, m) => setTimeout(() => {
+    if (port.__rc_gone) { if (port.__rc_gid) { const p = m.json === undefined ? packMessage(m.data) : m; H.portReturn(port.__rc_gid, p.json, p.buffers.map(b => b instanceof ArrayBuffer ? new Uint8Array(b) : b), p.ports); } return; }
+    const got = m.json === undefined ? m : unpackMessage(m.json, m.buffers.map(b => b instanceof ArrayBuffer ? b : b.slice().buffer), m.ports);
+    port.dispatchEvent(messageEvent(got.data, got.ports, "", null));
+  }, 0);
+  function movePort(p) {
+    if (!p.__rc_gid) {
+      const [a, b] = H.portPair(), o = p.__rc_other;
+      p.__rc_gid = a;
+      if (o) { o.__rc_gid = b; o.__rc_other = null; PORTS.set(b, o); H.portOwn(b, true); }
+    } else H.portOwn(p.__rc_gid, false);
+    PORTS.delete(p.__rc_gid);
+    p.__rc_other = null; p.__rc_gone = true;
+    for (const m of p.__rc_queue.splice(0)) portDeliver(p, m);
+    return p.__rc_gid;
+  }
+  function heldPort(gid) { const p = new MessagePort(PORTS); p.__rc_gid = gid; PORTS.set(gid, p); H.portOwn(gid, true); return p; }
+  H.hookPort = function (gid, json, buffers, ports) { const p = PORTS.get(gid); if (p) portArrived(p, { json, buffers, ports }); };
+  class MessageChannel {
+    constructor() {
+      const a = new MessagePort(PORTS), b = new MessagePort(PORTS);
+      a.__rc_other = b; b.__rc_other = a;
+      Object.defineProperty(this, "port1", { value: a, enumerable: true, configurable: true }); Object.defineProperty(this, "port2", { value: b, enumerable: true, configurable: true });
+    }
+  }
+  H.hookMessage = function (from, origin, json, buffers, ports) {
+    const m = unpackMessage(json, buffers, ports);
+    G.dispatchEvent(messageEvent(m.data, m.ports, origin, windowOf(from)));
+  };
+  // window[0], window.name-of-a-frame
+  let FRAME_KEYS = 0;
+  function nameFrames() {
+    const list = G.document.getElementsByTagName("iframe"), n = list.length;
+    for (; FRAME_KEYS < n; FRAME_KEYS++) {
+      const i = FRAME_KEYS;
+      Object.defineProperty(G, i, { get() { const f = G.document.getElementsByTagName("iframe")[i]; return f ? f.contentWindow : undefined; }, configurable: true, enumerable: true });
+    }
+    for (let i = 0; i < n; i++) {
+      const name = list[i].getAttribute("name");
+      if (!name || name in G) continue;
+      Object.defineProperty(G, name, {
+        get() { for (const f of G.document.getElementsByTagName("iframe")) if (f.getAttribute("name") === name) return f.contentWindow; return undefined; },
+        set(v) { Object.defineProperty(G, name, { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: false,
+      });
+    }
+  }
   const customElements = {
     define(name, C, opts) {
       name = String(name);
@@ -4729,10 +4940,10 @@
   Object.defineProperty(G, "length", { get() { return G.document.getElementsByTagName("iframe").length; }, set(v) {}, configurable: true, enumerable: true });
   const globals = {
     Window, Location, History, Navigator, Screen, Performance, Crypto,
-    window: G, self: G, globalThis: G, frames: G, parent: G, top: G, opener: null, frameElement: null,
+    window: G, self: G, globalThis: G, frames: G, parent: windowOf(PARENT_WIN) || G, top: windowOf(TOP_WIN), opener: null, frameElement: null,
     document, location, history, navigator, screen, performance, crypto, CSS, console: consoleImpl,
     localStorage: storageProxy("local"), sessionStorage: storageProxy("session"),
-    customElements, visualViewport: null, name: "", closed: false, status: "", origin: "",
+    customElements, visualViewport: null, name: H.winName(), closed: false, status: "", origin: H.winOrigin(),
     ...EVENTS,
     EventTarget, Node, Element, HTMLElement, SVGElement, SVGSVGElement: SVGElement, Text, Comment, CharacterData, DocumentFragment, Document, HTMLDocument: Document, ShadowRoot, Attr, NamedNodeMap, NodeList, HTMLCollection: NodeList, DOMTokenList,
     CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly: DOMRect, DOMException,
@@ -4752,7 +4963,11 @@
     Animation, AnimationEffect, KeyframeEffect, matchMedia, getComputedStyle, getSelection, Selection, Range, StaticRange, AbstractRange, Worker, SharedWorker: Worker, BroadcastChannel, MessageChannel, MessagePort,
     structuredClone: v => structuredClone(v), FileReader,
     reportError, alert() {}, confirm() { return false; }, prompt() { return null; }, print() {}, open() { return null; }, close() {}, stop() {}, focus() {}, blur() {},
-    postMessage(data) { setTimeout(() => G.dispatchEvent(new MessageEvent("message", { data, origin: location.origin, source: G })), 0); },
+    postMessage(message, target, transfer) {
+      const [o, t] = postArgs(arguments.length, target, transfer);
+      const to = targetOrigin(o), p = packMessage(message, t);
+      H.winPost(SELF_WIN, to, p.json, p.buffers, p.ports);
+    },
     scrollTo(x, y) { if (typeof x === "object" && x) y = x.top; if (y !== undefined) H.scrollTo(+y || 0); ioSchedule(0); },
     scroll(x, y) { G.scrollTo(x, y); }, scrollBy(x, y) { if (typeof x === "object" && x) y = x.top; H.scrollTo(H.scroll()[1] + (+y || 0)); ioSchedule(0); },
     moveTo() {}, resizeTo() {},

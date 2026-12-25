@@ -1292,6 +1292,7 @@ impl SceneBuilder {
                         self.xf = Some(self.xf.map_or(m, |o| mat_mul(&o, &m)));
                     }
                 }
+                DisplayItem::Frame { .. } => {}
                 DisplayItem::PopTransform => {
                     if let Some((f, x)) = stack.pop() {
                         flat = f;

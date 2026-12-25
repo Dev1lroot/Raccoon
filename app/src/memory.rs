@@ -381,6 +381,8 @@ pub fn encode_frame(list: &DisplayList, height: f32) -> Vec<u8> {
                     w.f32(*v);
                 }
             }
+            // Already replaced by what the frame shows.
+            DisplayItem::Frame { .. } => w.u8(11),
             DisplayItem::PopTransform => w.u8(11),
             DisplayItem::MaskImage { rect, url, color } => {
                 w.u8(12);
@@ -451,7 +453,7 @@ pub fn decode_frame(data: &[u8]) -> Option<(DisplayList, f32)> {
         };
         items.push(item);
     }
-    Some((DisplayList { items, background }, height))
+    Some((DisplayList { items, background, clear: false }, height))
 }
 
 #[cfg(test)]
@@ -460,7 +462,7 @@ mod tests {
 
     #[test]
     fn frame_roundtrip() {
-        let list = DisplayList {
+        let list = DisplayList { clear: false,
             background: Color::WHITE,
             items: vec![
                 DisplayItem::Rect { rect: Rect::new(1.0, 2.0, 3.0, 4.0), color: Color::rgb(1, 2, 3), radii: [1.0; 4], blur: 0.0 },

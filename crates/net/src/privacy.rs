@@ -506,6 +506,9 @@ pub fn allow_cookies(url: &Url, page: Option<&Url>, top_level: bool) -> bool {
     if top_level || level() < Level::Enhanced {
         return true;
     }
+    if crate::isolation::third_party(url) {
+        return false;
+    }
     match (page.and_then(|p| p.host_str()), url.host_str()) {
         (Some(p), Some(u)) => crate::isolation::registrable(p) == crate::isolation::registrable(u),
         _ => true,

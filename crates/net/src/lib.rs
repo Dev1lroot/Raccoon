@@ -10,7 +10,7 @@ use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use isolation::{is_loopback, Credentials, Mode};
+pub use isolation::{embedding, is_loopback, set_embedding, third_party, Credentials, Mode};
 use isolation::{Context, Gate};
 pub use url::Url;
 
@@ -254,6 +254,8 @@ fn file_url(url: &Url) -> Result<Response, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dest {
     Document,
+    /// The document of a frame in a page.
+    Frame,
     Style,
     Image,
     Script,
@@ -266,9 +268,13 @@ pub enum Dest {
 }
 
 impl Dest {
+    /// Loads a document, rather than something for one.
+    fn navigates(self) -> bool {
+        matches!(self, Dest::Document | Dest::Frame)
+    }
     fn accept(self) -> &'static str {
         match self {
-            Dest::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Dest::Document | Dest::Frame => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Dest::Style => "text/css,*/*;q=0.1",
             Dest::Image => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
             Dest::Font => "application/font-woff2;q=1.0,application/font-woff;q=0.9,*/*;q=0.8",
@@ -278,6 +284,7 @@ impl Dest {
     fn name(self) -> &'static str {
         match self {
             Dest::Document => "document",
+            Dest::Frame => "iframe",
             Dest::Style => "style",
             Dest::Image => "image",
             Dest::Script => "script",
@@ -320,13 +327,18 @@ pub fn script_cookies(url: &Url) -> String {
     if !matches!(url.scheme(), "http" | "https") {
         return String::new();
     }
-    isolation::cookie_header(&isolation::jar(), url, false, Context::SameSite)
+    if !privacy::allow_cookies(url, None, false) {
+        return String::new();
+    }
+    isolation::cookie_header(&isolation::jar(), url, false, Context::of(Some(url), url, false, "GET"))
 }
 
 /// `document.cookie` setter.
 pub fn set_script_cookie(url: &Url, cookie: &str) {
     if matches!(url.scheme(), "http" | "https") {
-        isolation::store_cookie(&mut isolation::jar(), cookie, url, Context::SameSite, true);
+        if privacy::allow_cookies(url, None, false) {
+            isolation::store_cookie(&mut isolation::jar(), cookie, url, Context::of(Some(url), url, false, "GET"), true);
+        }
     }
 }
 
@@ -397,6 +409,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
     // The page the request is made for.
     let page = r.referrer.as_ref();
     let mut gate = Gate::new(r);
+    let around = if dest == Dest::Frame { isolation::embedding() } else { Vec::new() };
     // Navigations (and their redirects) lose tracking parameters.
     let mut url = if top_level { privacy::clean_url(&r.url) } else { r.url.clone() };
     let mut method = r.method.to_ascii_uppercase();
@@ -410,6 +423,9 @@ fn http_request(r: &Request) -> Result<Response, String> {
     let mut site = "none";
     for _ in 0..=MAX_REDIRECTS {
         gate.enter(&url)?;
+        if around.iter().any(|a| isolation::is_mixed(a, &url)) {
+            return Err(format!("blocked: insecure {url} on a secure page"));
+        }
         if gate.opaque() {
             if !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
                 return Err(format!("method {method} needs CORS"));
@@ -443,7 +459,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
             .set("DNT", "1")
             .set("Sec-GPC", "1")
             .set("Sec-Fetch-Dest", dest.name())
-            .set("Sec-Fetch-Mode", match (top_level, r.mode) {
+            .set("Sec-Fetch-Mode", match (dest.navigates(), r.mode) {
                 (true, _) => "navigate",
                 (_, Mode::NoCors) => "no-cors",
                 (_, Mode::Cors) => "cors",
@@ -451,7 +467,10 @@ fn http_request(r: &Request) -> Result<Response, String> {
             })
             .set("Sec-Fetch-Site", site);
         if top_level {
-            req = req.set("Sec-Fetch-User", "?1").set("Upgrade-Insecure-Requests", "1");
+            req = req.set("Sec-Fetch-User", "?1");
+        }
+        if dest.navigates() {
+            req = req.set("Upgrade-Insecure-Requests", "1");
         }
         for (k, v) in privacy::client_hints(&url) {
             req = req.set(k, &v);
@@ -528,6 +547,9 @@ fn http_request(r: &Request) -> Result<Response, String> {
             }
         }
         gate.check(&resp)?;
+        if dest == Dest::Frame && !isolation::may_frame(&url, &around, &resp.all("content-security-policy"), &resp.all("x-frame-options")) {
+            return Err(format!("{} does not allow other pages to show it in a frame.", url.host_str().unwrap_or("This site")));
+        }
         let ct = resp.header("content-type").unwrap_or("").to_owned();
         let headers = if gate.opaque() { Vec::new() } else { isolation::visible_headers(&resp, gate.crossed, gate.credentials()) };
         let mut data = Vec::new();

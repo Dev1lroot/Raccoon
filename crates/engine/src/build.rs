@@ -231,6 +231,7 @@ impl<'a> Builder<'a> {
         let name = self.doc.tag_name(node).unwrap_or("").to_owned();
         match kind {
             BoxKind::Image { .. } | BoxKind::Replaced => {
+                b.frame = name == "iframe";
                 if style.display == Display::Inline {
                     b.inline_level = true;
                 }

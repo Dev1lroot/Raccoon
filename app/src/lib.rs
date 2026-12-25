@@ -5,6 +5,7 @@ pub mod browser;
 pub mod canvas;
 pub mod headless;
 pub mod content;
+pub mod frames;
 pub mod loader;
 pub mod settings;
 pub mod profile;

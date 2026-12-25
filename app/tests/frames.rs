@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Frames of another origin: messages, ports, input, scrolling, isolation.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use raccoon_app::content::{Cmd, ContentHandle, Mods, Update};
+use raccoon_app::loader::{LoadEvent, Loader};
+use raccoon_app::settings::Settings;
+use raccoon_engine::DisplayItem;
+use raccoon_net::Url;
+
+/// `localhost` and `127.0.0.1` are two origins (and two sites) here.
+fn serve(pages: &'static [(&'static str, &'static str)]) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = req.split(' ').nth(1).unwrap_or("/").to_owned();
+            log.lock().unwrap().push(path.clone());
+            let page = pages.iter().find(|p| path.starts_with(p.0)).map_or("", |p| p.1).replace("PORT", &port.to_string());
+            let extra = if path.starts_with("/deny") { "X-Frame-Options: DENY\r\n" } else { "" };
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}", page.len(), page);
+        }
+    });
+    (port, seen)
+}
+
+enum Ev {
+    Load(LoadEvent),
+    Up(Update),
+}
+
+struct Page {
+    content: ContentHandle,
+    rx: Receiver<Ev>,
+    seen: Vec<Update>,
+}
+
+impl Page {
+    fn open(url: &str) -> Page {
+        let (tx, rx) = channel();
+        let tx2 = tx.clone();
+        let loader = Arc::new(Loader::new(2, Arc::new(move |e| {
+            let _ = tx.send(Ev::Load(e));
+        })));
+        let settings = Settings { javascript: true, ..Settings::default() };
+        let sink = Arc::new(move |_, u| {
+            let _ = tx2.send(Ev::Up(u));
+        });
+        let content = ContentHandle::spawn(1, loader, settings, sink, true, false);
+        content.send(Cmd::Viewport { w: 800.0, h: 600.0 });
+        content.send(Cmd::Navigate { nav: 1, url: Url::parse(url).unwrap(), referrer: None, post: None });
+        Page { content, rx, seen: Vec::new() }
+    }
+
+    fn title(&self) -> String {
+        self.seen.iter().rev().find_map(|u| if let Update::Title(t) = u { Some(t.clone()) } else { None }).unwrap_or_default()
+    }
+
+    /// Run until the title (where the pages report) has `what` in it.
+    fn until(&mut self, what: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !self.title().contains(what) {
+            let left = end.checked_duration_since(Instant::now()).unwrap_or_else(|| panic!("no {what:?} in title {:?}", self.title()));
+            match self.rx.recv_timeout(left) {
+                Ok(Ev::Load(e)) => self.content.send(Cmd::Load(e)),
+                Ok(Ev::Up(u)) => self.seen.push(u),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn click(&self, x: f32, y: f32) {
+        self.content.send(Cmd::PointerMove { x, y });
+        self.content.send(Cmd::MouseDown { x, y, button: 0, mods: Mods::default() });
+        self.content.send(Cmd::Click { x, y, button: 0, mods: Mods::default() });
+    }
+}
+
+const TOP: &str = "<!DOCTYPE html><title>-</title><style>body{margin:0}iframe{display:block;border:10px solid;margin:0}</style>\
+<iframe id=f name=kid src='http://localhost:PORT/kid' width=300 height=100></iframe>\
+<script>
+const got=[]; const say=x=>{got.push(x);document.title=got.join(' ')};
+onmessage=e=>say((e.source===f.contentWindow&&e.origin==='http://localhost:PORT'?'':'WRONG')+e.data);
+let refused=0; for (const k of ['document','localStorage','foo']) try{f.contentWindow[k]}catch(e){refused+=e.name==='SecurityError'}
+say('refused'+refused+(f.contentDocument===null)+(window[0]===kid&&length===1));
+f.onload=()=>{ const c=new MessageChannel; c.port1.onmessage=e=>say('port:'+e.data.get('n'));
+ f.contentWindow.postMessage('no','http://127.0.0.1:1'); f.contentWindow.postMessage(null,'http://localhost:PORT',[c.port2]); c.port1.postMessage({n:20n}); };
+</script>";
+const KID: &str = "<!DOCTYPE html><style>body{margin:0}button,input{display:block;width:100px;height:30px;border:0;padding:0;margin:0}</style>\
+<button onclick=\"send('click'+event.clientX+','+event.clientY+event.isTrusted)\">x</button><input oninput='send(\"typed:\"+value)'><div style='height:900px;background:red'></div>\
+<script>const send=x=>parent.postMessage(x,'*');
+onscroll=()=>send('scrolled'+scrollY);
+onmessage=e=>{ if(e.data!==null) return send('LEAK'); const p=e.ports[0]; p.onmessage=m=>p.postMessage(new Map([['n',m.data.n+1n]])); };
+send('hello'+innerWidth+'x'+innerHeight+(parent===top)+(parent!==window));</script>";
+
+#[test]
+fn a_frame_of_another_origin() {
+    let (port, _) = serve(&[("/kid", KID), ("/", TOP)]);
+    let mut p = Page::open(&format!("http://127.0.0.1:{port}/"));
+    p.until("refused3truetrue");
+    p.until("hello300x100truetrue");
+    p.until("port:21");
+    // The border is 10 wide, so this is 40, 5 in the frame.
+    p.click(50.0, 15.0);
+    p.until("click40,5true");
+    p.click(50.0, 55.0);
+    for c in ["o", "k"] {
+        p.content.send(Cmd::Key { key: c.into(), code: String::new(), mods: Mods::default(), text: Some(c.into()) });
+    }
+    p.until("typed:ok");
+    let region = p.seen.iter().rev().find_map(|u| if let Update::Scrollers(r) = u { r.first().copied() } else { None }).expect("the frame can scroll");
+    assert_eq!((region.rect.x, region.rect.w), (10.0, 300.0));
+    p.content.send(Cmd::ScrollBox { node: region.node.0 as i64, dx: 0.0, dy: 50.0 });
+    p.until("scrolled50");
+    assert!(!p.title().contains("LEAK") && !p.title().contains("WRONG"), "{}", p.title());
+    // What the frame paints is in the page's list.
+    let red = p.seen.iter().any(|u| matches!(u, Update::Frame { list, .. } if list.items.iter().any(|i| matches!(i, DisplayItem::Rect { color, .. } if (color.r, color.g, color.b) == (255, 0, 0)))));
+    assert!(red, "frame contents not painted");
+}
+
+#[test]
+fn frames_that_may_not_be_shown_or_run() {
+    const PAGES: &[(&str, &str)] = &[
+        ("/deny", "<script>parent.postMessage('DENIED RAN','*')</script>"),
+        ("/", "<!DOCTYPE html><title>-</title><script>const got=[];onmessage=e=>{got.push(e.data+e.origin);document.title=got.join(' ')};localStorage.k='secret';document.cookie='c=1'</script>\
+<iframe src='http://localhost:PORT/deny'></iframe>\
+<iframe sandbox srcdoc=\"<script>parent.postMessage('SCRIPT RAN','*')</script>\"></iframe>\
+<iframe sandbox=allow-scripts srcdoc=\"<script>parent.postMessage('opaque:'+(localStorage.k||'')+document.cookie+origin+':','*')</script>\"></iframe>\
+<script>onload=()=>{got.push('loaded');document.title=got.join(' ')}</script>"),
+    ];
+    let (port, seen) = serve(PAGES);
+    let mut p = Page::open(&format!("http://127.0.0.1:{port}/"));
+    p.until("loaded");
+    p.until("opaque:null:null");
+    assert!(!p.title().contains("RAN"), "{}", p.title());
+    assert!(seen.lock().unwrap().iter().any(|r| r == "/deny"));
+}

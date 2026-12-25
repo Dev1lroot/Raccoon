@@ -67,6 +67,32 @@ pub enum DisplayItem {
     /// Items until `PopTransform` go through the matrix (a b c d e f).
     PushTransform([f32; 6]),
     PopTransform,
+    /// The document of `<iframe>` `node` goes here. The browser replaces it
+    /// with the frame's own items (see [`embed`]) before drawing.
+    Frame { rect: Rect, node: u32 },
+}
+
+/// Append the items of a framed document, scrolled by `scroll_y`, to `out`
+/// so that they show in `rect`.
+pub fn embed(out: &mut Vec<DisplayItem>, rect: Rect, list: &DisplayList, scroll_y: f32) {
+    let shift = |dx: f32, dy: f32| DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, dx, dy]);
+    out.push(DisplayItem::PushClip(rect));
+    if !list.clear {
+        out.push(DisplayItem::Rect { rect, color: list.background, radii: [0.0; 4], blur: 0.0 });
+    }
+    out.push(shift(rect.x, rect.y - scroll_y));
+    for it in &list.items {
+        out.push(match it {
+            // Fixed and sticky are relative to the frame, not to the page
+            // it is in, so they become plain shifts.
+            DisplayItem::BeginFixed => shift(0.0, scroll_y),
+            DisplayItem::BeginSticky(st) => shift(0.0, st.shift(scroll_y, rect.h)),
+            DisplayItem::EndFixed | DisplayItem::EndSticky => DisplayItem::PopTransform,
+            it => it.clone(),
+        });
+    }
+    out.push(DisplayItem::PopTransform);
+    out.push(DisplayItem::PopClip);
 }
 
 /// Prefix of images described by their SVG source.
@@ -146,6 +172,9 @@ fn grow_radii(r: Radii, d: [f32; 4]) -> Radii {
 pub struct DisplayList {
     pub items: Vec<DisplayItem>,
     pub background: Color,
+    /// The page has no background of its own (a frame then shows what is
+    /// behind it).
+    pub clear: bool,
 }
 
 /// Selected text to highlight: frag address → (x0, x1, background, text colour).
@@ -1295,6 +1324,12 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_replaced(&mut self, b: &LayoutBox, opacity: f32) {
+        if let (true, Some(n)) = (b.frame, b.node) {
+            if !b.style.visibility_hidden && b.content.w > 0.0 && b.content.h > 0.0 {
+                self.out.push(DisplayItem::Frame { rect: b.content, node: n.0 });
+            }
+            return;
+        }
         if let BoxKind::Image { url: Some(u) } = &b.kind {
             if b.style.visibility_hidden || opacity <= 0.0 {
                 return;
@@ -1763,7 +1798,7 @@ pub fn build_display_list(root: &LayoutBox, fonts: &crate::font::FontContext, im
     // the items above, so skip it on the element.
     p.paint_context(root, 1.0, &[], src.map_or(false, |s| s.node == root.node));
     let bg = if bg.is_transparent() { Color::WHITE } else { Color { a: 255, ..bg } };
-    DisplayList { items: p.out, background: bg }
+    DisplayList { items: p.out, background: bg, clear: src.is_none() }
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ use raccoon_gfx::RgbaImage;
 use raccoon_net::{Response, Url};
 
 use crate::devtools::NetEntry;
+use crate::frames;
 
 /// Identifies the navigation a request belongs to, so stale results from a
 /// page the user already left can be dropped.
@@ -34,10 +35,8 @@ pub enum LoadEvent {
 }
 
 enum Kind {
-    /// Whether scripts are on.
-    Document(bool),
-    /// A form POST navigation.
-    DocumentPost(raccoon_net::Request, bool),
+    /// A navigation, and whether scripts are on.
+    Document(raccoon_net::Request, bool),
     Stylesheet,
     Image,
     /// Whether it is a module.
@@ -84,21 +83,21 @@ impl Loader {
     }
 
     pub fn document(&self, id: NavId, url: Url, referrer: Option<&Url>, scripts: bool) {
-        self.send(id, url, referrer, Kind::Document(scripts));
+        self.navigate(id, url, referrer, None, scripts);
     }
-    /// Navigate by submitting a urlencoded form body.
-    pub fn document_post(&self, id: NavId, url: Url, referrer: Option<&Url>, body: Vec<u8>, scripts: bool) {
+    /// Load a document; `body`: by submitting a urlencoded form.
+    pub fn navigate(&self, id: NavId, url: Url, referrer: Option<&Url>, body: Option<Vec<u8>>, scripts: bool) {
         let req = raccoon_net::Request {
             url: url.clone(),
-            method: "POST".into(),
-            headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
-            body: Some(body),
-            dest: raccoon_net::Dest::Document,
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            headers: body.iter().map(|_| ("Content-Type".into(), "application/x-www-form-urlencoded".into())).collect(),
+            body,
+            dest: if frames::is_frame(id.tab) { raccoon_net::Dest::Frame } else { raccoon_net::Dest::Document },
             referrer: referrer.cloned(),
             mode: raccoon_net::Mode::NoCors,
             credentials: raccoon_net::Credentials::Include,
         };
-        self.send(id, url, referrer, Kind::DocumentPost(req, scripts));
+        self.send(id, url, referrer, Kind::Document(req, scripts));
     }
     pub fn stylesheet(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Stylesheet);
@@ -148,6 +147,16 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
         };
         let Job { id, url, referrer, kind } = job;
         let r = referrer.as_ref();
+        // Results for a frame go straight to its thread.
+        let framed = frames::is_frame(id.tab);
+        raccoon_net::set_embedding(if framed { frames::ancestors(id.tab) } else { Vec::new() });
+        let sink = |ev: LoadEvent| {
+            if framed {
+                frames::send(id.tab, crate::content::Cmd::Load(ev));
+            } else {
+                sink(ev);
+            }
+        };
         let started = std::time::Instant::now();
         // What the Requests panel shows about a finished request.
         let record = |method: &str, kind: &'static str, url: &Url, res: &Result<Response, String>| {
@@ -162,16 +171,9 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
             res.as_ref().ok().filter(|r| r.status < 400).map(|r| raccoon_net::decode_text(&r.body, &r.content_type))
         };
         match kind {
-            Kind::Document(scripts) => {
-                let result = fetch_as(&url, Dest::Document, r);
-                let net = record("GET", "document", &url, &result);
-                let result = result.map(|r| crate::pug::render(r, scripts));
-                sink(LoadEvent::Document { id, requested: url, result });
-                sink(net);
-            }
-            Kind::DocumentPost(req, scripts) => {
+            Kind::Document(req, scripts) => {
                 let result = raccoon_net::request(&req);
-                let net = record("POST", "document", &url, &result);
+                let net = record(&req.method, "document", &url, &result);
                 let result = result.map(|r| crate::pug::render(r, scripts));
                 sink(LoadEvent::Document { id, requested: url, result });
                 sink(net);

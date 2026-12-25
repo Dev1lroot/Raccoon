@@ -8,7 +8,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tungstenite::client::IntoClientRequest;
@@ -70,32 +69,18 @@ impl Stream for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     }
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    static C: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    C.get_or_init(|| {
-        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        // ring is the provider ureq already links in (no second crypto library).
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(cfg)
-    })
-    .clone()
-}
-
 /// Open a WebSocket to `url` (ws: or wss:) on a new thread. `page` is the
 /// document's URL (for Origin and cookies).
 pub fn connect(url: Url, protocols: Vec<String>, page: Url, on_event: Box<dyn Fn(WsEvent) + Send>) -> WsHandle {
+    let watch = crate::watcher();
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new()
         .name("raccoon-ws".into())
         .stack_size(256 * 1024)
-        .spawn(move || run(url, protocols, page, rx, on_event));
+        .spawn(move || {
+            crate::watch(watch);
+            run(url, protocols, page, rx, on_event)
+        });
     WsHandle { tx }
 }
 
@@ -112,7 +97,10 @@ fn open(url: &Url, protocols: &[String], page: &Url) -> Result<(WebSocket<Box<dy
     tcp.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
     let stream: Box<dyn Stream> = if secure {
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| e.to_string())?;
-        let conn = rustls::ClientConnection::new(tls_config(), name).map_err(|e| e.to_string())?;
+        let mut conn = rustls::ClientConnection::new(crate::tls::config(), name).map_err(|e| e.to_string())?;
+        let mut tcp = tcp;
+        conn.complete_io(&mut tcp).map_err(|e| e.to_string())?;
+        crate::tls::note(&host, &conn);
         Box::new(rustls::StreamOwned::new(conn, tcp))
     } else {
         Box::new(tcp)
@@ -155,10 +143,12 @@ fn open(url: &Url, protocols: &[String], page: &Url) -> Result<(WebSocket<Box<dy
 
 fn run(url: Url, protocols: Vec<String>, page: Url, rx: Receiver<WsCommand>, on_event: Box<dyn Fn(WsEvent) + Send>) {
     if privacy::should_block(&url.as_str().replacen("ws", "http", 1).parse().unwrap_or_else(|_| url.clone()), false) {
+        crate::saw(&url, crate::Seen::Blocked);
         on_event(WsEvent::Error("blocked".into()));
         on_event(WsEvent::Close { code: 1006, reason: String::new(), clean: false });
         return;
     }
+    crate::saw(&url, if url.scheme() == "ws" { crate::Seen::Plain } else { crate::Seen::Secure });
     let (mut ws, protocol, extensions) = match open(&url, &protocols, &page) {
         Ok(x) => x,
         Err(e) => {

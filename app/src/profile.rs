@@ -552,6 +552,39 @@ impl Profile {
         self.forms_db()?.execute_batch("DELETE FROM logins; DELETE FROM fields; VACUUM;").map_err(|e| e.to_string())
     }
 
+    // -- permissions ----------------------------------------------------
+
+    /// What sites were allowed or refused for good: (origin, feature, yes).
+    pub fn permissions(&self) -> Vec<(String, String, bool)> {
+        let Ok(data) = std::fs::read(self.dir.join("permissions.enc")) else { return Vec::new() };
+        let Some(f) = self.keys.open(b"permissions", &data) else {
+            eprintln!("raccoon: permissions of profile {} failed verification; sites have to ask again", self.name);
+            return Vec::new();
+        };
+        f.chunks_exact(3).map(|c| (c[0].clone(), c[1].clone(), c[2] == "yes")).collect()
+    }
+
+    /// Keep a decision about `features` of a site; None drops them.
+    pub fn save_permissions(&self, origin: &str, features: &[&str], allow: Option<bool>) -> Result<(), String> {
+        let mut list = self.permissions();
+        list.retain(|(o, f, _)| o != origin || !features.contains(&f.as_str()));
+        if let Some(yes) = allow {
+            list.extend(features.iter().map(|f| (origin.to_owned(), f.to_string(), yes)));
+        }
+        let flat: Vec<&str> = list.iter().flat_map(|(o, f, y)| [o.as_str(), f.as_str(), if *y { "yes" } else { "no" }]).collect();
+        let data = self.keys.seal(b"permissions", &flat)?;
+        self.replace("permissions.enc", &data)
+    }
+
+    /// Write a file of the profile in one step.
+    fn replace(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        let path = self.dir.join(name);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        restrict(&tmp);
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
     // -- plugins --------------------------------------------------------
 
     /// Enabled plugins as (id, SHA-256 of their files when enabled).
@@ -567,11 +600,7 @@ impl Profile {
     fn write_plugins(&self, list: &[(String, String)]) -> Result<(), String> {
         let flat: Vec<&str> = list.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]).collect();
         let data = self.keys.seal(b"plugins", &flat)?;
-        let path = self.dir.join("plugins.enc");
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-        restrict(&tmp);
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        self.replace("plugins.enc", &data)
     }
 
     /// Enable a plugin as it is on disk now; later changes to its files
@@ -627,6 +656,10 @@ mod tests {
             p.record_visit("https://example.com/", "").unwrap();
             p.save_login("https://example.com", "alice", "s3cret").unwrap();
             p.save_field("https://example.com", "q", "raccoons").unwrap();
+            p.save_permissions("https://example.com", &["camera", "webgl"], Some(true)).unwrap();
+            p.save_permissions("https://example.com", &["webgl"], Some(false)).unwrap();
+            p.save_permissions("https://b.example", &["camera"], Some(true)).unwrap();
+            p.save_permissions("https://b.example", &["camera"], None).unwrap();
             drop(p);
 
             assert!(Profile::unlock("work", "wrong password").is_err());
@@ -636,6 +669,8 @@ mod tests {
             assert_eq!(r[0].url, "https://example.com/");
             assert_eq!(r[0].title, "Example");
             assert_eq!(r[0].visits, 2);
+            let kept = |f: &str, yes| ("https://example.com".to_string(), f.to_string(), yes);
+            assert_eq!(p.permissions(), [kept("camera", true), kept("webgl", false)]);
             assert_eq!(p.search("rust", 5).unwrap().len(), 1);
             assert_eq!(p.logins("https://example.com").unwrap(), vec![Login { username: "alice".into(), password: "s3cret".into() }]);
             assert!(p.logins("https://evil.example").unwrap().is_empty());

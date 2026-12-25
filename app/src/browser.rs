@@ -100,6 +100,12 @@ fn set_color_scheme(settings: &Settings, system_dark: bool) {
     raccoon_engine::css::set_prefers_dark(dark, web);
 }
 
+#[path = "shield.rs"]
+mod shield;
+use shield::Shield;
+/// Width of the shield button in the address field, in CSS px.
+const SHIELD_W: f32 = 34.0;
+
 mod theme {
     use raccoon_engine::Color;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -187,6 +193,8 @@ struct Tab {
     editing: bool,
     /// The content thread was dropped and the last frame moved to disk.
     hibernated: bool,
+    /// What the page shown does and may do (see the shield).
+    report: Option<Arc<crate::permissions::Report>>,
     /// Media is playing in the tab.
     playing: bool,
     last_active: Instant,
@@ -278,6 +286,8 @@ enum Hit {
     Forward,
     Reload,
     Settings,
+    /// The shield in the address field.
+    Shield,
     Address,
     Scrollbar,
     Content,
@@ -390,6 +400,7 @@ pub struct Browser {
     /// window is fullscreen and the tab strip and toolbar are hidden.
     page_fullscreen: bool,
     popup: Option<SelectPopup>,
+    shield: Shield,
     touch: Option<(u64, f32, f32, bool)>,
     start_url: Url,
     cursor: CursorIcon,
@@ -472,6 +483,7 @@ impl Browser {
             wheel_latch: None,
             page_fullscreen: false,
             popup: None,
+            shield: Shield::default(),
             touch: None,
             start_url,
             cursor: CursorIcon::Default,
@@ -627,6 +639,9 @@ impl Browser {
             if self.settings_rect().contains(x, y) {
                 return Hit::Settings;
             }
+            if self.shield_rect().contains(x, y) {
+                return Hit::Shield;
+            }
             if self.address_rect().contains(x, y) {
                 return Hit::Address;
             }
@@ -678,6 +693,7 @@ impl Browser {
             js: None,
             editing: false,
             hibernated: false,
+            report: None,
             playing: false,
             last_active: Instant::now(),
         });
@@ -818,6 +834,7 @@ impl Browser {
 
     fn set_profile(&mut self, p: Option<Profile>) {
         self.profile = p;
+        self.load_decisions();
         self.refresh_plugins();
     }
 
@@ -990,6 +1007,7 @@ impl Browser {
             return;
         }
         // Dropping the handle stops the tab's content thread and sandbox.
+        self.drop_prompts(self.tabs[idx].id);
         let t = self.tabs.remove(idx);
         if let Some(s) = &self.swap {
             s.remove(t.id);
@@ -1065,6 +1083,10 @@ impl Browser {
                 return;
             }
         }
+        let id = tab.id;
+        self.drop_prompts(id);
+        self.close_shield();
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.nav += 1;
         if push {
             if let Some(h) = tab.history.get_mut(tab.pos) {
@@ -1219,9 +1241,23 @@ impl Browser {
             }
             return;
         }
+        match update {
+            Update::Report(r) => {
+                self.tabs[i].report = Some(r);
+                return self.request_redraw();
+            }
+            Update::Tell(t) => return self.on_tell(tab_id, t),
+            Update::Notify { title, body } => return self.notify(tab_id, title, body),
+            Update::ReadClipboard => {
+                let text = if active { self.paste() } else { None };
+                return self.tabs[i].content.send(Cmd::Clipboard(text.unwrap_or_default()));
+            }
+            _ => {}
+        }
         let (_, vh) = self.viewport_css();
         let tab = &mut self.tabs[i];
         match update {
+            Update::Report(_) | Update::Tell(_) | Update::Notify { .. } | Update::ReadClipboard => {}
             Update::Committed { nav, url, ok } => {
                 if nav != tab.nav {
                     return;
@@ -1522,6 +1558,7 @@ impl Browser {
             self.draw_chrome();
         }
         self.draw_popup();
+        self.draw_shield();
     }
 
     // ------------------------------------------------------------------
@@ -2449,7 +2486,9 @@ impl Browser {
         let face = self.ui_face;
         let m = self.fonts.line_metrics(face, font);
         let base = (ar.y + (ar.h + m.ascent - m.descent) / 2.0).round();
-        let inner = Rect::new(ar.x + pad, ar.y, ar.w - 2.0 * pad, ar.h);
+        self.draw_shield_icon();
+        let left = self.s(SHIELD_W) + self.s(4.0);
+        let inner = Rect::new(ar.x + left, ar.y, (ar.w - left - pad).max(0.0), ar.h);
         self.scene.push_clip_rect(inner);
         let text = self.address.text.clone();
         let caret_x_rel = {
@@ -2711,13 +2750,14 @@ impl Browser {
                     self.reload();
                 }
             }
+            (Hit::Shield, _) => self.toggle_shield(),
             (Hit::Address, _) => {
                 if !self.address.focused {
                     self.focus_address();
                 } else {
                     // Place the caret near the click.
                     let ar = self.address_rect();
-                    let rel = x - ar.x - self.s(14.0);
+                    let rel = x - ar.x - self.s(SHIELD_W + 4.0);
                     let font = UI_FONT * self.scale;
                     let face = self.ui_face;
                     let text = self.address.text.clone();
@@ -3189,7 +3229,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.mouse = (position.x as f32, position.y as f32);
         }
-        if self.popup_event(&event) {
+        if self.popup_event(&event) || self.shield_event(&event) {
             return;
         }
         match event {
@@ -3374,6 +3414,9 @@ impl ApplicationHandler<UserEvent> for Browser {
             event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_memory_check + MEMORY_CHECK));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
+        }
+        if let Some(t) = self.toast_ends() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
         }
     }
 

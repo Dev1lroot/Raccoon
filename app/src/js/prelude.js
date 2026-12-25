@@ -1817,6 +1817,7 @@
     },
     createImageData(w, h) { return typeof w === "object" ? new ImageData(w.width, w.height) : new ImageData(Math.abs(w) | 0, Math.abs(h) | 0); },
     getImageData(x, y, w, h) {
+      H.used("canvas");
       const s = ctx(this); x |= 0; y |= 0; w |= 0; h |= 0;
       if (!w || !h) throw new DOMException("The source width or height is 0.", "IndexSizeError");
       if (w < 0) { x += w; w = -w; } if (h < 0) { y += h; h = -h; }
@@ -1898,10 +1899,11 @@
   const cvResize = el => { const c = CTX2D.get(el), g = GLCTX.get(el); if (c) cvReset(c.__rc_ctx); if (g) GL.resize(g.gl); };
   class HTMLCanvasElement extends HTMLElement {
     getContext(kind, o) { kind = String(kind); return kind === "2d" ? GLCTX.has(this) ? null : ctxOf(this, true) : CTX2D.has(this) ? null : glOf(this, this.__rc_id, kind, o); }
-    toBlob(cb) { toRead(this, this.__rc_id); const b = pngBytes(this.__rc_id, this.width, this.height); setTimeout(() => cb(b.length ? new Blob([b], { type: "image/png" }) : null), 0); }
+    toBlob(cb) { H.used("canvas"); toRead(this, this.__rc_id); const b = pngBytes(this.__rc_id, this.width, this.height); setTimeout(() => cb(b.length ? new Blob([b], { type: "image/png" }) : null), 0); }
     captureStream() { return null; }
     transferControlToOffscreen() { throw new DOMException("not supported", "NotSupportedError"); }
     toDataURL() {
+      H.used("canvas");
       toRead(this, this.__rc_id); const b = pngBytes(this.__rc_id, this.width, this.height); if (!b.length) return "data:,";
       let s = ""; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
       return "data:image/png;base64," + btoa(s);
@@ -3844,6 +3846,61 @@
     seen.set(v, out);
     return out;
   }
+  // Asking the user. The question has a number; the answer comes to hookPermit.
+  const ASKS = new Map();
+  const permit = (...features) => new Promise(done => { const id = ASKS.size ? Math.max(...ASKS.keys()) + 1 : 1; ASKS.set(id, done); H.permit(id, features); });
+  H.hookPermit = (id, yes) => { const f = ASKS.get(id); ASKS.delete(id); if (f) f(yes); };
+  const refused = why => new DOMException(why || "The request is not allowed by the user agent or the platform in the current context.", "NotAllowedError");
+  const PERMISSION_NAMES = ["geolocation", "notifications", "push", "persistent-storage", "camera", "microphone", "clipboard-read", "clipboard-write", "screen-wake-lock", "midi", "xr-spatial-tracking", "storage-access"];
+  const permissionState = n => n === "clipboard-write" ? "granted" : n === "push" ? "denied" : ["persistent-storage", "screen-wake-lock", "midi", "storage-access"].includes(n) ? "denied" : H.permission(n === "xr-spatial-tracking" ? "webxr" : n);
+  const CLIP_WAIT = [];
+  H.hookClipboard = t => { for (const f of CLIP_WAIT.splice(0)) f(t); };
+  async function readClipboard() {
+    if (!(performance.now() - USER_ACTIVATION.at < 5000) || !await permit("clipboard-read")) throw refused();
+    return new Promise(f => { CLIP_WAIT.push(f); if (CLIP_WAIT.length === 1) H.clipRead(); });
+  }
+  let WATCHES = 0;
+  const locate = (ok, fail) => {
+    if (typeof ok !== "function") throw new TypeError("Geolocation: Argument 1 is not callable.");
+    const no = (code, message) => { if (typeof fail === "function") fail({ code, message, PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 }); };
+    permit("geolocation").then(yes => {
+      if (!yes) return no(1, "User denied geolocation prompt");
+      const p = H.place();
+      if (!p.length) return no(2, "Unknown error acquiring position");
+      const coords = { latitude: p[0], longitude: p[1], accuracy: p[2], altitude: null, altitudeAccuracy: null, heading: null, speed: null };
+      ok({ coords, timestamp: Date.now() });
+    }).catch(reportError);
+  };
+  async function getUserMedia(c) {
+    const want = [];
+    if (c && c.audio) want.push("microphone"); if (c && c.video) want.push("camera");
+    if (!want.length) throw new TypeError("audio and/or video is required");
+    if (!await permit(...want)) throw refused();
+    throw new DOMException("The object can not be found here.", "NotFoundError");
+  }
+  class Notification extends EventTarget {
+    constructor(title, o) {
+      if (!arguments.length) throw new TypeError("Notification constructor: At least 1 argument required, but only 0 passed");
+      super();
+      o = Object(o);
+      const v = { title: String(title), body: o.body === undefined ? "" : String(o.body), tag: o.tag === undefined ? "" : String(o.tag), icon: o.icon === undefined ? "" : String(o.icon), data: o.data === undefined ? null : o.data, silent: !!o.silent };
+      for (const k of Object.keys(v)) Object.defineProperty(this, k, { value: v[k], enumerable: true });
+      this.onclick = this.onshow = this.onerror = this.onclose = null;
+      const ok = Notification.permission === "granted";
+      if (ok) H.notify(v.title, v.body);
+      setTimeout(() => this.dispatchEvent(new Event(ok ? "show" : "error")), 0);
+    }
+    close() {}
+    static get permission() { const s = H.permission("notifications"); return s === "prompt" ? "default" : s; }
+    static get maxActions() { return 0; }
+    static requestPermission(cb) { return permit("notifications").then(() => { const p = Notification.permission; if (typeof cb === "function") cb(p); return p; }); }
+  }
+  class ClipboardItem {
+    constructor(items) { hidden(this, "__rc_items", { ...items }); }
+    get types() { return Object.keys(this.__rc_items); }
+    async getType(t) { const v = await this.__rc_items[t]; if (v === undefined) throw new DOMException("The type '" + t + "' was not found", "NotFoundError"); return v instanceof Blob ? v : new Blob([v], { type: t }); }
+    static supports(t) { return t === "text/plain"; }
+  }
   class File extends Blob { constructor(p, n, o) { super(p, o); this.name = n; this.lastModified = Date.now(); } }
   class FormData { constructor() { this.__rc_l = []; } append(k, v) { this.__rc_l.push([k, v]); } get(k) { const e = this.__rc_l.find(x => x[0] === k); return e ? e[1] : null; } getAll(k) { return this.__rc_l.filter(x => x[0] === k).map(x => x[1]); } has(k) { return this.__rc_l.some(x => x[0] === k); } set(k, v) { this.delete(k); this.append(k, v); } delete(k) { this.__rc_l = this.__rc_l.filter(x => x[0] !== k); } entries() { return this.__rc_l[Symbol.iterator](); } [Symbol.iterator]() { return this.entries(); } forEach(f) { this.__rc_l.forEach(([k, v]) => f(v, k, this)); } }
   const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -3909,9 +3966,6 @@
     globalPrivacyControl: true,
     plugins: [], mimeTypes: [],
     connection: { effectiveType: "4g", downlink: 10, rtt: 50, saveData: false, addEventListener() {} },
-    clipboard: { writeText: () => Promise.reject(new DOMException("denied", "NotAllowedError")), readText: () => Promise.reject(new DOMException("denied", "NotAllowedError")) },
-    permissions: { query: () => Promise.resolve({ state: "denied", addEventListener() {} }) },
-    mediaDevices: { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException("denied", "NotAllowedError")) },
     // Answers follow the codecs present and the render-quality limits.
     mediaCapabilities: {
       decodingInfo(cfg) {
@@ -4969,7 +5023,7 @@
   extraInterfaces.ProcessingInstruction = class ProcessingInstruction extends CharacterData { get target() { return ""; } };
   for (const n of ["StyleSheet", "CSSRule", "CSSStyleRule", "CSSMediaRule", "MediaQueryList", "Selection", "Range", "StaticRange",
     "TreeWalker", "NodeIterator", "NodeFilter", "XPathResult", "XPathEvaluator", "SubtleCrypto", "CryptoKey", "WebSocket", "EventSource",
-    "IDBFactory", "IDBDatabase", "IDBRequest", "IDBKeyRange", "Notification", "PerformanceEntry", "PerformanceNavigationTiming",
+    "IDBFactory", "IDBDatabase", "IDBRequest", "IDBKeyRange", "PerformanceEntry", "PerformanceNavigationTiming",
     "PerformanceResourceTiming", "PerformanceMark", "PerformanceMeasure", "PerformanceLongTaskTiming", "PerformancePaintTiming",
     "RTCPeerConnection", "ReadableStream", "WritableStream", "TransformStream", "CompressionStream",
     "DecompressionStream", "CanvasRenderingContext2D", "WebGLRenderingContext", "WebGL2RenderingContext", "ImageData", "ImageBitmap",
@@ -5141,6 +5195,7 @@
     Animation, AnimationEffect, KeyframeEffect, matchMedia, getComputedStyle, getSelection, Selection, Range, StaticRange, AbstractRange, Worker, SharedWorker, BroadcastChannel, MessageChannel, MessagePort,
     structuredClone: v => structuredClone(v), FileReader,
     reportError, alert() {}, confirm() { return false; }, prompt() { return null; }, print() {}, open() { return null; }, close() {}, stop() {}, focus() {}, blur() {},
+    Notification, ClipboardItem,
     postMessage(message, target, transfer) {
       const [o, t] = postArgs(arguments.length, target, transfer);
       const to = targetOrigin(o), p = packMessage(message, t);
@@ -5267,16 +5322,29 @@
     "HTMLSelectElement.item"(i) { return this.options ? this.options[i] || null : null; },
     "HTMLSelectElement.add"(o, b) { this.insertBefore(o, typeof b === "number" ? (this.options[b] || null) : b || null); },
     "HTMLDialogElement.requestClose"() { this.close(); },
-    "Clipboard.read": notAllowed, "Clipboard.readText": notAllowed, "Clipboard.write": notAllowed, "Clipboard.writeText": notAllowed,
+    "Clipboard.readText": readClipboard, "Clipboard.writeText": async t => { if (!H.clipWrite(String(t))) throw refused("Writing to the clipboard needs a click or key press"); },
+    "Clipboard.read": async () => { const t = await readClipboard(); return [new G.ClipboardItem({ "text/plain": new Blob([t], { type: "text/plain" }) })]; },
+    "Clipboard.write": async items => {
+      for (const i of items) if (i.types.includes("text/plain")) { const b = await i.getType("text/plain"); if (!H.clipWrite(await b.text())) throw refused("Writing to the clipboard needs a click or key press"); return; }
+      throw refused("Only text can be written to the clipboard");
+    },
+    "Geolocation.getCurrentPosition"(ok, fail, o) { locate(ok, fail); }, "Geolocation.watchPosition"(ok, fail, o) { locate(ok, fail); return ++WATCHES; }, "Geolocation.clearWatch"() {},
     "CredentialsContainer.create": notSupported, "CredentialsContainer.get": notSupported, "CredentialsContainer.store": notSupported,
     "CredentialsContainer.preventSilentAccess": () => Promise.resolve(),
     "LockManager.request"(name, o, cb) { const f = typeof o === "function" ? o : cb; return Promise.resolve().then(() => f && f({ name: String(name), mode: "exclusive" })); },
     "LockManager.query": () => Promise.resolve({ held: [], pending: [] }),
-    "MediaDevices.enumerateDevices": () => Promise.resolve([]), "MediaDevices.getUserMedia": notAllowed, "MediaDevices.getDisplayMedia": notAllowed,
+    "MediaDevices.enumerateDevices": () => { H.used("devices"); return Promise.resolve([]); }, "MediaDevices.getUserMedia": getUserMedia, "MediaDevices.getDisplayMedia": notAllowed,
     "MediaDevices.selectAudioOutput": notAllowed, "MediaDevices.getSupportedConstraints": () => ({}),
-    "Navigator.requestMediaKeySystemAccess": notSupported, "Navigator.requestMIDIAccess": notAllowed, "Navigator.getGamepads": () => [],
+    "Navigator.requestMediaKeySystemAccess": notSupported, "Navigator.requestMIDIAccess": notAllowed, "Navigator.getGamepads": () => { H.used("devices"); return []; },
     "Navigator.javaEnabled": () => false, "Navigator.taintEnabled": () => false, "Navigator.sendBeacon": () => true, "Navigator.getAutoplayPolicy": () => "allowed",
-    "Permissions.query"(d) { return Promise.resolve({ name: d && d.name, state: "prompt", onchange: null, addEventListener() {}, removeEventListener() {} }); },
+    "Permissions.query": async d => {
+      const name = String(Object(d).name);
+      if (!PERMISSION_NAMES.includes(name)) throw new TypeError("'" + name + "' (value of 'name' member of PermissionDescriptor) is not a valid value for enumeration PermissionName.");
+      const s = new EventTarget();
+      if (typeof G.PermissionStatus === "function") Object.setPrototypeOf(s, G.PermissionStatus.prototype);
+      Object.defineProperties(s, { name: { value: name, enumerable: true }, state: { get: () => permissionState(name), enumerable: true }, onchange: { value: null, writable: true, enumerable: true } });
+      return s;
+    },
     "ServiceWorkerContainer.getRegistration": () => Promise.resolve(undefined), "ServiceWorkerContainer.getRegistrations": () => Promise.resolve([]),
     "ServiceWorkerContainer.register": () => Promise.reject(new DOMException("The operation is insecure.", "SecurityError")),
     "StorageManager.estimate": () => Promise.resolve({ usage: 0, quota: 10737418240 }), "StorageManager.persist": () => Promise.resolve(false),

@@ -207,6 +207,8 @@ pub struct Settings {
     pub memory_saver: bool,
     /// Let pages draw 3D graphics with WebGL.
     pub webgl: bool,
+    /// "latitude, longitude" told to sites that may know the location.
+    pub location: String,
 }
 
 /// The `webgl` setting, for the pages' threads.
@@ -228,6 +230,7 @@ impl Default for Settings {
             save_form_data: true,
             memory_saver: true,
             webgl: true,
+            location: String::new(),
         }
     }
 }
@@ -291,6 +294,7 @@ impl Settings {
                 "save_form_data" => s.save_form_data = flag,
                 "memory_saver" => s.memory_saver = flag,
                 "webgl" => s.webgl = flag,
+                "location" => s.location = v.to_owned(),
                 _ => {}
             }
         }
@@ -305,7 +309,7 @@ impl Settings {
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
-             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nmemory_saver = {}\nwebgl = {}\n",
+             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nmemory_saver = {}\nwebgl = {}\nlocation = {}\n",
             self.javascript,
             self.js_memory_mb,
             self.js_time_limit_s,
@@ -317,7 +321,8 @@ impl Settings {
             self.appearance.key(),
             self.save_form_data,
             self.memory_saver,
-            self.webgl
+            self.webgl,
+            self.location
         );
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
@@ -332,6 +337,13 @@ impl Settings {
         raccoon_net::privacy::set_identity(self.identity);
         WEBGL.store(self.webgl, std::sync::atomic::Ordering::Relaxed);
         raccoon_gfx::quality::set(&self.render.gfx());
+    }
+
+    /// The place sites are told, if one is set.
+    pub fn place(&self) -> Option<(f64, f64)> {
+        let (a, b) = self.location.split_once(',')?;
+        let (a, b): (f64, f64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+        (a.abs() <= 90.0 && b.abs() <= 180.0).then_some((a, b))
     }
 
     pub fn path_display() -> String {

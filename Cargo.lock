@@ -2182,6 +2182,7 @@ dependencies = [
  "encoding_rs",
  "psl",
  "rustls",
+ "sha2",
  "tungstenite",
  "ureq",
  "url",

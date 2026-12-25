@@ -45,13 +45,15 @@ pub(super) struct FrameHost {
     pub settings: Settings,
     pub place: Place,
     pub frozen: Arc<AtomicBool>,
+    /// This thread is to end.
+    stop: Arc<AtomicBool>,
     /// What `VIRTUAL + i` means: a frame and a node in it (-1: its page).
     regions: Vec<(NodeId, i64)>,
 }
 
 impl FrameHost {
-    pub fn new(settings: Settings, place: Place, frozen: Arc<AtomicBool>, any: bool) -> FrameHost {
-        FrameHost { frames: HashMap::new(), workers: HashMap::new(), dirty: any, any, lazy: false, settings, place, frozen, regions: Vec::new() }
+    pub fn new(settings: Settings, place: Place, frozen: Arc<AtomicBool>, any: bool, stop: Arc<AtomicBool>) -> FrameHost {
+        FrameHost { frames: HashMap::new(), workers: HashMap::new(), dirty: any, any, lazy: false, settings, place, frozen, stop, regions: Vec::new() }
     }
 
     pub fn busy(&self) -> bool {
@@ -75,6 +77,27 @@ enum Source {
 }
 
 impl Doc {
+    /// List `f` among what the page uses.
+    pub(super) fn used(&self, f: Feature) {
+        self.frames.place.report.note(f, Use::Used);
+    }
+
+    /// Whether the page around lends this frame `f`: `<iframe allow>`.
+    fn lent(&self, f: Feature) -> bool {
+        let place = &self.frames.place;
+        let name = match f {
+            Feature::WebXr => "xr-spatial-tracking",
+            Feature::Camera | Feature::Microphone | Feature::Location | Feature::Clipboard => f.key(),
+            // Not for frames of other sites at all.
+            Feature::Notifications => "",
+            _ => return true,
+        };
+        let around = raccoon_net::embedding();
+        let own = self.page.url.origin();
+        around.iter().all(|a| a.origin() == own)
+            || (!name.is_empty() && place.allow.split(';').any(|p| p.split_ascii_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case(name)) && !p.contains("'none'")))
+    }
+
     /// The origin messages and storage go by; "null" for a sandboxed frame.
     pub(super) fn origin(&self) -> String {
         if self.opaque() { "null".into() } else { self.page.url.origin().ascii_serialization() }
@@ -171,7 +194,7 @@ impl Doc {
                     }
                 }
                 let window = frames::new_id();
-                let place = Place { window, parent: Some(self.frames.place.window), name, sandbox: sandbox.within(self.frames.place.sandbox), allow, worker: false };
+                let place = Place { window, parent: Some(self.frames.place.window), name, sandbox: sandbox.within(self.frames.place.sandbox), allow, worker: false, report: self.frames.place.report.clone() };
                 let tx = self.inbox.clone();
                 let sink: UpdateSink = Arc::new(move |_, update| {
                     // The rest is of use only to the browser around a tab.
@@ -465,6 +488,10 @@ impl Content {
                 self.need_frame = true;
                 self.send(Update::Fullscreen(on));
             }
+            Update::ReadClipboard => {
+                self.frame_clipboard = Some(window);
+                self.send(Update::ReadClipboard);
+            }
             u @ (Update::Hover { .. } | Update::Copy(_) | Update::FormSubmitted { .. } | Update::Playing(_)) => self.send(u),
             _ => {}
         }
@@ -604,6 +631,71 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>, doc: &Rc<RefCell<Doc
         d.sync_frames();
         d.valid(node).and_then(|n| d.frames.frames.get(&n)).map_or(0, |f| f.window) as f64
     });
+    // "granted", "denied" or "prompt".
+    def!("permission", |d, f: String| -> String {
+        let may = Feature::from_key(&f).filter(|f| d.lent(*f)).map_or(Some(false), |f| d.frames.place.report.allowed(f));
+        may.map_or("prompt", |y| if y { "granted" } else { "denied" }).into()
+    });
+    // Ask for features; hookPermit gets the answer.
+    def!("permit", |d, ask: u32, fs: Vec<String>| -> () {
+        let fs: Vec<Feature> = fs.iter().filter_map(|f| Feature::from_key(f)).collect();
+        let (nav, tx) = (d.nav, d.inbox.clone());
+        let then = move |yes| {
+            let _ = tx.send(Cmd::Permit { nav, id: ask, yes });
+        };
+        if fs.iter().all(|f| d.lent(*f)) {
+            d.frames.place.report.ask(&fs, Box::new(then));
+        } else {
+            fs.iter().for_each(|f| d.frames.place.report.note(*f, Use::Refused));
+            then(false);
+        }
+    });
+    def!("used", |d, f: String| -> () {
+        if let Some(f) = Feature::from_key(&f) {
+            d.used(f);
+        }
+    });
+    {
+        // The same, for calls that have to answer at once: the script waits
+        // for the user. Frames do not get to hold up the page around them.
+        let dd = doc.clone();
+        h.set("permitNow", Function::new(ctx.clone(), move |f: String| -> bool {
+            let Some(f) = Feature::from_key(&f) else { return false };
+            let (report, stop, inner) = {
+                let d = dd.borrow();
+                (d.frames.place.report.clone(), d.frames.stop.clone(), d.frames.place.parent.is_some())
+            };
+            if inner && report.allowed(f).is_none() {
+                report.note(f, Use::Refused);
+                return false;
+            }
+            let t = Instant::now();
+            let yes = report.ask_now(f, &stop);
+            WAITED.with(|w| w.set(w.get() + t.elapsed()));
+            yes
+        })?)?;
+    }
+    def!("clipWrite", |d, t: String| -> bool {
+        let acted = d.last_input.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if acted {
+            d.out.push(Update::Copy(t));
+        }
+        acted
+    });
+    def!("clipRead", |d| -> () { d.out.push(Update::ReadClipboard) });
+    def!("notify", |d, title: String, body: String| -> () {
+        let cut = |s: String| s.chars().filter(|c| !c.is_control()).take(200).collect::<String>();
+        if d.frames.place.report.allowed(Feature::Notifications) == Some(true) {
+            d.out.push(Update::Notify { title: cut(title), body: cut(body) });
+        }
+    });
+    // [latitude, longitude, accuracy in metres], if the user set a place.
+    def!("place", |d| -> Vec<f64> {
+        match d.frames.place.report.allowed(Feature::Location) {
+            Some(true) => d.frames.settings.place().map_or(Vec::new(), |(a, b)| vec![a, b, 1000.0]),
+            _ => Vec::new(),
+        }
+    });
     // new Worker: its window, 0 if it may not start.
     def!("workerNew", |d, url: String, module: bool, name: String, code: Option<String>| -> f64 {
         let Ok(url) = d.page.base.join(&url) else { return -1.0 };
@@ -619,6 +711,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>, doc: &Rc<RefCell<Doc
         let handle = ContentHandle::spawn_at(place, window, d.loader.clone(), d.frames.settings.clone(), Arc::new(|_, _| {}), d.visible, d.frames.frozen.clone());
         handle.send(Cmd::Work { url, module, code, referrer });
         d.frames.workers.insert(window, handle);
+        d.used(Feature::Workers);
         window as f64
     });
     def!("workerEnd", |d, w: f64| -> () { d.frames.workers.remove(&id(w)); });

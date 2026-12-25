@@ -142,6 +142,7 @@ fn debug_inputs() -> Vec<(Duration, Vec<Cmd>)> {
                     vec![Cmd::PointerMove { x, y }, Cmd::MouseDown { x, y, button: 0, mods: mods() }, Cmd::Click { x, y, button: 0, mods: mods() }]
                 }
                 "type" => arg.chars().map(|c| Cmd::Key { key: c.into(), code: String::new(), mods: mods(), text: Some(c.into()) }).collect(),
+                "wait" => Vec::new(),
                 "key" => vec![Cmd::Key { key: arg.into(), code: arg.into(), mods: mods(), text: None }],
                 _ => return None,
             };
@@ -227,6 +228,12 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
                 }
                 Update::MediaFrame { nav: n, key, image } if n == nav => {
                     images.insert(key.to_string(), image);
+                }
+                // Debugging aid: RACCOON_DEBUG_PERMIT=1 says yes to everything.
+                Update::Tell(crate::permissions::Tell::Ask(a)) => {
+                    let yes = std::env::var("RACCOON_DEBUG_PERMIT").is_ok_and(|v| v == "1");
+                    eprintln!("raccoon: {} asks for {:?}: {}", a.origin, a.features, if yes { "yes" } else { "no" });
+                    a.answer(yes);
                 }
                 Update::Title(t) => eprintln!("raccoon: title: {t}"),
                 Update::Loading(false) => {

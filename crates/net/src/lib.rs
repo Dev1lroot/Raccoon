@@ -16,6 +16,7 @@ pub use url::Url;
 
 mod isolation;
 pub mod privacy;
+pub mod tls;
 pub mod ws;
 
 /// The User-Agent sent right now (depends on the privacy level).
@@ -116,6 +117,37 @@ fn sniff_meta_charset(body: &[u8]) -> Option<String> {
     }
 }
 
+/// What became of a request, for the report of what a page contacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    Secure,
+    /// Not encrypted.
+    Plain,
+    /// A tracker the privacy level keeps out.
+    Blocked,
+}
+
+pub type Watcher = Option<std::sync::Arc<dyn Fn(&Url, Seen) + Send + Sync>>;
+
+thread_local! {
+    static WATCHER: std::cell::RefCell<Watcher> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tell `w` about every server this thread's requests go to.
+pub fn watch(w: Watcher) {
+    WATCHER.with(|c| *c.borrow_mut() = w);
+}
+
+pub fn watcher() -> Watcher {
+    WATCHER.with(|c| c.borrow().clone())
+}
+
+pub(crate) fn saw(url: &Url, what: Seen) {
+    if let Some(w) = watcher() {
+        w(url, what);
+    }
+}
+
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -123,6 +155,7 @@ fn agent() -> &'static ureq::Agent {
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(30))
             .redirects(0)
+            .tls_connector(std::sync::Arc::new(tls::Connector))
             .build()
     })
 }
@@ -404,6 +437,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
     let dest = r.dest;
     let top_level = dest == Dest::Document;
     if privacy::should_block(&r.url, top_level) {
+        saw(&r.url, Seen::Blocked);
         return Err(format!("blocked tracker {}", r.url.host_str().unwrap_or("")));
     }
     // The page the request is made for.
@@ -445,8 +479,10 @@ fn http_request(r: &Request) -> Result<Response, String> {
             };
         }
         if privacy::should_block(&url, top_level) {
+            saw(&url, Seen::Blocked);
             return Err(format!("blocked tracker {}", url.host_str().unwrap_or("")));
         }
+        saw(&url, if url.scheme() == "http" { Seen::Plain } else { Seen::Secure });
         let origin = gate.origin().unwrap_or_else(|| page.map_or("null".into(), |p| p.origin().ascii_serialization()));
         if gate.asks() {
             isolation::preflight(agent(), &url, &method, &headers, &origin, gate.credentials())?;
@@ -512,7 +548,11 @@ fn http_request(r: &Request) -> Result<Response, String> {
         let resp = match result {
             Ok(x) => x,
             Err(ureq::Error::Status(_, x)) => x,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                // Our own explanation of a bad certificate stands by itself.
+                let e = e.to_string();
+                return Err(e.find("The connection to ").map(|i| e[i..].to_owned()).unwrap_or(e));
+            }
         };
         shared &= cookies.is_empty() && resp.header("access-control-allow-origin").map_or(false, |v| v.trim() == "*");
         // Keep cookies from every hop, including redirects.

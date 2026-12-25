@@ -165,6 +165,7 @@ Object.assign(METHODS, {
   },
   bufferSubData(t, at, d, off = 0, len = 0) { const s = st(this); if (s.lost) return; const b = bytesOf(d, off, len); if (!b) return fail(s, VALUE); H.glBufSub(s.id, t >>> 0, +at || 0, b); },
   readPixels(x, y, w, h, f, t, d, off = 0) {
+    H.used("canvas");
     const s = st(this); if (s.lost) return; const a = [x | 0, y | 0, w | 0, h | 0, f >>> 0, t >>> 0];
     if (typeof d === "number") return H.glRead(s.id, a, null, d); if (!d) return fail(s, VALUE);
     const b = bytesOf(d, off); if (!b) return fail(s, VALUE); H.glRead(s.id, a, b, -1);
@@ -368,7 +369,7 @@ const create = (canvas, id, version, o) => {
   const attributes = { alpha: on("alpha", true), antialias: on("antialias", true), depth: on("depth", true), failIfMajorPerformanceCaveat: on("failIfMajorPerformanceCaveat", false),
     powerPreference: ["low-power", "high-performance"].includes(o.powerPreference) ? o.powerPreference : "default", premultipliedAlpha: on("premultipliedAlpha", true), preserveDrawingBuffer: on("preserveDrawingBuffer", false), stencil: on("stencil", false) };
   const flags = ["alpha", "depth", "stencil", "antialias", "premultipliedAlpha", "preserveDrawingBuffer"].reduce((n, k, i) => n | (attributes[k] ? 1 << i : 0), 0);
-  const why = H.glNew(id, version, canvas.width, canvas.height, flags);
+  const why = H.permitNow("webgl") ? H.glNew(id, version, canvas.width, canvas.height, flags) : "WebGL is not allowed for this site";
   if (why) { canvas.dispatchEvent(new WebGLContextEvent("webglcontextcreationerror", { statusMessage: why })); return null; }
   const s = { id, canvas, version, attributes, flags, es3: H.glEs3(id) }; reset(s);
   return new (version === 2 ? WebGL2RenderingContext : WebGLRenderingContext)(KEY, s);

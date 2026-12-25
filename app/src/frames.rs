@@ -9,11 +9,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use raccoon_net::Url;
 
 use crate::content::Cmd;
+use crate::permissions::Report;
 
 /// Identifies a window. Those of frames are also the `tab` of their
 /// loader requests, and never the number of a real tab.
@@ -254,12 +255,14 @@ pub struct Place {
     pub allow: String,
     /// Not a document but a script on its own: a Worker of `parent`.
     pub worker: bool,
+    /// What the page (all of its windows) does and may do.
+    pub report: Arc<Report>,
 }
 
 impl Place {
     /// A page in a tab.
     pub fn top() -> Place {
-        Place { window: new_id(), parent: None, name: String::new(), sandbox: Sandbox::NONE, allow: String::new(), worker: false }
+        Place { window: new_id(), parent: None, name: String::new(), sandbox: Sandbox::NONE, allow: String::new(), worker: false, report: Report::new(Arc::new(|_| {})) }
     }
 }
 

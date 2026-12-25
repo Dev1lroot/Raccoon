@@ -41,6 +41,7 @@ use crate::settings::Settings;
 mod content_frames;
 use content_frames::FrameHost;
 use crate::frames::{self, Place};
+use crate::permissions::{Feature, Report, Tell, Use};
 
 const PRELUDE: &str = include_str!("js/prelude.js");
 const INTL: &str = include_str!("js/intl.js");
@@ -232,6 +233,10 @@ pub enum Cmd {
     Go { url: Url, referrer: Option<Url>, post: Option<Vec<u8>>, replace: bool },
     /// Keyboard focus moved out of this frame.
     Unfocus,
+    /// The answer to question `id` a script asked (see js/prelude.js).
+    Permit { nav: u64, id: u32, yes: bool },
+    /// What is on the clipboard.
+    Clipboard(String),
     /// This thread is a Worker: run its script (`code`: already at hand).
     Work { url: Url, module: bool, code: Option<String>, referrer: Url },
     /// A worker of this page failed (`error`) or closed itself.
@@ -322,6 +327,14 @@ pub enum Update {
     DevNet(Vec<crate::devtools::NetEntry>),
     /// Developer tools: the children of node `parent` (-1: the document).
     DevDom { parent: i64, children: Vec<crate::devtools::DomLine> },
+    /// What the new document does and may do is kept here.
+    Report(Arc<Report>),
+    /// The report has news, or a question for the user.
+    Tell(Tell),
+    /// The page may read the clipboard: answered with `Cmd::Clipboard`.
+    ReadClipboard,
+    /// A message for the user, from the page (Notification).
+    Notify { title: String, body: String },
 }
 
 pub type UpdateSink = Arc<dyn Fn(u64, Update) + Send + Sync>;
@@ -545,6 +558,8 @@ enum Task {
     Message { from: frames::WinId, origin: String, msg: frames::Msg },
     PortMessage { port: u64, msg: frames::Msg },
     WorkerError { window: frames::WinId, error: String },
+    Permit { id: u32, yes: bool },
+    Clipboard(String),
 }
 
 struct Doc {
@@ -746,9 +761,42 @@ impl Doc {
 struct Guard {
     deadline: Cell<Instant>,
     timed_out: Cell<bool>,
+    /// Up to when the scripts' work is accounted for, and what of it the
+    /// page's report has not heard of.
+    since: Cell<Instant>,
+    worked: Cell<Duration>,
+}
+
+impl Guard {
+    /// Account for the work since the last time. Pages that overdo it get
+    /// a rest here.
+    fn work(&self, place: &Place, stop: &AtomicBool, all: bool) {
+        let now = Instant::now();
+        // Longer steps are natives: layout, or waiting for something.
+        let d = now.saturating_duration_since(self.since.replace(now));
+        let total = self.worked.get() + if d < Duration::from_millis(50) { d } else { Duration::ZERO };
+        self.worked.set(total);
+        let waited = WAITED.with(|w| w.take());
+        self.deadline.set(self.deadline.get() + waited);
+        if total < Duration::from_millis(10) && !(all && place.report.throttled()) {
+            return;
+        }
+        self.worked.set(Duration::ZERO);
+        let rest = place.report.worked(total, place.worker);
+        let end = Instant::now() + rest.min(Duration::from_secs(2));
+        while !stop.load(Ordering::Relaxed) && place.report.throttled() {
+            let Some(left) = end.checked_duration_since(Instant::now()) else { break };
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+        self.deadline.set(self.deadline.get() + rest);
+        self.since.set(Instant::now());
+    }
 }
 
 thread_local! {
+    /// Time a script spent waiting for the user's answer: does not count
+    /// against its time limit.
+    static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     /// The page's host object, where the prelude keeps the hooks the
     /// content thread calls (one sandbox per content thread).
     static HOOKS: std::cell::RefCell<Option<rquickjs::Persistent<Object<'static>>>> = const { std::cell::RefCell::new(None) };
@@ -913,6 +961,8 @@ struct Content {
     frame_focus: Option<NodeId>,
     /// The frame an open drop-down belongs to, and its node there.
     frame_popup: Option<(NodeId, i64)>,
+    /// The frame that waits for the clipboard.
+    frame_clipboard: Option<frames::WinId>,
     /// This tab's own command channel (WebSocket threads report here).
     inbox: Sender<Cmd>,
     tab: u64,
@@ -1008,6 +1058,7 @@ impl Content {
             frame_press: None,
             frame_focus: None,
             frame_popup: None,
+            frame_clipboard: None,
             inbox,
             tab,
             nav: 0,
@@ -1229,6 +1280,22 @@ impl Content {
         self.frozen.load(Ordering::SeqCst)
     }
 
+    /// A page in a tab starts with a clean slate; frames share its report.
+    fn new_report(&mut self) {
+        if self.place.parent.is_none() {
+            self.place.report.close();
+            let (sink, tab) = (self.sink.clone(), self.tab);
+            self.place.report = Report::new(Arc::new(move |t| sink(tab, Update::Tell(t))));
+        }
+        self.watch();
+    }
+
+    /// Have this thread's requests listed in the page's report.
+    fn watch(&self) {
+        let r = self.place.report.clone();
+        raccoon_net::watch(Some(Arc::new(move |u: &Url, what| r.saw(u, what))));
+    }
+
     fn run(&mut self, rx: Receiver<Cmd>) {
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
@@ -1337,6 +1404,17 @@ impl Content {
                     self.send(Update::Navigate { url, replace, new_tab: false, referrer, post });
                 }
             }
+            Cmd::Permit { nav, id, yes } => {
+                if nav == self.nav {
+                    self.tasks.push_back(Task::Permit { id, yes });
+                }
+            }
+            Cmd::Clipboard(t) => match self.frame_clipboard.take() {
+                Some(w) => {
+                    frames::send(w, Cmd::Clipboard(t));
+                }
+                None => self.tasks.push_back(Task::Clipboard(t)),
+            },
             Cmd::Work { url, module, code, referrer } => self.work(url, module, code, referrer),
             Cmd::WorkerEnd { window, error } => match error {
                 Some(error) => self.tasks.push_back(Task::WorkerError { window, error }),
@@ -1358,6 +1436,7 @@ impl Content {
                 self.anchor = url.fragment().map(str::to_owned);
                 self.referrer = referrer.clone();
                 self.send(Update::Loading(true));
+                self.new_report();
                 self.loader.navigate(NavId { tab: self.tab, nav }, url, referrer.as_ref(), post, self.settings.javascript && self.place.sandbox.scripts);
             }
             Cmd::LoadHtml { nav, url, html } => {
@@ -1366,6 +1445,7 @@ impl Content {
                 self.loading = true;
                 self.anchor = None;
                 self.referrer = None;
+                self.new_report();
                 let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), ..Default::default() };
                 self.commit(url, Ok(resp));
             }
@@ -1475,6 +1555,7 @@ impl Content {
             }
             Cmd::MouseDown { x, y, button, mods } => {
                 if let Some(d) = &self.doc {
+                    self.place.report.touched();
                     d.borrow_mut().last_input = Some(Instant::now());
                     d.borrow_mut().keyboard_input = false;
                 }
@@ -1500,6 +1581,7 @@ impl Content {
             }
             Cmd::Key { key, code, mods, text } => {
                 if let Some(d) = &self.doc {
+                    self.place.report.touched();
                     d.borrow_mut().last_input = Some(Instant::now());
                     d.borrow_mut().keyboard_input = true;
                 }
@@ -1845,6 +1927,11 @@ impl Content {
         self.frame_focus = None;
         self.frame_popup = None;
         frames::set_url(self.place.window, &final_url);
+        if self.place.parent.is_none() {
+            self.place.report.set_url(&final_url);
+            self.send(Update::Report(self.place.report.clone()));
+        }
+        self.watch();
         raccoon_net::set_embedding(frames::ancestors(self.place.window));
 
         let mut page = Page::new(final_url.clone(), &html);
@@ -1894,7 +1981,7 @@ impl Content {
             detached_images: HashMap::new(),
             blobs: Default::default(),
             media: self.media_host(),
-            frames: FrameHost::new(self.settings.clone(), self.place.clone(), self.frozen.clone(), html.contains("<iframe") || html.contains("<IFRAME")),
+            frames: FrameHost::new(self.settings.clone(), self.place.clone(), self.frozen.clone(), html.contains("<iframe") || html.contains("<IFRAME"), self.shutdown.clone()),
             last_input: None,
         };
         let doc = Rc::new(RefCell::new(doc));
@@ -1968,7 +2055,7 @@ impl Content {
         rt.set_max_stack_size(8 * 1024 * 1024);
         let imports: ImportMap = Rc::new(RefCell::new(Vec::new()));
         rt.set_loader(UrlResolver { imports: imports.clone() }, UrlLoader { referrer: url.clone() });
-        let guard = Rc::new(Guard { deadline: Cell::new(Instant::now() + Duration::from_secs(3600)), timed_out: Cell::new(false) });
+        let guard = Rc::new(Guard { deadline: Cell::new(Instant::now() + Duration::from_secs(3600)), timed_out: Cell::new(false), since: Cell::new(Instant::now()), worked: Cell::default() });
         {
             // A rejection without a handler is only reported if no handler
             // was attached by the time the task finished (flush_dev), as
@@ -2006,7 +2093,9 @@ impl Content {
             let g = guard.clone();
             let frozen = self.frozen.clone();
             let shutdown = self.shutdown.clone();
+            let place = self.place.clone();
             rt.set_interrupt_handler(Some(Box::new(move || {
+                g.work(&place, &shutdown, false);
                 if shutdown.load(Ordering::Relaxed) {
                     return true;
                 }
@@ -2595,6 +2684,8 @@ impl Content {
                         f.call::<_, ()>((from as f64, origin, json, buffers, ports))
                     });
                 }
+                Task::Permit { id, yes } => self.call_js(move |ctx| hook(&ctx, "hookPermit")?.call::<_, ()>((id, yes))),
+                Task::Clipboard(t) => self.call_js(move |ctx| hook(&ctx, "hookClipboard")?.call::<_, ()>((t,))),
                 Task::WorkerError { window, error } => {
                     self.call_js(move |ctx| {
                         let f: Function = hook(&ctx, "hookWorkerError")?;
@@ -2700,7 +2791,9 @@ impl Content {
         F: for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<()>,
     {
         let Some(js) = self.js.as_mut() else { return };
-        let limit = Duration::from_secs(self.settings.js_time_limit_s.max(1) as u64);
+        // Workers are there for long work; the processor guard watches them.
+        let limit = Duration::from_secs(if self.place.worker { 24 * 3600 } else { self.settings.js_time_limit_s.max(1) as u64 });
+        js.guard.since.set(Instant::now());
         js.guard.deadline.set(Instant::now() + limit);
         js.guard.timed_out.set(false);
         let mut errors: Vec<String> = Vec::new();
@@ -2723,6 +2816,7 @@ impl Content {
                 }
             }
         });
+        js.guard.work(&self.place, &self.shutdown, true);
         let timed_out = js.guard.timed_out.get();
         js.guard.deadline.set(Instant::now() + Duration::from_secs(3600));
         let oom = errors.iter().any(|e| e.contains("out of memory"));
@@ -5109,6 +5203,9 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         d.page.set_fullscreen(n);
         if was != n.is_some() {
             d.out.push(Update::Fullscreen(n.is_some()));
+            if n.is_some() {
+                d.used(Feature::Fullscreen);
+            }
         }
         true
     });
@@ -5296,8 +5393,9 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         let ms = d.started.elapsed().as_secs_f64() * 1000.0;
         (ms / res).floor() * res
     });
-    def!("cookie", |d| -> String { if d.opaque() { String::new() } else { raccoon_net::script_cookies(&d.page.url) } });
+    def!("cookie", |d| -> String { d.used(Feature::Cookies); if d.opaque() { String::new() } else { raccoon_net::script_cookies(&d.page.url) } });
     def!("setCookie", |d, c: String| -> () {
+        d.used(Feature::Cookies);
         if !d.opaque() {
             raccoon_net::set_script_cookie(&d.page.url, &c)
         }
@@ -5631,6 +5729,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
 
     // --- network ---------------------------------------------------------
     def!("wsOpen", |d, url: String, protocols: Vec<String>| -> i64 {
+        d.used(Feature::Sockets);
         let Ok(u) = d.page.base.join(&url) else { return -1 };
         if !matches!(u.scheme(), "ws" | "wss") || d.sockets.len() >= 64 {
             return -1;

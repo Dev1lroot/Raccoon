@@ -50,6 +50,8 @@ struct Job {
     url: Url,
     referrer: Option<Url>,
     kind: Kind,
+    /// Keeps the page's list of servers.
+    watch: raccoon_net::Watcher,
 }
 
 pub type Sink = Arc<dyn Fn(LoadEvent) + Send + Sync>;
@@ -78,7 +80,7 @@ impl Loader {
 
     fn send(&self, id: NavId, url: Url, referrer: Option<&Url>, kind: Kind) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { id, url, referrer: referrer.cloned(), kind });
+            let _ = tx.send(Job { id, url, referrer: referrer.cloned(), kind, watch: raccoon_net::watcher() });
         }
     }
 
@@ -145,7 +147,8 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                 Err(_) => return,
             }
         };
-        let Job { id, url, referrer, kind } = job;
+        let Job { id, url, referrer, kind, watch } = job;
+        raccoon_net::watch(watch);
         let r = referrer.as_ref();
         // Results for a frame go straight to its thread.
         let framed = frames::is_frame(id.tab);

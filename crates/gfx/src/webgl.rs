@@ -377,6 +377,7 @@ impl WebGl {
         if !ext.is_null() {
             s.extensions = unsafe { CStr::from_ptr(ext) }.to_string_lossy().split_whitespace().map(str::to_owned).collect();
         }
+        s.find_reset_status();
         s.max_attribs = s.int(0x8869).clamp(8, 32) as usize;
         s.main_array = s.gen(s.f.GenVertexArrays);
         gl!(s.BindVertexArray(s.main_array));
@@ -601,6 +602,22 @@ impl WebGl {
         if changed {
             self.rebind();
         }
+    }
+
+    /// Which function tells of a lost context. Having an address for a name
+    /// does not mean that the driver has the function: Android's loader
+    /// hands out stubs that return garbage.
+    fn find_reset_status(&mut self) {
+        let has = |n: &str| self.extensions.iter().any(|e| e == n);
+        let name = match () {
+            _ if !self.ctx.robust => None,
+            _ if has("GL_KHR_robustness") => Some("glGetGraphicsResetStatusKHR"),
+            _ if has("GL_EXT_robustness") => Some("glGetGraphicsResetStatusEXT"),
+            _ => None,
+        };
+        let p = name.map_or(std::ptr::null(), |n| self.ctx.proc(n));
+        // SAFETY: the signature is the extensions'; null becomes None.
+        self.f.GetGraphicsResetStatus = unsafe { std::mem::transmute::<*const c_void, Option<unsafe extern "system" fn() -> u32>>(p) };
     }
 
     fn check_lost(&mut self) {

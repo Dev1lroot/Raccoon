@@ -9,7 +9,7 @@
     <application android:label="Raccoon" android:hasCode="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" android:extractNativeLibs="true">
         <activity android:name="android.app.NativeActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode">
+            android:configChanges="mcc|mnc|locale|layoutDirection|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|density|fontScale|uiMode|colorMode">
             <meta-data android:name="android.app.lib_name" android:value="raccoon_app"/>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

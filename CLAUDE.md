@@ -18,6 +18,10 @@
 - QuickJS bindings for cross targets are bundled in
   `vendor/rquickjs-sys/src/bindings/` (see `vendor/rquickjs-sys/RACCOON.md`).
 - Plain dev build: `cargo build --release -p raccoon` -> `target/release/raccoon`.
+- `target/` grows without limit (cargo keeps every old artifact; it once reached
+  22 GB). `scripts/clean.sh` trims it, `scripts/clean.sh --all` empties it.
+  `build-packages.sh` deletes a cross target's output after packaging unless
+  `KEEP_TARGETS=1`. Prefer `--release`: debug builds are another 4 GB.
 - Never put build output in `/tmp` or the session scratchpad: `/tmp` is a tmpfs,
   so it uses up RAM and swap (old Rust builds there once took over 10 GB).
   This covers `CARGO_TARGET_DIR`, `--target-dir`, and git worktrees or source

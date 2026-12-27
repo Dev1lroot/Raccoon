@@ -16,6 +16,10 @@
 # ~/Android/Sdk), ImageMagick for the icon. zig and cargo-zigbuild (for the
 # Linux and Windows ARM / Linux x86 cross builds) are installed into
 # builds/.tools on first use. Builds/ is not tracked by git.
+#
+# The compiled dependencies of each target take 1-2 GB in target/ and are
+# deleted once it is packaged. KEEP_TARGETS=1 keeps them, which makes the
+# next build of the same package faster.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -200,17 +204,25 @@ build_android() { # arch-dir rust-target abi
   BUILT+=("$dest/$name.apk")
 }
 
+clean_target() { # rust-target staging-dir...
+  [ -n "${KEEP_TARGETS:-}" ] && return
+  rm -rf "target/${1:?}"
+  shift
+  local d
+  for d in "$@"; do rm -rf "$WORK/${d:?}"; done
+}
+
 for j in "${JOBS[@]}"; do
   case "$j" in
-    linux/x86_64)   build_linux x86_64 x86_64-unknown-linux-gnu amd64 x86_64 ;;
-    linux/x86)      build_linux x86 i686-unknown-linux-gnu i386 i686 ;;
-    linux/arm)      build_linux ARM aarch64-unknown-linux-gnu arm64 aarch64 ;;
-    windows/x86_64) build_windows x86_64 x86_64-pc-windows-gnu ;;
-    windows/x86)    build_windows x86 i686-pc-windows-gnu ;;
-    windows/arm)    build_windows ARM aarch64-pc-windows-gnullvm ;;
-    android/x86_64) build_android x86_64 x86_64-linux-android x86_64 ;;
-    android/x86)    build_android x86 i686-linux-android x86 ;;
-    android/arm)    build_android ARM aarch64-linux-android arm64-v8a ;;
+    linux/x86_64)   build_linux x86_64 x86_64-unknown-linux-gnu amd64 x86_64; clean_target x86_64-unknown-linux-gnu deb-x86_64 AppDir-x86_64 ;;
+    linux/x86)      build_linux x86 i686-unknown-linux-gnu i386 i686; clean_target i686-unknown-linux-gnu deb-x86 AppDir-x86 ;;
+    linux/arm)      build_linux ARM aarch64-unknown-linux-gnu arm64 aarch64; clean_target aarch64-unknown-linux-gnu deb-ARM AppDir-ARM ;;
+    windows/x86_64) build_windows x86_64 x86_64-pc-windows-gnu; clean_target x86_64-pc-windows-gnu ;;
+    windows/x86)    build_windows x86 i686-pc-windows-gnu; clean_target i686-pc-windows-gnu ;;
+    windows/arm)    build_windows ARM aarch64-pc-windows-gnullvm; clean_target aarch64-pc-windows-gnullvm ;;
+    android/x86_64) build_android x86_64 x86_64-linux-android x86_64; clean_target x86_64-linux-android apk-x86_64 ;;
+    android/x86)    build_android x86 i686-linux-android x86; clean_target i686-linux-android apk-x86 ;;
+    android/arm)    build_android ARM aarch64-linux-android arm64-v8a; clean_target aarch64-linux-android apk-ARM ;;
   esac
 done
 

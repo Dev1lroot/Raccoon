@@ -3440,9 +3440,10 @@ impl ApplicationHandler<UserEvent> for Browser {
                     MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.page_scale(),
                 };
                 if self.modifiers.control_key() && self.hit(self.mouse.0, self.mouse.1) == Hit::Content {
-                    if dy != 0.0 {
-                        self.zoom_by(if dy < 0.0 { 1 } else { -1 });
-                    }
+                    self.zoom_wheel(match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / (60.0 * self.scale),
+                    });
                     return;
                 }
                 if self.hit(self.mouse.0, self.mouse.1) == Hit::DevTools {

@@ -67,6 +67,8 @@ pub(super) struct Tools {
     /// Whether the page shown is bookmarked: (address, answer).
     starred: std::cell::RefCell<Option<(String, bool)>>,
     choosing: bool,
+    /// Notches turned with Ctrl held, not yet a step.
+    wheel: f32,
     /// The downloads changed while their page was loading.
     pub(super) stale: bool,
 }
@@ -125,6 +127,19 @@ impl Browser {
             self.zoom_site(i);
         }
         self.request_redraw();
+    }
+
+    /// Ctrl+wheel: one step for each notch. Touchpads send many small parts.
+    pub(super) fn zoom_wheel(&mut self, notches: f32) {
+        if self.tools.wheel * notches < 0.0 {
+            self.tools.wheel = 0.0;
+        }
+        self.tools.wheel += notches;
+        // (a little less than one, for sums that do not quite reach it)
+        if self.tools.wheel.abs() >= 0.99 {
+            self.zoom_by(if self.tools.wheel > 0.0 { 1 } else { -1 });
+            self.tools.wheel = 0.0;
+        }
     }
 
     /// Give tab `i` the zoom of the site it shows.

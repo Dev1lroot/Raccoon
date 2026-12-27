@@ -14,9 +14,12 @@ crate-type = ["rlib", "cdylib"]
 [[bin]]
 name = "raccoon"
 path = "src/main.rs"
+required-features = ["browser"]
 
 [features]
-default = ["vulkan", "gl", "webgpu"]
+default = ["browser", "vulkan", "gl", "webgpu"]
+# The browser's own window; without it only pages (embed.rs, headless.rs).
+browser = ["dep:winit", "dep:arboard"]
 vulkan = ["raccoon-gfx/vulkan"]
 gl = ["raccoon-gfx/gl"]
 webgpu = ["raccoon-gfx/webgpu"]
@@ -25,7 +28,7 @@ webgpu = ["raccoon-gfx/webgpu"]
 raccoon-engine = { path = "../crates/engine" }
 raccoon-net = { path = "../crates/net" }
 raccoon-gfx = { path = "../crates/gfx", default-features = false }
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 rquickjs = { version = "0.15", features = ["loader", "classes", "properties"] }
 getrandom = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -41,10 +44,10 @@ libloading = "0.8"
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", optional = true, default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-native-activity"] }
+winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "android-native-activity"] }
 
 # Android packaging (cargo-apk / xbuild read this).
 [package.metadata.android]

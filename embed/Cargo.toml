@@ -1,0 +1,14 @@
+[package]
+name = "raccoon-embed"
+description = "Raccoon as a layer inside another program: a page drawn into a picture (C interface: include/raccoon.h)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "raccoon_embed"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+raccoon = { path = "../app", default-features = false }
+raccoon-net = { path = "../crates/net" }

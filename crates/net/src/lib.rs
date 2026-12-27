@@ -14,6 +14,7 @@ pub use isolation::{embedding, is_loopback, set_embedding, third_party, Credenti
 use isolation::{Context, Gate};
 pub use url::Url;
 
+pub mod app_files;
 mod isolation;
 pub mod privacy;
 pub mod tls;
@@ -265,7 +266,11 @@ fn file_url(url: &Url) -> Result<Response, String> {
     }
     let body = std::fs::read(&path).map_err(|e| e.to_string())?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let ct = match ext.as_str() {
+    Ok(Response { url: url.clone(), status: 200, content_type: type_of_extension(&ext).into(), body, ..Response::default() })
+}
+
+fn type_of_extension(ext: &str) -> &'static str {
+    match ext {
         "html" | "htm" | "xhtml" => "text/html",
         "pug" | "jade" => "text/x-pug",
         "css" => "text/css",
@@ -278,8 +283,7 @@ fn file_url(url: &Url) -> Result<Response, String> {
         "ico" => "image/x-icon",
         "txt" | "md" | "rs" | "toml" | "c" | "h" | "cpp" | "py" | "json" | "log" | "sh" => "text/plain",
         _ => "application/octet-stream",
-    };
-    Ok(Response { url: url.clone(), status: 200, content_type: ct.into(), body, ..Response::default() })
+    }
 }
 
 /// What a request is for; sets the Accept and Sec-Fetch-* headers like a
@@ -389,6 +393,9 @@ fn is_forbidden_header(name: &str) -> bool {
 /// Perform a request, following redirects and keeping cookies.
 pub fn request(r: &Request) -> Result<Response, String> {
     let url = &r.url;
+    if let Some(answer) = app_files::request(r) {
+        return answer;
+    }
     match url.scheme() {
         "about" => {
             let html = about_page(url.path()).ok_or_else(|| format!("unknown page about:{}", url.path()))?;

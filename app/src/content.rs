@@ -242,6 +242,8 @@ pub enum Cmd {
     Clipboard(String),
     /// This thread is a Worker: run its script (`code`: already at hand).
     Work { url: Url, module: bool, code: Option<String>, referrer: Url },
+    /// A message from the program that embeds the page (embed.rs), for its bridge.
+    Embed(String),
     /// A worker of this page failed (`error`) or closed itself.
     WorkerEnd { window: frames::WinId, error: Option<String> },
 }
@@ -336,6 +338,8 @@ pub enum Update {
     Tell(Tell),
     /// The page may read the clipboard: answered with `Cmd::Clipboard`.
     ReadClipboard,
+    /// A message for the program that embeds the page (embed.rs).
+    Embed(String),
     /// A message for the user, from the page (Notification).
     Notify { title: String, body: String },
 }
@@ -563,6 +567,7 @@ enum Task {
     WorkerError { window: frames::WinId, error: String },
     Permit { id: u32, yes: bool },
     Clipboard(String),
+    Embed(String),
 }
 
 struct Doc {
@@ -859,6 +864,14 @@ fn webgl_enabled() -> bool {
 fn js_log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RACCOON_JS_LOG").is_some())
+}
+
+/// What the pages of an origin keep in localStorage (a program that embeds Raccoon saves it with its own files).
+pub fn stored(origin: &str) -> HashMap<String, String> {
+    local_storage().lock().unwrap_or_else(|e| e.into_inner()).get(origin).cloned().unwrap_or_default()
+}
+pub fn set_stored(origin: &str, items: HashMap<String, String>) {
+    local_storage().lock().unwrap_or_else(|e| e.into_inner()).insert(origin.to_owned(), items);
 }
 
 fn local_storage() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
@@ -1663,6 +1676,7 @@ impl Content {
                 }
             }
             Cmd::DevEval(code) => self.dev_eval(code),
+            Cmd::Embed(text) => self.tasks.push_back(Task::Embed(text)),
             Cmd::DevDom(parent) => {
                 let children = match &self.doc {
                     Some(doc) => {
@@ -2148,6 +2162,20 @@ impl Content {
             if let Some(code) = std::env::var_os("RACCOON_DEBUG_PRE").and_then(|p| std::fs::read_to_string(p).ok()) {
                 if let Err(e) = ctx.eval::<(), _>(code) {
                     eprintln!("raccoon[js tab {}]: debug pre: {}", self.tab, describe_error(&ctx, e));
+                }
+            }
+            // A page of the program that embeds Raccoon: its bridge, before any script of the page.
+            if let Some(bridge) = crate::embed::bridge_for(&doc.borrow().page.url).filter(|_| self.place.parent.is_none()) {
+                let run = || -> rquickjs::Result<()> {
+                    let host = HOOKS.with(|h| h.borrow().clone()).ok_or(rquickjs::Error::Unknown)?.restore(&ctx)?;
+                    let dd = doc.clone();
+                    let post = Function::new(ctx.clone(), move |text: String| dd.borrow_mut().out.push(Update::Embed(text)))?;
+                    let make: Function = ctx.eval(bridge.as_bytes())?;
+                    let receive: Function = make.call((post,))?;
+                    host.set("hookEmbed", receive)
+                };
+                if let Err(e) = run() {
+                    return Err(format!("the program's bridge: {}", describe_error(&ctx, e)));
                 }
             }
             // <script type=importmap>: parse with the engine's own JSON parser.
@@ -2642,6 +2670,15 @@ impl Content {
                     if allowed && !selected {
                         self.default_click(x, y, button, mods);
                     }
+                }
+                Task::Embed(text) => {
+                    self.call_js(move |ctx| {
+                        // (a page that is not the program's own has no bridge)
+                        if let Ok(f) = hook(&ctx, "hookEmbed") {
+                            f.call::<_, ()>((text,))?;
+                        }
+                        Ok(())
+                    });
                 }
                 Task::Key { key, code, mods, text } => {
                     let allowed = Rc::new(Cell::new(true));

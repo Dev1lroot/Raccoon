@@ -2355,6 +2355,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "raccoon-embed"
+version = "0.1.0"
+dependencies = [
+ "raccoon",
+ "raccoon-net",
+]
+
+[[package]]
 name = "raccoon-engine"
 version = "0.1.0"
 dependencies = [

@@ -569,6 +569,22 @@ pub fn in_ranges(r: &[(u32, u32)], c: char) -> bool {
 }
 
 /// Scanned font files, shared by all contexts (scanning is slow).
+/// The path of the built-in font, which no file has.
+const BUILT_IN: &str = "raccoon:built-in.ttf";
+static BUILT_IN_FONT: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+
+/// A font inside the program, for a system without any usable one.
+pub fn set_built_in(font: &'static [u8]) {
+    let _ = BUILT_IN_FONT.set(font);
+}
+
+fn read_font(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    match BUILT_IN_FONT.get() {
+        Some(font) if path.as_os_str() == BUILT_IN => Ok(font.to_vec()),
+        _ => std::fs::read(path),
+    }
+}
+
 fn font_files() -> Arc<Vec<FontFile>> {
     static FILES: std::sync::OnceLock<Arc<Vec<FontFile>>> = std::sync::OnceLock::new();
     FILES
@@ -857,7 +873,7 @@ impl FontContext {
             match reg.by_key.get(&(path.clone(), synthetic)) {
                 Some(&id) => id,
                 None => {
-                    let mapped = std::fs::read(path).ok()?;
+                    let mapped = read_font(path).ok()?;
                     let color = rustybuzz::ttf_parser::Face::parse(&mapped, 0).is_ok_and(|f| f.tables().cbdt.is_some() || f.tables().sbix.is_some());
                     let glyphs = if color {
                         Glyphs::Raw { data: Arc::new(mapped), vars: Vec::new(), color: true }
@@ -981,6 +997,9 @@ impl FontContext {
             if let Some(id) = self.load(&p, FaceStyle::new(false, false)) {
                 return id;
             }
+        }
+        if let Some(id) = self.load(&PathBuf::from(BUILT_IN), style.basic()) {
+            return id;
         }
         panic!("raccoon: no usable fonts found; set RACCOON_FONT_DIR");
     }
@@ -1141,7 +1160,7 @@ impl FontContext {
         }
         let path = self.face(face).path.clone();
         let web = registry().lock().unwrap_or_else(|e| e.into_inner()).web_data.get(&path).cloned();
-        let b = web.or_else(|| std::fs::read(&path).ok().map(Arc::new));
+        let b = web.or_else(|| read_font(&path).ok().map(Arc::new));
         self.blobs.insert(face, b.clone());
         b
     }

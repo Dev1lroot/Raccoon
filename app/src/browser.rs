@@ -1257,7 +1257,7 @@ impl Browser {
         let (_, vh) = self.viewport_css();
         let tab = &mut self.tabs[i];
         match update {
-            Update::Report(_) | Update::Tell(_) | Update::Notify { .. } | Update::ReadClipboard => {}
+            Update::Report(_) | Update::Tell(_) | Update::Notify { .. } | Update::ReadClipboard | Update::Embed(_) => {}
             Update::Committed { nav, url, ok } => {
                 if nav != tab.nav {
                     return;

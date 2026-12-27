@@ -721,7 +721,8 @@ impl Doc {
             self.page.rescan_stylesheets();
             for u in self.page.take_stylesheet_requests() {
                 self.pending_sheets += 1;
-                self.loader.stylesheet(self.nav_id(), u, Some(&self.page.url));
+                let listed = self.sheet_integrity(&u);
+                self.loader.stylesheet(self.nav_id(), u, Some(&self.page.url), listed);
             }
         }
         if self.page.needs_layout() || self.page.root_box().is_none() {
@@ -1828,7 +1829,8 @@ impl Content {
                 d.pending_sheets = d.pending_sheets.saturating_sub(1);
                 for u in d.page.take_stylesheet_requests() {
                     d.pending_sheets += 1;
-                    self.loader.stylesheet(nav, u, Some(&d.page.url));
+                    let listed = d.sheet_integrity(&u);
+                    self.loader.stylesheet(nav, u, Some(&d.page.url), listed);
                 }
                 if d.pending_sheets == 0 {
                     self.styles_ready = true;
@@ -2073,7 +2075,8 @@ impl Content {
             let nav = d.nav_id();
             for u in d.page.take_stylesheet_requests() {
                 d.pending_sheets += 1;
-                self.loader.stylesheet(nav, u, Some(&final_url));
+                let listed = d.sheet_integrity(&u);
+                self.loader.stylesheet(nav, u, Some(&final_url), listed);
             }
             self.styles_ready = d.pending_sheets == 0;
             if let Some((delay, url)) = d.page.meta_refresh() {
@@ -2088,7 +2091,7 @@ impl Content {
                     d.started_scripts.insert(s.node);
                     if let Some(src) = &s.src {
                         d.pending_scripts += 1;
-                        self.loader.script(nav, src.clone(), Some(&final_url), s.module);
+                        self.loader.script(nav, src.clone(), Some(&final_url), s.module, d.attribute(s.node, "integrity"));
                     }
                     let job = ScriptJob {
                         node: s.node,
@@ -5381,15 +5384,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         let _ = getrandom::getrandom(&mut b);
         b
     });
-    def!("digest", |_d, alg: String, data: Vec<u8>| -> NullOr<Vec<u8>> {
-        use sha2::Digest;
-        NullOr(match alg.as_str() {
-            "SHA-256" => Some(sha2::Sha256::digest(&data).to_vec()),
-            "SHA-384" => Some(sha2::Sha384::digest(&data).to_vec()),
-            "SHA-512" => Some(sha2::Sha512::digest(&data).to_vec()),
-            _ => None,
-        })
-    });
+    crate::crypto::install(ctx, &h)?;
     def!("timeZone", |_d| -> String { time_zone() });
 
     // --- media (js/media.js) ------------------------------------------
@@ -6085,7 +6080,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
                             d.pending_scripts += 1;
                             let nav = d.nav_id();
                             let referrer = d.page.url.clone();
-                            d.loader.script(nav, src.clone(), Some(&referrer), s.module);
+                            d.loader.script(nav, src.clone(), Some(&referrer), s.module, d.attribute(s.node, "integrity"));
                             d.inserted.push(ScriptJob { node: n, src: Some(src), text: None, module: s.module, failed: false });
                             None
                         }

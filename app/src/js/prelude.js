@@ -4129,7 +4129,7 @@
     else if (v instanceof RegExp) out = new RegExp(v.source, v.flags);
     else if (v instanceof ArrayBuffer) out = v.slice(0);
     else if (ArrayBuffer.isView(v)) out = new v.constructor(v);
-    else if (v instanceof Blob) out = v;
+    else if (v instanceof Blob || v instanceof CryptoKey) out = v;
     else if (v instanceof Map) { out = new Map(); seen.set(v, out); for (const [k, x] of v) out.set(structuredClone(k, seen), structuredClone(x, seen)); return out; }
     else if (v instanceof Set) { out = new Set(); seen.set(v, out); for (const x of v) out.add(structuredClone(x, seen)); return out; }
     else if (v instanceof Error) { out = new v.constructor(v.message); out.name = v.name; }
@@ -4510,6 +4510,29 @@
       },
     });
   }
+  // crypto.subtle; the work is done by js/crypto.js, loaded on first use.
+  const KEYS = new WeakMap();
+  class CryptoKey {
+    constructor() { illegal(); }
+    get type() { return KEYS.get(this).type; }
+    get extractable() { return KEYS.get(this).extractable; }
+    get algorithm() { return KEYS.get(this).algorithm; }
+    get usages() { return KEYS.get(this).usages; }
+  }
+  class SubtleCrypto { constructor() { illegal(); } }
+  let SUBTLE = null;
+  const loadSubtle = () => SUBTLE || (SUBTLE = new Function("H", "P", H.cryptoScript())(H, {
+    DOMException, KEYS, toBytes, atob: G.atob, btoa: G.btoa,
+    newKey: k => { const o = Object.create(CryptoKey.prototype); KEYS.set(o, k); return o; },
+  }));
+  for (const [n, len] of Object.entries({ encrypt: 3, decrypt: 3, sign: 3, verify: 4, digest: 2, generateKey: 3, deriveKey: 5, deriveBits: 2, importKey: 5, exportKey: 2, wrapKey: 4, unwrapKey: 7 })) {
+    const f = { [n](...a) {
+      if (a.length < len) return Promise.reject(new TypeError("SubtleCrypto." + n + ": At least " + len + " arguments required, but only " + a.length + " passed"));
+      try { return Promise.resolve(loadSubtle()[n](...a)); } catch (e) { return Promise.reject(e); }
+    } }[n];
+    Object.defineProperty(f, "length", { value: len, configurable: true });
+    Object.defineProperty(SubtleCrypto.prototype, n, { value: f, writable: true, enumerable: true, configurable: true });
+  }
   const crypto = {
     getRandomValues(a) {
       if (!ArrayBuffer.isView(a) || a instanceof Float32Array || a instanceof Float64Array) throw new DOMException("not an integer array", "TypeMismatchError");
@@ -4517,16 +4540,7 @@
       const b = H.randomBytes(a.byteLength); new Uint8Array(a.buffer, a.byteOffset, a.byteLength).set(b); return a;
     },
     randomUUID() { const h = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")); h[6] = "4" + h[6][1]; h[8] = ((parseInt(h[8], 16) & 0x3f) | 0x80).toString(16); return h.slice(0, 4).join("") + "-" + h.slice(4, 6).join("") + "-" + h.slice(6, 8).join("") + "-" + h.slice(8, 10).join("") + "-" + h.slice(10).join(""); },
-    subtle: {
-      digest(alg, data) {
-        const name = String(typeof alg === "object" && alg ? alg.name : alg).toUpperCase().replace(/^SHA(\d)/, "SHA-$1");
-        try {
-          const out = H.digest(name, Array.from(toBytes(data)));
-          if (!out) return Promise.reject(new DOMException("Unsupported algorithm " + name, "NotSupportedError"));
-          return Promise.resolve(new Uint8Array(out).buffer);
-        } catch (e) { return Promise.reject(e); }
-      },
-    },
+    subtle: Object.create(SubtleCrypto.prototype),
   };
   // How the console shows a value (Firefox-like, kept short).
   const devFmt = (v, depth, quote) => {
@@ -5543,7 +5557,7 @@
     HTMLOListElement, HTMLLIElement, HTMLTableElement, HTMLTableSectionElement, HTMLTableRowElement, HTMLTableCellElement, HTMLHeadingElement, HTMLPreElement,
     HTMLBRElement, HTMLHRElement, HTMLUnknownElement, HTMLSlotElement, HTMLTimeElement, HTMLPictureElement, HTMLSourceElement, HTMLObjectElement, HTMLEmbedElement, HTMLTitleElement,
     Image, Option, Audio,
-    MutationObserver, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, PerformanceObserver, PerformanceObserverEntryList, ValidityState, FileList,
+    MutationObserver, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, PerformanceObserver, PerformanceObserverEntryList, ValidityState, FileList, CryptoKey, SubtleCrypto,
     setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame,
     requestIdleCallback, cancelIdleCallback, IdleDeadline, queueMicrotask,
     fetch, Headers, Request, Response, XMLHttpRequest, WebSocket, AbortController, AbortSignal, FormData, Blob, File,

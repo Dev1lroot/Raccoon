@@ -51,7 +51,7 @@ pub fn load_page(url: &Url, opts: &Options, fonts: &mut FontContext) -> Result<(
     let mut pending = 0usize;
     loop {
         for u in page.take_stylesheet_requests() {
-            loader.stylesheet(id, u, Some(&page.url));
+            loader.stylesheet(id, u, Some(&page.url), None);
             pending += 1;
         }
         if pending == 0 {

@@ -37,10 +37,11 @@ pub enum LoadEvent {
 enum Kind {
     /// A navigation, and whether scripts are on.
     Document(raccoon_net::Request, bool),
-    Stylesheet,
+    /// The hashes listed in `integrity`.
+    Stylesheet(Option<String>),
     Image,
-    /// Whether it is a module.
-    Script(bool),
+    /// Whether it is a module; `integrity`.
+    Script(bool, Option<String>),
     Font,
     Fetch(u32, raccoon_net::Request),
 }
@@ -101,14 +102,14 @@ impl Loader {
         };
         self.send(id, url, referrer, Kind::Document(req, scripts));
     }
-    pub fn stylesheet(&self, id: NavId, url: Url, referrer: Option<&Url>) {
-        self.send(id, url, referrer, Kind::Stylesheet);
+    pub fn stylesheet(&self, id: NavId, url: Url, referrer: Option<&Url>, integrity: Option<String>) {
+        self.send(id, url, referrer, Kind::Stylesheet(integrity));
     }
     pub fn image(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Image);
     }
-    pub fn script(&self, id: NavId, url: Url, referrer: Option<&Url>, module: bool) {
-        self.send(id, url, referrer, Kind::Script(module));
+    pub fn script(&self, id: NavId, url: Url, referrer: Option<&Url>, module: bool, integrity: Option<String>) {
+        self.send(id, url, referrer, Kind::Script(module, integrity));
     }
     pub fn font(&self, id: NavId, url: Url, referrer: Option<&Url>) {
         self.send(id, url, referrer, Kind::Font);
@@ -128,6 +129,17 @@ impl Drop for Loader {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+    }
+}
+
+/// Subresource integrity: a file with other contents is not used.
+fn intact(res: Result<Response, String>, listed: Option<String>) -> Result<Response, String> {
+    match (res, listed) {
+        (Ok(r), Some(l)) if !crate::crypto::integrity(&l, &r.body) => {
+            eprintln!("raccoon: {} was changed: it does not match the page's integrity hash", r.url);
+            Err("blocked: does not match the integrity hash".into())
+        }
+        (r, _) => r,
     }
 }
 
@@ -181,16 +193,17 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                 sink(LoadEvent::Document { id, requested: url, result });
                 sink(net);
             }
-            Kind::Stylesheet => {
-                let res = fetch_as(&url, Dest::Style, r);
+            Kind::Stylesheet(listed) => {
+                let res = intact(fetch_as(&url, Dest::Style, r), listed);
                 let net = record("GET", "stylesheet", &url, &res);
                 let text = text_of(&res);
                 drop(res);
                 sink(LoadEvent::Stylesheet { id, url, text });
                 sink(net);
             }
-            Kind::Script(module) => {
+            Kind::Script(module, listed) => {
                 let res = if module { raccoon_net::request(&module_request(url.clone(), referrer.clone())) } else { fetch_as(&url, Dest::Script, r) };
+                let res = intact(res, listed);
                 let net = record("GET", "script", &url, &res);
                 let text = text_of(&res);
                 drop(res);

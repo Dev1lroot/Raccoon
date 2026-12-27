@@ -54,8 +54,49 @@ document.getElementById("f").onchange = async e => {
 };
 </script>"##;
 
+const CRYPTO: &str = r##"<!DOCTYPE html><title>start</title>
+<script src="data:text/javascript,window.good=1" integrity="sha256-GOOD"></script>
+<script src="data:text/javascript,window.bad=1" integrity="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="></script>
+<link rel=stylesheet href="data:text/css,html{opacity:.5}" integrity="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=">
+<script>
+const out = [], ok = (n, c) => { if (!c) out.push(n); }, enc = t => new TextEncoder().encode(t), dec = b => new TextDecoder().decode(b), S = crypto.subtle;
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+const fails = (p, name) => p.then(() => false, e => e.name === name);
+(async () => {
+  ok("integrity match", window.good === 1); ok("integrity mismatch", window.bad === undefined);
+  ok("integrity css", getComputedStyle(document.documentElement).opacity === "1");
+  ok("sha1", hex(await S.digest("SHA-1", enc("abc"))) === "a9993e364706816aba3e25717850c26c9cd0d89d");
+  const k = await S.generateKey({ name: "AES-GCM", length: 256 }, true, ["decrypt", "encrypt"]), iv = crypto.getRandomValues(new Uint8Array(12));
+  ok("key", k instanceof CryptoKey && k.type === "secret" && k.algorithm.length === 256 && k.usages.join() === "encrypt,decrypt" && String(k) === "[object CryptoKey]");
+  const c = await S.encrypt({ name: "AES-GCM", iv }, k, enc("héllo")); ok("gcm size", c.byteLength === 22);
+  ok("gcm", dec(await S.decrypt({ name: "aes-gcm", iv }, k, c)) === "héllo");
+  const j = await S.exportKey("jwk", k), k2 = await S.importKey("jwk", j, "AES-GCM", false, ["decrypt"]);
+  ok("jwk", j.kty === "oct" && j.alg === "A256GCM" && dec(await S.decrypt({ name: "AES-GCM", iv }, k2, c)) === "héllo");
+  ok("not extractable", await fails(S.exportKey("raw", k2), "InvalidAccessError"));
+  ok("wrong usage", await fails(S.encrypt({ name: "AES-GCM", iv }, k2, enc("x")), "InvalidAccessError"));
+  new Uint8Array(c)[0] ^= 1; ok("tampered", await fails(S.decrypt({ name: "AES-GCM", iv }, k, c), "OperationError"));
+  const h = await S.importKey("raw", enc("Jefe"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]), text = enc("what do ya want for nothing?");
+  const mac = await S.sign("HMAC", h, text); ok("hmac", hex(mac).startsWith("5bdcc146bf60754e"));
+  ok("hmac verify", await S.verify("HMAC", h, mac, text) && !(await S.verify("HMAC", h, mac, enc("x"))));
+  const pw = await S.importKey("raw", enc("password"), "PBKDF2", false, ["deriveKey", "deriveBits"]);
+  ok("pbkdf2", hex(await S.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt: enc("salt"), iterations: 2 }, pw, 160)) === "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
+  const dk = await S.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: enc("salt"), iterations: 1000 }, pw, { name: "AES-CBC", length: 128 }, false, ["encrypt", "decrypt"]), iv16 = new Uint8Array(16);
+  ok("cbc", dec(await S.decrypt({ name: "AES-CBC", iv: iv16 }, dk, await S.encrypt({ name: "AES-CBC", iv: iv16 }, dk, enc("block")))) === "block");
+  for (const namedCurve of ["P-256", "P-384"]) {
+    const s = await S.generateKey({ name: "ECDSA", namedCurve }, true, ["sign", "verify"]), alg = { name: "ECDSA", hash: "SHA-256" }, sig = await S.sign(alg, s.privateKey, text);
+    const spki = await S.importKey("spki", await S.exportKey("spki", s.publicKey), { name: "ECDSA", namedCurve }, true, ["verify"]);
+    ok("ecdsa " + namedCurve, await S.verify(alg, spki, sig, text) && !(await S.verify(alg, spki, sig, enc("x"))));
+    const pk = await S.importKey("jwk", await S.exportKey("jwk", s.privateKey), { name: "ECDSA", namedCurve }, true, ["sign"]);
+    ok("ec jwk " + namedCurve, hex(await S.exportKey("pkcs8", pk)) === hex(await S.exportKey("pkcs8", s.privateKey)));
+    const e = { name: "ECDH", namedCurve }, a = await S.generateKey(e, false, ["deriveBits"]), b = await S.generateKey(e, false, ["deriveBits"]);
+    ok("ecdh " + namedCurve, hex(await S.deriveBits({ name: "ECDH", public: b.publicKey }, a.privateKey, 256)) === hex(await S.deriveBits({ name: "ECDH", public: a.publicKey }, b.privateKey, 256)));
+  }
+  ok("rsa refused", await fails(S.generateKey({ name: "RSA-OAEP" }, true, ["encrypt"]), "NotSupportedError"));
+})().catch(e => out.push("threw " + e)).then(() => document.title = out.length ? "failed: " + out.join("; ") : "ready");
+</script>"##;
+
 /// Serves the page; what is posted is kept in the list.
-fn serve(posted: Arc<Mutex<Vec<String>>>) -> u16 {
+fn serve(page: String, posted: Arc<Mutex<Vec<String>>>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -76,7 +117,7 @@ fn serve(posted: Arc<Mutex<Vec<String>>>) -> u16 {
                 posted.lock().unwrap().push(req);
                 "stored"
             } else {
-                PAGE
+                page.as_str()
             };
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
         }
@@ -92,7 +133,7 @@ enum Ev {
 #[test]
 fn forms_files_messages_and_dialogs() {
     let posted = Arc::new(Mutex::new(Vec::new()));
-    let port = serve(posted.clone());
+    let port = serve(PAGE.into(), posted.clone());
     let (tx, rx): (_, Receiver<Ev>) = channel();
     let tx2 = tx.clone();
     let loader = Arc::new(Loader::new(2, Arc::new(move |e| drop(tx.send(Ev::Load(e))))));
@@ -143,4 +184,32 @@ fn forms_files_messages_and_dialogs() {
     assert_eq!(last, r"files 1 a b.txt 6 héllo C:\fakepath\a b.txt stored");
     let p = posted.lock().unwrap();
     assert!(p[0].contains("name=\"up\"; filename=\"a b.txt\"\r\nContent-Type: text/plain\r\n\r\nhéllo\r\n"), "{}", p[0]);
+}
+
+#[test]
+fn crypto_and_integrity() {
+    let good = "29JvUI4NDyzIs6bLsbuZCIc7EpVLUZi2pkqykxl3R0A=";
+    let port = serve(CRYPTO.replace("GOOD", good), Default::default());
+    let (tx, rx): (_, Receiver<Ev>) = channel();
+    let tx2 = tx.clone();
+    let loader = Arc::new(Loader::new(2, Arc::new(move |e| drop(tx.send(Ev::Load(e))))));
+    let content = ContentHandle::spawn(1, loader.clone(), Settings::default(), Arc::new(move |_, u| drop(tx2.send(Ev::Up(u)))), true, false);
+    content.send(Cmd::Viewport { w: 800.0, h: 600.0 });
+    content.send(Cmd::Navigate { nav: 1, url: Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(), referrer: None, post: None });
+    let mut last = String::new();
+    let end = Instant::now() + Duration::from_secs(15);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(Ev::Load(e)) => content.send(Cmd::Load(e)),
+            Ok(Ev::Up(Update::Title(t))) => {
+                last = t;
+                if last != "start" {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(last, "ready");
 }

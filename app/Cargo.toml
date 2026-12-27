@@ -36,6 +36,16 @@ chacha20poly1305 = "0.10"
 argon2 = "0.5"
 hmac = "0.12"
 sha2 = "0.10"
+# crypto.subtle (RustCrypto, MIT/Apache-2.0).
+sha1 = "0.10"
+aes = "0.8"
+aes-gcm = "0.10"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+base64 = "0.22"
 flate2 = "1"
 zeroize = "1"
 url = "2"

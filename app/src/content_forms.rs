@@ -115,6 +115,20 @@ pub(super) fn download(d: &Doc, url: &Url, name: &str) -> bool {
 }
 
 impl Doc {
+    pub(super) fn attribute(&self, n: NodeId, name: &str) -> Option<String> {
+        self.page.doc.element(n)?.attr(name).map(str::to_owned)
+    }
+
+    /// The `integrity` of the <link> that asks for the style sheet `u`.
+    pub(super) fn sheet_integrity(&self, u: &Url) -> Option<String> {
+        let doc = &self.page.doc;
+        doc.descendants(NodeId::ROOT).into_iter().find_map(|n| {
+            let e = doc.element(n).filter(|e| e.name == "link")?;
+            let listed = e.attr("integrity").filter(|i| !i.trim().is_empty())?;
+            (self.page.base.join(e.attr("href")?.trim()).ok()? == *u).then(|| listed.to_owned())
+        })
+    }
+
     /// Let the user choose files for `n`, if it takes any.
     pub(super) fn pick_files(&mut self, n: NodeId) -> bool {
         let Some(e) = self.page.doc.element(n) else { return false };

@@ -96,6 +96,24 @@ without giving up logins. The `User-Agent`, client hint headers (`Sec-CH-UA*`),
 `user_agent = custom` and `user_agent_custom = …` in `settings.conf`. A page
 picks the change up when it is reloaded.
 
+## Browsing
+
+| Keys | |
+|---|---|
+| Ctrl+F, F3, Shift+F3 | Find in the page (the page itself, not its frames) |
+| Ctrl + / - / 0, Ctrl+wheel | Zoom, kept for each site until Raccoon closes |
+| Ctrl+D, Ctrl+Shift+O | Bookmark the page (or click the ribbon in the address field), show bookmarks |
+| Ctrl+J, Ctrl+H | Downloads (`about:downloads`), history |
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, open the closed one again |
+| Ctrl+Tab, Ctrl+1 … Ctrl+9 | Change tabs |
+
+Files a server sends as attachments, or of a kind Raccoon cannot show, go to
+your downloads folder, as do links with `download` and "Save link" / "Save
+image" in the context menu. A download never replaces a file. File fields use
+the desktop's chooser (`zenity` or `kdialog`; on Windows its own) and ask for
+a path when there is none; `RACCOON_FILE_CHOOSER=<program>` replaces it. File
+fields do not work on Android yet.
+
 ## Connection and permissions
 
 The shield at the left end of the address field shows how safe the connection
@@ -130,16 +148,19 @@ workers and offscreen canvases, video textures, timestamp queries.
 
 A profile is an encrypted container in `<config>/profiles/<name>/`. The
 password unwraps (Argon2id, 32 MiB) a random master key; data is never
-decrypted as a whole. History (`history.db`) and saved logins / form entries
-(`forms.db`) are separate SQLite files in which **every row** is sealed with
+decrypted as a whole. History (`history.db`), saved logins / form entries
+(`forms.db`), bookmarks (`bookmarks.db`) and what sites store (`sites.db`:
+cookies with an expiry date, `localStorage`, IndexedDB) are separate SQLite files in which **every row** is sealed with
 XChaCha20-Poly1305 and found through keyed HMAC tags, so the history page
 decrypts only the rows it shows, autofill decrypts only the current site's
 logins, and the files reveal no URLs, sites or usernames. Changing the
-password rewraps the key without rewriting data. `--private` (or "Continue
+password rewraps the key without rewriting data. A site's storage is read when
+it is first used; Settings can turn keeping it off, or delete it. `--private` (or "Continue
 without a profile") stores nothing.
 
 Typing into page text fields works with or without JavaScript; forms are
-submitted as real `POST`s, and logins are saved (and filled in again) only for
+checked (`required`, `type=email`, `pattern` …) and submitted as real `POST`s,
+with files as `multipart/form-data`, and logins are saved (and filled in again) only for
 the same origin. `about:history` lists and searches the history.
 
 ## Plugins
@@ -192,9 +213,8 @@ click does that on videos with the `controls` attribute (Raccoon draws no
 control bar of its own yet).
 
 **YouTube** finds MSE, picks VP9 + Opus within the render level's limits and
-plays. After about 40 s, though, its servers ask for an attestation token
-(YouTube's BotGuard "proof of origin") that Raccoon's script environment
-does not produce yet, and the player stops with "Something went wrong".
+plays videos to the end. Search, comments, playlists and fullscreen work. It
+needs about 800 MB of memory.
 
 ## Pug pages
 
@@ -340,7 +360,9 @@ animate.
 
 JavaScript runs in a per-page QuickJS sandbox with a DOM, events, timers,
 `fetch`/XHR (binary-safe), `Intl` (English), `TextEncoder`/`TextDecoder`,
-`Blob`/`FileReader`, `crypto.subtle.digest`, custom elements and observers.
+`Blob`/`FileReader`, `BroadcastChannel`, custom elements and observers.
+`crypto.subtle` has SHA, HMAC, AES-GCM/CBC/CTR, PBKDF2, HKDF, and ECDSA and ECDH
+on P-256 and P-384 (no RSA). `integrity` on scripts and style sheets is checked.
 
 Media: `<video>`/`<audio>` and Media Source Extensions with WebM (VP8, VP9,
 Opus); see *Video and audio*.
@@ -352,7 +374,9 @@ Cloudflare Turnstile work with their public test keys. Whether a real check
 lets you through is up to the service, which also looks at the address and at
 how unusual the browser is.
 
-Not yet: camera and microphone capture, headsets, Web Audio, service workers,
+Not yet: WebAssembly, service workers, Content-Security-Policy (other than
+`frame-ancestors`), an HTTP cache, HTTP/2, Web Audio, printing, restoring the
+last session, camera and microphone capture, headsets, RSA in `crypto.subtle`,
 full CSS Grid, parent/child margin collapsing.
 
 ## Shaders

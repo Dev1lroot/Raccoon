@@ -17,6 +17,7 @@ pub use url::Url;
 pub mod app_files;
 pub mod download;
 mod isolation;
+pub use isolation::{clear_cookies, load_cookies, on_cookies_changed, save_cookies};
 pub mod privacy;
 pub mod tls;
 pub mod ws;

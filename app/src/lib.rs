@@ -16,6 +16,7 @@ pub mod plugins;
 pub mod memory;
 pub mod media;
 pub mod idb;
+pub mod site_data;
 pub mod viewer;
 mod zip;
 pub mod pug;

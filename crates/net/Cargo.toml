@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 url = "2"
 ureq = { version = "2", default-features = false, features = ["tls", "gzip", "brotli"] }
-cookie_store = { version = "0.21", default-features = false }
+cookie_store = { version = "0.21", default-features = false, features = ["serde_json"] }
 encoding_rs = "0.8"
 base64 = "0.22"
 # WebSocket client (MIT/Apache-2.0); TLS comes from rustls, already used by ureq.

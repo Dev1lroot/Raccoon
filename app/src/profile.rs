@@ -8,6 +8,7 @@
 //!               user's password (Argon2id)
 //! history.db    SQLite: one encrypted row per visited URL
 //! bookmarks.db  SQLite: one encrypted row per bookmark
+//! sites.db      SQLite: cookies and storage of sites, one row per part
 //! forms.db      SQLite: saved logins and form entries, one encrypted row each
 //! plugins.enc   the enabled plugins and the SHA-256 of their files
 //! ```
@@ -308,6 +309,40 @@ fn open_db(path: &Path, schema: &str) -> Result<Connection, String> {
     Ok(c)
 }
 
+/// Encrypted rows of what sites store (see `site_data`).
+pub struct SiteRows {
+    db: Connection,
+    keys: Keys,
+}
+
+impl SiteRows {
+    pub fn load(&self, kind: &str, origin: &str) -> Result<Vec<Vec<String>>, String> {
+        let mut st = self.db.prepare("SELECT tag, data FROM sites WHERE origin = ?1").map_err(|e| e.to_string())?;
+        let rows = st.query_map(params![self.keys.tag(kind, origin)], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(|e| e.to_string())?;
+        Ok(rows.filter_map(Result::ok).filter_map(|(t, d)| self.keys.open(&aad("sites", &t), &d)).collect())
+    }
+
+    /// None deletes the row.
+    pub fn save(&self, kind: &str, origin: &str, name: &str, fields: Option<&[String]>) -> Result<(), String> {
+        let tag = self.keys.tag(kind, &format!("{origin}\0{name}\0row"));
+        let done = match fields {
+            Some(f) => {
+                let data = self.keys.seal(&aad("sites", &tag), &f.iter().map(String::as_str).collect::<Vec<_>>())?;
+                self.db.execute(
+                    "INSERT INTO sites(tag, origin, data) VALUES (?1, ?2, ?3) ON CONFLICT(tag) DO UPDATE SET data = excluded.data",
+                    params![tag, self.keys.tag(kind, origin), data],
+                )
+            }
+            None => self.db.execute("DELETE FROM sites WHERE tag = ?1", params![tag]),
+        };
+        done.map(drop).map_err(|e| e.to_string())
+    }
+
+    pub fn clear(&self) -> Result<(), String> {
+        self.db.execute_batch("DELETE FROM sites; VACUUM;").map_err(|e| e.to_string())
+    }
+}
+
 impl Profile {
     /// Create a new profile protected by `password`.
     pub fn create(name: &str, password: &str) -> Result<Profile, String> {
@@ -371,6 +406,15 @@ impl Profile {
             )?);
         }
         Ok(self.forms.as_ref().unwrap())
+    }
+
+    /// Where the data of sites goes, for another thread.
+    pub fn site_rows(&self) -> Result<SiteRows, String> {
+        let db = open_db(
+            &self.dir.join("sites.db"),
+            "CREATE TABLE IF NOT EXISTS sites(tag BLOB PRIMARY KEY, origin BLOB NOT NULL, data BLOB NOT NULL) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS sites_origin ON sites(origin);",
+        )?;
+        Ok(SiteRows { db, keys: Keys { record: self.keys.record, index: self.keys.index } })
     }
 
     // -- bookmarks ------------------------------------------------------

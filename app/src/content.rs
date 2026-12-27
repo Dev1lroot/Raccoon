@@ -45,6 +45,7 @@ use content_forms::{Field, FindState};
 mod content_frames;
 use content_frames::FrameHost;
 use crate::frames::{self, Place};
+use crate::site_data::{self, Kind};
 use crate::permissions::{Feature, Report, Tell, Use};
 
 const PRELUDE: &str = include_str!("js/prelude.js");
@@ -886,17 +887,40 @@ fn js_log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("RACCOON_JS_LOG").is_some())
 }
 
+type Stored = HashMap<String, HashMap<String, String>>;
+
 /// What the pages of an origin keep in localStorage (a program that embeds Raccoon saves it with its own files).
 pub fn stored(origin: &str) -> HashMap<String, String> {
-    local_storage().lock().unwrap_or_else(|e| e.into_inner()).get(origin).cloned().unwrap_or_default()
+    local_storage(origin).get(origin).cloned().unwrap_or_default()
 }
 pub fn set_stored(origin: &str, items: HashMap<String, String>) {
-    local_storage().lock().unwrap_or_else(|e| e.into_inner()).insert(origin.to_owned(), items);
+    local_storage(origin).insert(origin.to_owned(), items);
+    site_data::changed(Kind::Local, origin, "");
 }
 
-fn local_storage() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
-    static S: OnceLock<Mutex<HashMap<String, HashMap<String, String>>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
+fn all_stored() -> std::sync::MutexGuard<'static, Stored> {
+    static S: OnceLock<Mutex<Stored>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// localStorage, with what the profile keeps for `origin`.
+fn local_storage(origin: &str) -> std::sync::MutexGuard<'static, Stored> {
+    let mut m = all_stored();
+    if let Some(row) = site_data::first(Kind::Local, origin).and_then(|r| r.into_iter().next()) {
+        m.insert(origin.to_owned(), row.chunks_exact(2).map(|p| (p[0].clone(), p[1].clone())).collect());
+    }
+    m
+}
+
+/// The row of an origin to save; None: nothing is stored.
+pub fn stored_row(origin: &str) -> Option<Vec<String>> {
+    let m = all_stored();
+    let items = m.get(origin).filter(|i| !i.is_empty())?;
+    Some(items.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).collect())
+}
+
+pub fn clear_stored() {
+    all_stored().clear();
 }
 
 struct NullOr<T>(Option<T>);
@@ -6112,7 +6136,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             Function::new(ctx.clone(), move |kind: String, key: String| -> NullOr<String> {
                 let o = origin_of(&dd.borrow());
                 if kind == "local" {
-                    let s = local_storage().lock().unwrap_or_else(|e| e.into_inner());
+                    let s = local_storage(&o);
                     NullOr(s.get(&o).and_then(|m| m.get(&key)).cloned())
                 } else {
                     NullOr(ss.borrow().get(&o).and_then(|m| m.get(&key)).cloned())
@@ -6140,7 +6164,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
                     return false;
                 }
                 if kind == "local" {
-                    let mut s = local_storage().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = local_storage(&o);
+                    site_data::changed(Kind::Local, &o, "");
                     put(s.entry(o).or_default())
                 } else {
                     put(ss.borrow_mut().entry(o).or_default())
@@ -6156,8 +6181,9 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             Function::new(ctx.clone(), move |kind: String, key: String| {
                 let o = origin_of(&dd.borrow());
                 if kind == "local" {
-                    if let Some(m) = local_storage().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&o) {
+                    if let Some(m) = local_storage(&o).get_mut(&o) {
                         m.remove(&key);
+                        site_data::changed(Kind::Local, &o, "");
                     }
                 } else if let Some(m) = ss.borrow_mut().get_mut(&o) {
                     m.remove(&key);
@@ -6173,7 +6199,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             Function::new(ctx.clone(), move |kind: String| {
                 let o = origin_of(&dd.borrow());
                 if kind == "local" {
-                    local_storage().lock().unwrap_or_else(|e| e.into_inner()).remove(&o);
+                    local_storage(&o).remove(&o);
+                    site_data::changed(Kind::Local, &o, "");
                 } else {
                     ss.borrow_mut().remove(&o);
                 }
@@ -6188,7 +6215,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             Function::new(ctx.clone(), move |kind: String| -> Vec<String> {
                 let o = origin_of(&dd.borrow());
                 if kind == "local" {
-                    local_storage().lock().unwrap_or_else(|e| e.into_inner()).get(&o).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+                    local_storage(&o).get(&o).map(|m| m.keys().cloned().collect()).unwrap_or_default()
                 } else {
                     ss.borrow().get(&o).map(|m| m.keys().cloned().collect()).unwrap_or_default()
                 }

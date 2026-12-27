@@ -3,11 +3,13 @@
 //!
 //! The page-facing API lives in `js/idb.js`; it keeps an open database in
 //! memory and hands back whole object stores, serialized, when a
-//! transaction that changed them commits. Like `localStorage`, nothing here
-//! outlives the browser session.
+//! transaction that changed them commits. With a profile it is saved there
+//! (see `site_data`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
+
+use crate::site_data::{self, Kind};
 
 /// Per-origin quota, in bytes of serialized data.
 pub const QUOTA: usize = 50 * 1024 * 1024;
@@ -33,8 +35,57 @@ fn all() -> &'static Mutex<HashMap<String, BTreeMap<String, Db>>> {
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lock() -> std::sync::MutexGuard<'static, HashMap<String, BTreeMap<String, Db>>> {
+fn everything() -> std::sync::MutexGuard<'static, HashMap<String, BTreeMap<String, Db>>> {
     all().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The databases, those of `origin` read from the profile.
+fn lock(origin: &str) -> std::sync::MutexGuard<'static, HashMap<String, BTreeMap<String, Db>>> {
+    let mut m = everything();
+    if let Some(rows) = site_data::first(Kind::Idb, origin).filter(|r| !r.is_empty()) {
+        let dbs = m.entry(origin.to_owned()).or_default();
+        let new = || Db { version: 0.0, generation: 0, meta: "[]".into(), stores: BTreeMap::new() };
+        for r in rows {
+            match r.as_slice() {
+                [db, version, meta] => {
+                    let d = dbs.entry(db.clone()).or_insert_with(new);
+                    d.version = version.parse().unwrap_or(1.0);
+                    d.meta = meta.clone();
+                }
+                [db, _, store, data] => drop(dbs.entry(db.clone()).or_insert_with(new).stores.insert(store.clone(), data.clone())),
+                _ => {}
+            }
+        }
+        // Without its definition row a database is not complete.
+        dbs.retain(|_, d| d.version > 0.0);
+    }
+    m
+}
+
+/// Names of rows: a database's definition, or one of its stores.
+fn row_name(db: &str, store: Option<&str>) -> String {
+    match store {
+        Some(s) => format!("{db}\0{s}"),
+        None => db.to_owned(),
+    }
+}
+
+/// A row to save; None: it is gone.
+pub fn row(origin: &str, name: &str) -> Option<Vec<String>> {
+    let m = everything();
+    let dbs = m.get(origin)?;
+    // Database names may contain a NUL themselves.
+    if let Some(d) = dbs.get(name) {
+        return Some(vec![name.to_owned(), d.version.to_string(), d.meta.clone()]);
+    }
+    name.match_indices('\0').find_map(|(i, _)| {
+        let (db, store) = (&name[..i], &name[i + 1..]);
+        Some(vec![db.to_owned(), String::new(), store.to_owned(), dbs.get(db)?.stores.get(store)?.clone()])
+    })
+}
+
+pub fn clear() {
+    everything().clear();
 }
 
 /// `s` as a JSON string literal.
@@ -62,7 +113,7 @@ fn num(v: f64) -> String {
 
 /// `[{"name":…,"version":…},…]` for `indexedDB.databases()`.
 pub fn list(origin: &str) -> String {
-    let m = lock();
+    let m = lock(origin);
     let mut out = String::from("[");
     if let Some(dbs) = m.get(origin) {
         for (i, (name, db)) in dbs.iter().enumerate() {
@@ -78,7 +129,7 @@ pub fn list(origin: &str) -> String {
 
 /// The whole database as JSON, or `None` when it does not exist.
 pub fn load(origin: &str, name: &str) -> Option<String> {
-    let m = lock();
+    let m = lock(origin);
     let db = m.get(origin)?.get(name)?;
     let mut out = format!("{{\"version\":{},\"generation\":{},\"meta\":{},\"stores\":{{", num(db.version), db.generation, db.meta);
     for (i, (k, v)) in db.stores.iter().enumerate() {
@@ -95,14 +146,14 @@ pub fn load(origin: &str, name: &str) -> Option<String> {
 
 /// The database's generation, or -1 when it does not exist.
 pub fn generation(origin: &str, name: &str) -> f64 {
-    lock().get(origin).and_then(|d| d.get(name)).map_or(-1.0, |db| db.generation as f64)
+    lock(origin).get(origin).and_then(|d| d.get(name)).map_or(-1.0, |db| db.generation as f64)
 }
 
 /// Writes a committed transaction: the new version and store definitions,
 /// the stores it changed and the ones it deleted. Returns the new
 /// generation, or `None` when the origin would go over its quota.
 pub fn save(origin: &str, name: &str, version: f64, meta: String, changed: Vec<(String, String)>, deleted: Vec<String>) -> Option<f64> {
-    let mut m = lock();
+    let mut m = lock(origin);
     let dbs = m.entry(origin.to_owned()).or_default();
     let others: usize = dbs.iter().filter(|(k, _)| k.as_str() != name).map(|(_, d)| d.size()).sum();
     let mut size = meta.len() + changed.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
@@ -119,10 +170,13 @@ pub fn save(origin: &str, name: &str, version: f64, meta: String, changed: Vec<(
     let db = dbs.entry(name.to_owned()).or_insert_with(|| Db { version, generation: 0, meta: "[]".into(), stores: BTreeMap::new() });
     db.version = version;
     db.meta = meta;
+    site_data::changed(Kind::Idb, origin, name);
     for k in deleted {
         db.stores.remove(&k);
+        site_data::changed(Kind::Idb, origin, &row_name(name, Some(&k)));
     }
     for (k, v) in changed {
+        site_data::changed(Kind::Idb, origin, &row_name(name, Some(&k)));
         db.stores.insert(k, v);
     }
     db.generation += 1;
@@ -131,9 +185,13 @@ pub fn save(origin: &str, name: &str, version: f64, meta: String, changed: Vec<(
 
 /// Deletes a database; its old version, or `None` when it did not exist.
 pub fn delete(origin: &str, name: &str) -> Option<f64> {
-    let mut m = lock();
+    let mut m = lock(origin);
     let dbs = m.get_mut(origin)?;
     let db = dbs.remove(name)?;
+    site_data::changed(Kind::Idb, origin, name);
+    for s in db.stores.keys() {
+        site_data::changed(Kind::Idb, origin, &row_name(name, Some(s)));
+    }
     if dbs.is_empty() {
         m.remove(origin);
     }
@@ -142,7 +200,7 @@ pub fn delete(origin: &str, name: &str) -> Option<f64> {
 
 /// Drops everything stored for an origin (site data cleared).
 pub fn clear_origin(origin: &str) {
-    lock().remove(origin);
+    everything().remove(origin);
 }
 
 #[cfg(test)]

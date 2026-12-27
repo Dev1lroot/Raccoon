@@ -264,6 +264,8 @@ enum SettingsAction {
     Identity(settings::Identity),
     Appearance(settings::Appearance),
     ToggleSaveForms,
+    ToggleSiteData,
+    ClearSiteData,
     ToggleMemorySaver,
     ToggleWebGl,
     ClearHistory,
@@ -870,10 +872,21 @@ impl Browser {
     }
 
     fn set_profile(&mut self, p: Option<Profile>) {
+        crate::site_data::close();
+        crate::site_data::forget();
         self.profile = p;
+        self.open_site_data();
         self.forget_bookmarks();
         self.load_decisions();
         self.refresh_plugins();
+    }
+
+    fn open_site_data(&mut self) {
+        let Some(p) = self.profile.as_ref().filter(|_| self.settings.keep_site_data) else { return };
+        match p.site_rows() {
+            Ok(r) => crate::site_data::open(r),
+            Err(e) => eprintln!("raccoon: cannot open site data: {e}"),
+        }
     }
 
     /// Re-check installed plugins against the hashes in the profile. A
@@ -1544,6 +1557,25 @@ impl Browser {
                 s.apply_global();
             }
             SettingsAction::ToggleSaveForms => s.save_form_data = !s.save_form_data,
+            SettingsAction::ToggleSiteData => {
+                s.keep_site_data = !s.keep_site_data;
+                if s.keep_site_data {
+                    self.open_site_data();
+                } else {
+                    // What was kept so far goes; the session goes on.
+                    crate::site_data::close();
+                    if let Some(Err(e)) = self.profile.as_ref().map(|p| p.site_rows().and_then(|r| r.clear())) {
+                        eprintln!("raccoon: cannot clear site data: {e}");
+                    }
+                }
+            }
+            SettingsAction::ClearSiteData => {
+                if let Err(e) = crate::site_data::delete() {
+                    eprintln!("raccoon: cannot clear site data: {e}");
+                }
+                self.toast("Cookies and site data were deleted", "Open pages may have to be loaded again.");
+                return;
+            }
             SettingsAction::ToggleWebGl => {
                 s.webgl = !s.webgl;
                 s.apply_global();
@@ -2128,7 +2160,7 @@ impl Browser {
         // --- Privacy ---------------------------------------------------
         y += self.heading(x0, y, "Privacy");
         let has_profile = self.profile.is_some();
-        let card = Rect::new(x0, y, col_w, sc(118.0) + row_h + sc(56.0));
+        let card = Rect::new(x0, y, col_w, sc(118.0) + 2.0 * row_h + sc(56.0));
         self.card(card);
         let lvl = self.settings.privacy;
         self.row_text(x0 + pad, y + pad, inner_w, &format!("Protection: {}", lvl.name()), lvl.describe());
@@ -2142,13 +2174,20 @@ impl Browser {
         self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::ToggleSaveForms));
         ry += row_h;
         self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
-        let bw = (inner_w - sc(16.0)) / 3.0;
+        let desc = if has_profile { "You stay logged in to sites after a restart. Encrypted in your profile." } else { "Needs an unlocked profile; without one it is gone when Raccoon closes." };
+        self.row_text(x0 + pad, ry, inner_w - sc(60.0), "Keep cookies and site data", desc);
+        self.checkbox(right, ry + sc(18.0), self.settings.keep_site_data);
+        self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::ToggleSiteData));
+        ry += row_h;
+        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
+        let bw = (inner_w - sc(24.0)) / 4.0;
         let bh = sc(34.0);
         self.button(Rect::new(x0 + pad, ry, bw, bh), "View history", SettingsAction::OpenHistory, false);
         if has_profile {
             self.button(Rect::new(x0 + pad + bw + sc(8.0), ry, bw, bh), "Clear history", SettingsAction::ClearHistory, true);
-            self.button(Rect::new(x0 + pad + 2.0 * (bw + sc(8.0)), ry, bw, bh), "Clear saved logins", SettingsAction::ClearForms, true);
+            self.button(Rect::new(x0 + pad + 2.0 * (bw + sc(8.0)), ry, bw, bh), "Clear logins", SettingsAction::ClearForms, true);
         }
+        self.button(Rect::new(x0 + pad + 3.0 * (bw + sc(8.0)), ry, bw, bh), "Clear site data", SettingsAction::ClearSiteData, true);
         y += card.h + sc(28.0);
 
         // --- Browser identity (user agent) -----------------------------
@@ -3549,6 +3588,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         self.tabs.clear();
         // Wipes the swap directory and its key.
         self.swap = None;
+        crate::site_data::close();
         self.profile = None;
         let _ = &self.proxy;
     }

@@ -292,7 +292,39 @@ pub(crate) fn store_cookie(jar: &mut CookieStore, text: &str, url: &Url, ctx: Co
     if jar.iter_unexpired().any(hides) {
         return false;
     }
-    jar.insert_raw(&c, url).is_ok()
+    let done = jar.insert_raw(&c, url).is_ok();
+    if done {
+        if let Some(f) = CHANGED.get() {
+            f();
+        }
+    }
+    done
+}
+
+static CHANGED: OnceLock<fn()> = OnceLock::new();
+
+/// `f` is called whenever a cookie is set (with the jar locked).
+pub fn on_cookies_changed(f: fn()) {
+    let _ = CHANGED.set(f);
+}
+
+/// Cookies that outlive the session, as JSON.
+pub fn save_cookies() -> String {
+    let mut out = Vec::new();
+    let _ = cookie_store::serde::json::save(&jar(), &mut out);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Replaces the cookies with saved ones.
+pub fn load_cookies(json: &str) {
+    match cookie_store::serde::json::load(json.as_bytes()) {
+        Ok(j) => *jar() = j,
+        Err(e) => eprintln!("raccoon: cannot read saved cookies: {e}"),
+    }
+}
+
+pub fn clear_cookies() {
+    jar().clear();
 }
 
 // --- CORS -------------------------------------------------------------------------

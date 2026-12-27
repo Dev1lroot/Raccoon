@@ -113,4 +113,16 @@ mod escaping {
         let (mut p, f) = page("<b style='position:absolute;clip:rect(1px,1px,1px,1px);width:9px;height:9px;background:rgb(1,0,0)'></b><b style='display:block;clip:rect(0 0 0 0);width:9px;height:9px;background:rgb(2,0,0)'></b>");
         assert_eq!((clips((&mut p, &f), 1), clips((&mut p, &f), 2)), (1, 0));
     }
+
+    #[test]
+    fn block_buttons_fit_their_text() {
+        let (mut p, _) = page("<style>button{display:block;padding:0;border:0}</style><button id=a>x</button><button id=b style='width:200px'>x</button><button id=c style='margin:0 auto'>x</button><div style='display:flex;flex-direction:column;width:300px'><button id=d>x</button></div>");
+        let mut r = |n| {
+            let i = id(&p, n);
+            p.client_size(i).unwrap().0
+        };
+        let (ra, rb, rc, rd) = (r("a"), r("b"), r("c"), r("d"));
+        assert!(ra < 40.0 && rc < 40.0, "{ra} {rc}");
+        assert_eq!((rb, rd), (200.0, 300.0));
+    }
 }

@@ -1422,6 +1422,9 @@ impl<'a> Matcher<'a> {
                 let form = matches!(el.name.as_str(), "input" | "select" | "textarea");
                 form && (el.attr("required").is_some() == matches!(p, PseudoClass::Required))
             }
+            PseudoClass::Valid | PseudoClass::Invalid => {
+                field_valid(self.doc, id, el).is_some_and(|ok| ok == matches!(p, PseudoClass::Valid))
+            }
             PseudoClass::Active => self.state.active == Some(id),
             PseudoClass::Focus => self.state.focus == Some(id),
             PseudoClass::FocusVisible => self.state.focus == Some(id) && self.state.focus_visible,
@@ -4618,4 +4621,40 @@ mod tests {
         assert_eq!(s.line_height, LineHeight::Number(1.5));
         assert_eq!(s.font_family[0], "Georgia");
     }
+}
+
+/// Whether a text field or checkbox passes the checks that need no script
+/// (`required` and the form of an email address); None: not a field that is
+/// checked.
+fn field_valid(doc: &crate::dom::Document, id: NodeId, el: &crate::dom::ElementData) -> Option<bool> {
+    if el.attr("disabled").is_some() || el.attr("readonly").is_some() {
+        return None;
+    }
+    let required = el.attr("required").is_some();
+    if el.name == "textarea" {
+        return Some(!required || !doc.text_content(id).is_empty());
+    }
+    if el.name != "input" {
+        return None;
+    }
+    let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+    let value = el.attr("value").unwrap_or("");
+    Some(match ty.as_str() {
+        "hidden" | "reset" | "button" => return None,
+        "checkbox" => !required || el.attr("checked").is_some(),
+        "submit" | "image" | "radio" | "range" | "color" => true,
+        "file" => !required || doc.chosen_files.contains_key(&id),
+        _ if value.is_empty() => !required,
+        "email" => {
+            let one = |a: &str| {
+                a.trim().split_once('@').is_some_and(|(user, host)| {
+                    !user.is_empty()
+                        && !user.contains(|c: char| c.is_whitespace() || c == ',')
+                        && host.split('.').all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+                })
+            };
+            if el.attr("multiple").is_some() { value.split(',').all(one) } else { one(value) }
+        }
+        _ => true,
+    })
 }

@@ -89,6 +89,8 @@ pub struct Document {
     /// `#shadow-root` element node whose children are the shadow tree.
     pub shadow: std::collections::HashMap<NodeId, NodeId>,
     pub shadow_host: std::collections::HashMap<NodeId, NodeId>,
+    /// What `<input type=file>` shows as chosen.
+    pub chosen_files: std::collections::HashMap<NodeId, String>,
 }
 
 impl Default for Document {
@@ -137,6 +139,7 @@ impl Document {
 
     pub fn new() -> Self {
         Document {
+            chosen_files: Default::default(),
             nodes: vec![Node { parent: None, children: Vec::new(), data: NodeData::Document }],
             shadow: Default::default(),
             shadow_host: Default::default(),

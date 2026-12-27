@@ -1053,6 +1053,9 @@ pub enum PseudoClass {
     ReadWrite,
     Required,
     Optional,
+    /// The value a field has is one its form accepts.
+    Valid,
+    Invalid,
     FirstChild,
     LastChild,
     OnlyChild,
@@ -1352,6 +1355,8 @@ fn parse_selector(cvs: &[Cv]) -> Option<Selector> {
                                 "read-write" | "-moz-read-write" => PseudoClass::ReadWrite,
                                 "required" => PseudoClass::Required,
                                 "optional" => PseudoClass::Optional,
+                                "valid" => PseudoClass::Valid,
+                                "invalid" => PseudoClass::Invalid,
                                 "root" => PseudoClass::Root,
                                 "empty" => PseudoClass::Empty,
                                 "checked" => PseudoClass::Checked,

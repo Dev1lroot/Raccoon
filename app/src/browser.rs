@@ -25,6 +25,8 @@ use crate::content::{Cmd, ContentHandle, ContextInfo, EditCmd, JsState, JsStats,
 #[derive(Clone)]
 enum MenuAction {
     OpenInNewTab(Url),
+    /// Save what is at the address.
+    Save(Url),
     Copy(String),
     Edit(EditCmd),
     Back,
@@ -54,6 +56,9 @@ use crate::loader::{LoadEvent, Loader};
 
 #[path = "browser_devtools.rs"]
 mod devtools_ui;
+#[path = "browser_tools.rs"]
+mod tools;
+use tools::Tools;
 use devtools_ui::{DevHit, DevPanel, Tool};
 use crate::memory::{self, Pressure, SwapDir};
 use crate::plugins::{self, ActivePlugin, PluginInfo};
@@ -63,6 +68,10 @@ use crate::settings::{self, PrivacyLevel, RenderQuality, Settings};
 pub enum UserEvent {
     Load(LoadEvent),
     Content { tab: u64, update: Update },
+    /// A download got further.
+    Download(raccoon_net::download::Item),
+    /// The file chooser closed; `chosen` None: there is none.
+    Files { tab: u64, field: tools::FileField, chosen: Option<Vec<std::path::PathBuf>> },
 }
 
 // Logical-pixel UI metrics.
@@ -173,6 +182,8 @@ struct Frame {
 struct Tab {
     id: u64,
     nav: u64,
+    /// The highest number a navigation had.
+    last_nav: u64,
     history: Vec<HistEntry>,
     pos: usize,
     content: ContentHandle,
@@ -198,6 +209,12 @@ struct Tab {
     /// Media is playing in the tab.
     playing: bool,
     last_active: Instant,
+    /// Of the site shown, 1.0 = 100%.
+    zoom: f32,
+    /// The entry the page being loaded replaces: its position, and the
+    /// address and document when it was overwritten. For navigations that
+    /// turn out to be downloads.
+    left: Option<(usize, Option<(Url, u64)>)>,
 }
 
 impl Tab {
@@ -212,6 +229,11 @@ impl Tab {
 
     fn is_unlock(&self) -> bool {
         self.url().map_or(false, |u| u.as_str() == UNLOCK_URL)
+    }
+
+    /// Pages of the browser itself are not zoomed.
+    fn zoom(&self) -> f32 {
+        if self.is_settings() { 1.0 } else { self.zoom }
     }
 
     fn content_height(&self) -> f32 {
@@ -288,6 +310,8 @@ enum Hit {
     Settings,
     /// The shield in the address field.
     Shield,
+    /// The bookmark ribbon.
+    Star,
     Address,
     Scrollbar,
     Content,
@@ -401,6 +425,7 @@ pub struct Browser {
     page_fullscreen: bool,
     popup: Option<SelectPopup>,
     shield: Shield,
+    tools: Tools,
     touch: Option<(u64, f32, f32, bool)>,
     start_url: Url,
     cursor: CursorIcon,
@@ -437,6 +462,12 @@ impl Browser {
             l.focus = 1;
             Some(l)
         };
+        if let Some(dir) = raccoon_net::download::default_dir().or_else(|| settings::config_dir().map(|d| d.join("downloads"))) {
+            let p3 = std::sync::Mutex::new(proxy.clone());
+            raccoon_net::download::enable(dir, move |i| {
+                let _ = p3.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::Download(i.clone()));
+            });
+        }
         let mut scene = SceneBuilder::new();
         scene.atlas.resize(settings.render.gfx().atlas_size);
         let loader = Arc::new(Loader::new(
@@ -484,6 +515,7 @@ impl Browser {
             page_fullscreen: false,
             popup: None,
             shield: Shield::default(),
+            tools: Tools::default(),
             touch: None,
             start_url,
             cursor: CursorIcon::Default,
@@ -514,8 +546,7 @@ impl Browser {
 
     /// Viewport size in CSS pixels.
     fn viewport_css(&self) -> (f32, f32) {
-        let c = self.content_rect();
-        (c.w / self.scale, c.h / self.scale)
+        self.viewport_at(self.zoom())
     }
 
     fn tab_rects(&self) -> Vec<Rect> {
@@ -642,6 +673,9 @@ impl Browser {
             if self.shield_rect().contains(x, y) {
                 return Hit::Shield;
             }
+            if self.star_rect().contains(x, y) {
+                return Hit::Star;
+            }
             if self.address_rect().contains(x, y) {
                 return Hit::Address;
             }
@@ -676,6 +710,7 @@ impl Browser {
         self.tabs.push(Tab {
             id,
             nav: 0,
+            last_nav: 0,
             history: Vec::new(),
             pos: 0,
             content,
@@ -696,6 +731,8 @@ impl Browser {
             report: None,
             playing: false,
             last_active: Instant::now(),
+            zoom: 1.0,
+            left: None,
         });
         let idx = self.tabs.len() - 1;
         self.navigate_from(idx, url, true, referrer);
@@ -712,7 +749,7 @@ impl Browser {
         });
         let frozen = self.settings.freeze_background_tabs && !visible;
         let content = ContentHandle::spawn(id, self.loader.clone(), self.settings.clone(), sink, visible, frozen);
-        let (vw, vh) = self.viewport_css();
+        let (vw, vh) = self.viewport_at(self.tabs.iter().find(|t| t.id == id).map_or(1.0, |t| t.zoom()));
         content.send(Cmd::Viewport { w: vw, h: vh });
         content.send(Cmd::Plugins(self.active_plugins.clone()));
         content
@@ -834,6 +871,7 @@ impl Browser {
 
     fn set_profile(&mut self, p: Option<Profile>) {
         self.profile = p;
+        self.forget_bookmarks();
         self.load_decisions();
         self.refresh_plugins();
     }
@@ -1003,18 +1041,26 @@ impl Browser {
     }
 
     fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        self.drop_tab(idx);
+        if self.tabs.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn drop_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
         }
         // Dropping the handle stops the tab's content thread and sandbox.
         self.drop_prompts(self.tabs[idx].id);
-        let t = self.tabs.remove(idx);
+        self.drop_dialogs(self.tabs[idx].id);
+        let mut t = self.tabs.remove(idx);
+        self.remember_closed(&mut t);
         if let Some(s) = &self.swap {
             s.remove(t.id);
         }
         drop(t);
         if self.tabs.is_empty() {
-            event_loop.exit();
             return;
         }
         if self.active >= self.tabs.len() || (self.active > idx) {
@@ -1045,7 +1091,7 @@ impl Browser {
         self.navigate_post(idx, url, push, referrer, None);
     }
 
-    fn navigate_post(&mut self, idx: usize, url: Url, push: bool, referrer: Option<Url>, post: Option<Vec<u8>>) {
+    fn navigate_post(&mut self, idx: usize, url: Url, push: bool, referrer: Option<Url>, post: Option<crate::content::FormBody>) {
         let url = raccoon_net::privacy::clean_url(&url);
         // Only the history page itself may clear the history.
         if url.as_str().starts_with(HISTORY_URL) && url.query() == Some("clear=1") {
@@ -1057,6 +1103,11 @@ impl Browser {
                 }
             }
             return self.navigate_post(idx, Url::parse(HISTORY_URL).unwrap(), false, None, None);
+        }
+        if self.own_action(&url, referrer.as_ref()) {
+            let mut page = url.clone();
+            page.set_query(None);
+            return self.navigate_post(idx, page, false, None, None);
         }
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let cur_doc = tab.history.get(tab.pos).map(|h| h.doc);
@@ -1085,9 +1136,14 @@ impl Browser {
         }
         let id = tab.id;
         self.drop_prompts(id);
+        self.drop_dialogs(id);
         self.close_shield();
         let Some(tab) = self.tabs.get_mut(idx) else { return };
-        tab.nav += 1;
+        tab.last_nav += 1;
+        tab.nav = tab.last_nav;
+        if tab.left.as_ref().is_none_or(|_| !tab.loading) {
+            tab.left = Some((tab.pos, tab.history.get(tab.pos).filter(|_| !push).map(|h| (h.url.clone(), h.doc))));
+        }
         if push {
             if let Some(h) = tab.history.get_mut(tab.pos) {
                 h.scroll = tab.scroll_y;
@@ -1119,8 +1175,8 @@ impl Browser {
         }
         tab.loading = true;
         tab.load_started = Instant::now();
-        if url.scheme() == "about" && url.path() == "history" {
-            let html = history_page(self.profile.as_mut(), url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).as_deref());
+        if tools::is_own_page(&url) {
+            let html = self.own_page(&url);
             let tab = &mut self.tabs[idx];
             tab.content.send(Cmd::LoadHtml { nav: tab.nav, url, html });
         } else {
@@ -1140,6 +1196,7 @@ impl Browser {
         if let Some(h) = tab.history.get_mut(tab.pos) {
             h.scroll = tab.scroll_y;
         }
+        let was = tab.pos;
         tab.pos = np as usize;
         let entry = &tab.history[tab.pos];
         let url = entry.url.clone();
@@ -1151,7 +1208,12 @@ impl Browser {
             tab.content.send(Cmd::PopState { url, state });
         } else {
             tab.restore_scroll = Some(entry.scroll);
+            let old = (entry.url.clone(), entry.doc);
             self.navigate(idx, url, false);
+            // If that is a download after all, back to where we were.
+            if let Some(t) = self.tabs.get_mut(idx) {
+                t.left = Some((was, Some(old)));
+            }
         }
         if idx == self.active {
             self.sync_address();
@@ -1247,6 +1309,20 @@ impl Browser {
                 return self.request_redraw();
             }
             Update::Tell(t) => return self.on_tell(tab_id, t),
+            Update::Stayed { nav, back } => return self.stayed(i, nav, back),
+            Update::Found { at, total } => {
+                if active {
+                    self.found(at, total);
+                }
+                return;
+            }
+            Update::PickFiles { window, nav, node, multiple, accept } => return self.pick_files(tab_id, tools::FileField::new(window, nav, node), multiple, accept),
+            Update::Notice(t) => {
+                if active {
+                    self.toast(&t, "");
+                }
+                return;
+            }
             Update::Notify { title, body } => return self.notify(tab_id, title, body),
             Update::ReadClipboard => {
                 let text = if active { self.paste() } else { None };
@@ -1254,15 +1330,17 @@ impl Browser {
             }
             _ => {}
         }
-        let (_, vh) = self.viewport_css();
+        let (_, vh) = self.viewport_at(self.tabs[i].zoom());
         let tab = &mut self.tabs[i];
         match update {
+            Update::Stayed { .. } | Update::Found { .. } | Update::PickFiles { .. } | Update::Notice(_) => {}
             Update::Report(_) | Update::Tell(_) | Update::Notify { .. } | Update::ReadClipboard | Update::Embed(_) => {}
             Update::Committed { nav, url, ok } => {
                 if nav != tab.nav {
                     return;
                 }
                 tab.scroll_y = 0.0;
+                tab.left = None;
                 if let Some(h) = tab.history.get_mut(tab.pos) {
                     let frag = h.url.fragment().map(str::to_owned);
                     h.url = url;
@@ -1276,8 +1354,12 @@ impl Browser {
                 if active && !self.address.focused {
                     self.sync_address();
                 }
+                self.zoom_site(i);
                 if ok {
                     self.after_commit(i, &url);
+                }
+                if active {
+                    self.search(0);
                 }
             }
             Update::Editing(e) => {
@@ -1326,6 +1408,9 @@ impl Browser {
                 if !tab.is_settings() {
                     tab.loading = l;
                 }
+                if !l && active && self.tools.stale {
+                    self.refresh_own("downloads");
+                }
             }
             Update::Hover { link, pointer } => {
                 tab.hover_link = link;
@@ -1336,7 +1421,7 @@ impl Browser {
             }
             Update::Navigate { url, replace, new_tab, referrer, post } => {
                 // Pages may not open the browser's own pages.
-                if is_native_url(url.as_str()) || (url.scheme() == "about" && url.path() == "history" && referrer.as_ref().map_or(true, |r| r.scheme() != "about")) {
+                if is_native_url(url.as_str()) || (tools::is_own_page(&url) && referrer.as_ref().map_or(true, |r| r.scheme() != "about")) {
                     return;
                 }
                 if new_tab {
@@ -1532,7 +1617,7 @@ impl Browser {
         };
         self.scene.begin(w, h, bg);
         let content = self.content_rect();
-        let scale = self.scale;
+        let scale = self.page_scale();
         if settings_page && self.tabs.get(self.active).map_or(false, |t| t.is_unlock()) {
             if self.lock.is_none() {
                 // Reached from history with no lock pending: start one.
@@ -1557,6 +1642,7 @@ impl Browser {
         if !self.page_fullscreen {
             self.draw_chrome();
         }
+        self.draw_tools();
         self.draw_popup();
         self.draw_shield();
     }
@@ -1567,7 +1653,7 @@ impl Browser {
 
     fn open_popup(&mut self, tab: u64, node: i64, r: [f32; 4], items: Vec<PopupItem>, selected: Option<usize>, font_size: f32) {
         let c = self.content_rect();
-        let s = self.scale;
+        let s = self.page_scale();
         let anchor = Rect::new(c.x + r[0] * s, c.y + r[1] * s, r[2] * s, r[3] * s);
         let font = (font_size.clamp(11.0, 22.0) * s).round();
         let row_h = (font * 1.45).round();
@@ -1597,11 +1683,17 @@ impl Browser {
         let mut entries: Vec<(String, Option<MenuAction>)> = Vec::new();
         if let Some(u) = &info.link {
             entries.push(("Open link in new tab".into(), Some(MenuAction::OpenInNewTab(u.clone()))));
+            if matches!(u.scheme(), "http" | "https" | "data" | "blob") {
+                entries.push(("Save link".into(), Some(MenuAction::Save(u.clone()))));
+            }
             entries.push(("Copy link address".into(), Some(MenuAction::Copy(u.to_string()))));
             entries.push((String::new(), None));
         }
         if let Some(src) = &info.image {
             if let Ok(u) = Url::parse(src) {
+                if matches!(u.scheme(), "http" | "https" | "data" | "blob") {
+                    entries.push(("Save image".into(), Some(MenuAction::Save(u.clone()))));
+                }
                 entries.push(("Open image in new tab".into(), Some(MenuAction::OpenInNewTab(u))));
             }
             entries.push(("Copy image address".into(), Some(MenuAction::Copy(src.clone()))));
@@ -1649,7 +1741,8 @@ impl Browser {
         }
         let h = items.len() as f32 * row_h + 2.0 * s;
         let (ww, wh) = (self.size.0 as f32, self.size.1 as f32);
-        let (mx, my) = (c.x + x * s, c.y + y * s);
+        let ps = self.page_scale();
+        let (mx, my) = (c.x + x * ps, c.y + y * ps);
         let px = if mx + w > ww { (mx - w).max(0.0) } else { mx };
         let py = if my + h > wh { (my - h).max(0.0) } else { my };
         let rows = items.len();
@@ -1689,6 +1782,7 @@ impl Browser {
                     let referrer = self.tabs[idx].url().cloned();
                     self.open_tab_from(u, false, referrer);
                 }
+                MenuAction::Save(u) => self.save_from(idx, u),
                 MenuAction::Copy(t) => self.copy(&t),
                 MenuAction::Edit(e) => self.tabs[idx].content.send(Cmd::Edit(e)),
                 MenuAction::Back => self.go(idx, -1),
@@ -2487,6 +2581,7 @@ impl Browser {
         let m = self.fonts.line_metrics(face, font);
         let base = (ar.y + (ar.h + m.ascent - m.descent) / 2.0).round();
         self.draw_shield_icon();
+        let pad = pad + self.draw_address_end(ar, if focused { theme::FIELD_FOCUS() } else { theme::FIELD() });
         let left = self.s(SHIELD_W) + self.s(4.0);
         let inner = Rect::new(ar.x + left, ar.y, (ar.w - left - pad).max(0.0), ar.h);
         self.scene.push_clip_rect(inner);
@@ -2605,7 +2700,7 @@ impl Browser {
         // The innermost scroll container under the mouse that can still
         // scroll this way takes the wheel; otherwise the page scrolls.
         let c = self.content_rect();
-        let (mx, my) = ((self.mouse.0 - c.x) / self.scale, (self.mouse.1 - c.y) / self.scale);
+        let (mx, my) = ((self.mouse.0 - c.x) / self.page_scale(), (self.mouse.1 - c.y) / self.page_scale());
         let latched = self.wheel_latch.filter(|(_, t)| t.elapsed() < Duration::from_millis(400)).map(|(n, _)| n);
         if let Some(t) = self.tabs.get_mut(self.active) {
             let inside = mx >= 0.0 && my >= 0.0 && self.mouse.0 < c.x + c.w && self.mouse.1 < c.y + c.h;
@@ -2653,7 +2748,7 @@ impl Browser {
         let (x, y) = self.mouse;
         let hit = self.hit(x, y);
         let c = self.content_rect();
-        let scale = self.scale;
+        let scale = self.page_scale();
         let settings_page = self.tabs.get(self.active).map_or(false, |t| t.is_settings());
         if let Some(t) = self.tabs.get(self.active) {
             if hit == Hit::Content && !settings_page {
@@ -2687,7 +2782,7 @@ impl Browser {
             CursorIcon::Text
         } else if dev.is_some() {
             CursorIcon::Pointer
-        } else if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload | Hit::Settings) {
+        } else if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload | Hit::Settings | Hit::Star) {
             CursorIcon::Pointer
         } else if hit == Hit::Address {
             CursorIcon::Text
@@ -2716,8 +2811,8 @@ impl Browser {
         let c = self.content_rect();
         let m = self.modifiers;
         t.content.send(Cmd::MouseDown {
-            x: (x - c.x) / self.scale,
-            y: (y - c.y) / self.scale,
+            x: (x - c.x) / self.page_scale(),
+            y: (y - c.y) / self.page_scale(),
             button: if button == MouseButton::Middle { 1 } else { 0 },
             mods: Mods { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() },
         });
@@ -2751,6 +2846,7 @@ impl Browser {
                 }
             }
             (Hit::Shield, _) => self.toggle_shield(),
+            (Hit::Star, _) => self.toggle_bookmark(),
             (Hit::Address, _) => {
                 if !self.address.focused {
                     self.focus_address();
@@ -2792,8 +2888,8 @@ impl Browser {
                     let c = self.content_rect();
                     let m = self.modifiers;
                     t.content.send(Cmd::Click {
-                        x: (x - c.x) / self.scale,
-                        y: (y - c.y) / self.scale,
+                        x: (x - c.x) / self.page_scale(),
+                        y: (y - c.y) / self.page_scale(),
                         button: if button == MouseButton::Middle { 1 } else { 0 },
                         mods: Mods { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() },
                     });
@@ -2883,6 +2979,23 @@ impl Browser {
             Key::Character(c) if ctrl => {
                 match c.to_lowercase().as_str() {
                     "l" => self.focus_address(),
+                    "t" if shift => self.reopen_tab(),
+                    "f" => self.open_find(),
+                    "g" => self.find_next(if shift { -1 } else { 1 }),
+                    "+" | "=" => self.zoom_by(1),
+                    "-" | "_" => self.zoom_by(-1),
+                    "0" => self.zoom_by(0),
+                    "d" => self.toggle_bookmark(),
+                    "o" if shift => self.open_own(tools::BOOKMARKS_URL),
+                    "j" => self.open_own(tools::DOWNLOADS_URL),
+                    "h" => self.open_own(HISTORY_URL),
+                    n @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
+                        // 9 is the last one, however many there are.
+                        let i = if n == "9" { self.tabs.len().saturating_sub(1) } else { n.parse::<usize>().unwrap() - 1 };
+                        if i < self.tabs.len() {
+                            self.activate(i);
+                        }
+                    }
                     "t" => {
                         self.open_tab(Url::parse("about:home").unwrap(), true);
                         self.focus_address();
@@ -2970,6 +3083,7 @@ impl Browser {
             Key::Named(NamedKey::BrowserForward) => return self.go(self.active, 1),
             Key::Named(NamedKey::F5) | Key::Named(NamedKey::BrowserRefresh) => return self.reload(),
             Key::Named(NamedKey::F6) => return self.focus_address(),
+            Key::Named(NamedKey::F3) => return self.find_next(if shift { -1 } else { 1 }),
             _ => {}
         }
 
@@ -3067,8 +3181,8 @@ impl Browser {
     }
 
     fn send_viewport(&self) {
-        let (w, h) = self.viewport_css();
         for t in &self.tabs {
+            let (w, h) = self.viewport_at(t.zoom());
             t.content.send(Cmd::Viewport { w, h });
         }
     }
@@ -3223,6 +3337,8 @@ impl ApplicationHandler<UserEvent> for Browser {
         match event {
             UserEvent::Load(e) => self.on_load(e),
             UserEvent::Content { tab, update } => self.on_content(tab, update),
+            UserEvent::Download(i) => self.on_download(i),
+            UserEvent::Files { tab, field, chosen } => self.files_chosen(tab, field, chosen),
         }
     }
 
@@ -3230,7 +3346,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.mouse = (position.x as f32, position.y as f32);
         }
-        if self.popup_event(&event) || self.shield_event(&event) {
+        if self.popup_event(&event) || self.shield_event(&event) || self.tools_event(&event) {
             return;
         }
         match event {
@@ -3282,8 +3398,14 @@ impl ApplicationHandler<UserEvent> for Browser {
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.scale,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.page_scale(),
                 };
+                if self.modifiers.control_key() && self.hit(self.mouse.0, self.mouse.1) == Hit::Content {
+                    if dy != 0.0 {
+                        self.zoom_by(if dy < 0.0 { 1 } else { -1 });
+                    }
+                    return;
+                }
                 if self.hit(self.mouse.0, self.mouse.1) == Hit::DevTools {
                     self.devtools_scroll(dy);
                 } else {
@@ -3310,7 +3432,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                         if hit == Hit::Content && button == MouseButton::Right && self.page_tab() {
                             let c = self.content_rect();
                             if let Some(t) = self.tabs.get(self.active) {
-                                t.content.send(Cmd::ContextMenu { x: (self.mouse.0 - c.x) / self.scale, y: (self.mouse.1 - c.y) / self.scale });
+                                t.content.send(Cmd::ContextMenu { x: (self.mouse.0 - c.x) / self.page_scale(), y: (self.mouse.1 - c.y) / self.page_scale() });
                             }
                         }
                         if hit == Hit::Scrollbar && button == MouseButton::Left {
@@ -3349,7 +3471,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                     TouchPhase::Moved => {
                         if let Some((id, start, last, moved)) = self.touch {
                             if id == t.id {
-                                let dy = (last - y) / self.scale;
+                                let dy = (last - y) / self.page_scale();
                                 let moved = moved || (start - y).abs() > 12.0 * self.scale;
                                 if moved {
                                     self.scroll_by(dy);

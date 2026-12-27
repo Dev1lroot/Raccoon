@@ -305,6 +305,8 @@ pub struct LayoutBox {
     pub frame: bool,
     /// Buttons: content is centred vertically in a taller box.
     pub center_v: bool,
+    /// Buttons: `width: auto` means as wide as the content, even as a block.
+    pub shrinks: bool,
     /// Form controls: their baseline is their text's, even though they
     /// clip it (overflow would otherwise put it at the bottom edge).
     pub text_baseline: bool,
@@ -369,6 +371,7 @@ impl LayoutBox {
             widget: None,
             frame: false,
             center_v: false,
+            shrinks: false,
             text_baseline: false,
             baseline_from_bottom: None,
             spinner: false,
@@ -553,6 +556,8 @@ impl FloatCtx {
 pub enum WidthMode {
     /// Fill the containing block (normal-flow blocks).
     Fill,
+    /// A normal-flow block as wide as its content (buttons).
+    Fit,
     /// Shrink-to-fit (floats, inline-blocks, absolutely positioned boxes).
     Shrink,
     /// Use this exact border-box width.
@@ -716,7 +721,7 @@ impl LayoutBox {
                     }
                     _ => {
                         let avail = (c.cb_w - self.margin.h() - edges_h).max(0.0);
-                        let w = if c.width == WidthMode::Shrink || self.kind == BoxKind::Table || s.width_kw != 0 {
+                        let w = if matches!(c.width, WidthMode::Shrink | WidthMode::Fit) || self.kind == BoxKind::Table || s.width_kw != 0 {
                             let (mn, mx) = self.intrinsic(ctx);
                             let outer_extra = self.margin.h() + edges_h;
                             let mn = (mn - outer_extra).max(0.0);
@@ -740,7 +745,7 @@ impl LayoutBox {
         };
 
         // Auto margins (centering) for normal-flow blocks with a definite width.
-        if c.width == WidthMode::Fill && !self.inline_level {
+        if matches!(c.width, WidthMode::Fill | WidthMode::Fit) && !self.inline_level {
             let free = c.cb_w - content_w - edges_h - self.margin.h();
             let (ml_auto, mr_auto) = (s.margin[3].is_none(), s.margin[1].is_none());
             if free > 0.0 {
@@ -1090,7 +1095,8 @@ impl LayoutBox {
                 (x0, w)
             };
             child.in_block_flow = true;
-            child.layout(ctx, Constraint { x: bx, y: child_y, cb_w: bw, cb_h: definite_h, width: WidthMode::Fill, height: None }, Some(floats), abs);
+            let mode = if child.shrinks { WidthMode::Fit } else { WidthMode::Fill };
+            child.layout(ctx, Constraint { x: bx, y: child_y, cb_w: bw, cb_h: definite_h, width: mode, height: None }, Some(floats), abs);
             // The child may have absorbed its own first child's margin.
             let new_mt = child.margin.t;
             let bb = child.border_box();

@@ -151,6 +151,7 @@ impl Browser {
     pub(super) fn on_tell(&mut self, tab: u64, tell: Tell) {
         match tell {
             Tell::Changed => {}
+            Tell::Dialog(d) => return self.put_dialog(tab, d),
             Tell::Ask(ask) => {
                 let i = self.tab_by_id(tab);
                 let report = i.and_then(|i| self.tabs[i].report.clone());
@@ -168,6 +169,15 @@ impl Browser {
     pub(super) fn notify(&mut self, tab: u64, title: String, body: String) {
         let Some(site) = self.tab_by_id(tab).and_then(|i| self.tabs[i].url()?.host_str().map(str::to_owned)) else { return };
         self.shield.toasts.push(Toast { title: format!("{title}  ({site})"), body, until: Instant::now() + TOAST });
+        if self.shield.toasts.len() > 4 {
+            self.shield.toasts.remove(0);
+        }
+        self.request_redraw();
+    }
+
+    /// A message of the browser itself.
+    pub(super) fn toast(&mut self, title: &str, body: &str) {
+        self.shield.toasts.push(Toast { title: title.into(), body: body.into(), until: Instant::now() + TOAST });
         if self.shield.toasts.len() > 4 {
             self.shield.toasts.remove(0);
         }
@@ -346,7 +356,7 @@ impl Browser {
         }
     }
 
-    fn wrap(&mut self, size: f32, text: &str, max: f32) -> Vec<String> {
+    pub(super) fn wrap(&mut self, size: f32, text: &str, max: f32) -> Vec<String> {
         let face = self.ui_face;
         let mut out = vec![String::new()];
         for word in text.split(' ') {
@@ -357,11 +367,28 @@ impl Browser {
             } else {
                 out.push(word.to_owned());
             }
+            // A word longer than a line (an address, a path) is broken.
+            while self.text_width(face, size, out.last().unwrap()) > max {
+                let long = out.pop().unwrap();
+                let mut cut = long.len();
+                while let Some((i, _)) = long[..cut].char_indices().next_back().filter(|(i, _)| *i > 0) {
+                    cut = i;
+                    if self.text_width(face, size, &long[..cut]) <= max {
+                        break;
+                    }
+                }
+                let rest = long[cut..].to_owned();
+                out.push(long[..cut].to_owned());
+                if rest.is_empty() {
+                    break;
+                }
+                out.push(rest);
+            }
         }
         out
     }
 
-    fn card_shadow(&mut self, r: Rect) {
+    pub(super) fn card_shadow(&mut self, r: Rect) {
         let s = self.scale;
         for (k, a) in [(10.0, 14u8), (5.0, 22), (2.0, 30)] {
             let g = k * s;

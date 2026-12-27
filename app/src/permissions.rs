@@ -8,7 +8,7 @@
 //! the user, whose answer holds for that site.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -184,6 +184,29 @@ pub enum Tell {
     /// There is something new in the report.
     Changed,
     Ask(Arc<Ask>),
+    /// The page waits in alert(), confirm() or prompt().
+    Dialog(Dialog),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+}
+
+/// A message box a page put up. It is answered when it is dropped, at the
+/// latest: no script waits for a window that is not there.
+#[derive(Debug, Clone)]
+pub struct Dialog {
+    pub kind: DialogKind,
+    pub origin: String,
+    pub text: String,
+    pub value: String,
+    /// The page has put up others before.
+    pub again: bool,
+    /// None: cancelled. Dropping the sender does the same.
+    pub answer: std::sync::mpsc::Sender<Option<String>>,
 }
 
 type Teller = Arc<dyn Fn(Tell) + Send + Sync>;
@@ -219,6 +242,10 @@ pub struct Report {
     meter: Mutex<Meter>,
     /// Scripts run slower: too much work, and no yes to it.
     throttled: AtomicBool,
+    /// How many message boxes the page has put up, and whether the user has
+    /// had enough of them.
+    dialogs: AtomicU32,
+    pub quiet: AtomicBool,
 }
 
 impl std::fmt::Debug for Report {
@@ -231,7 +258,7 @@ const MAX_HOSTS: usize = 400;
 
 impl Report {
     pub fn new(tell: Teller) -> Arc<Report> {
-        Arc::new(Report { inner: Default::default(), tell, meter: Mutex::new(Meter::new()), throttled: AtomicBool::new(false) })
+        Arc::new(Report { inner: Default::default(), tell, meter: Mutex::new(Meter::new()), throttled: AtomicBool::new(false), dialogs: AtomicU32::new(0), quiet: AtomicBool::new(false) })
     }
 
     /// The page the report is about.
@@ -322,6 +349,25 @@ impl Report {
             (self.tell)(Tell::Ask(ask.clone()));
         }
         ask
+    }
+
+    /// Put up a message box and wait for the user. None: cancelled, or
+    /// nobody can see it.
+    pub fn dialog(&self, kind: DialogKind, text: &str, value: &str, stop: &AtomicBool) -> Option<String> {
+        if self.quiet.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (answer, answered) = std::sync::mpsc::channel();
+        let again = self.dialogs.fetch_add(1, Ordering::Relaxed) > 0;
+        let cut = |s: &str| s.chars().filter(|c| *c == '\n' || !c.is_control()).take(5000).collect::<String>();
+        (self.tell)(Tell::Dialog(Dialog { kind, origin: self.origin(), text: cut(text), value: cut(value), again, answer }));
+        loop {
+            match answered.recv_timeout(Duration::from_millis(100)) {
+                Ok(a) => return a,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !stop.load(Ordering::Relaxed) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     /// After an answer: what is listed as being asked is settled.

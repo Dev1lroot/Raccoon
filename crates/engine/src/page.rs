@@ -80,6 +80,8 @@ pub struct Page {
     root: Option<LayoutBox>,
     display_list: Option<DisplayList>,
     selection: Option<crate::selection::Selection>,
+    /// Text searched for in the page, and which match is the current one.
+    find: Option<(String, usize)>,
     viewport: (f32, f32),
     pub content_height: f32,
     dirty: bool,
@@ -430,6 +432,7 @@ impl Page {
             root: None,
             display_list: None,
             selection: None,
+            find: None,
             viewport: (0.0, 0.0),
             content_height: 0.0,
             dirty: true,
@@ -1666,6 +1669,134 @@ impl Page {
         }
     }
 
+    /// The text of `node` as it is shown (`innerText`): without what is
+    /// hidden, spaces collapsed, a line for each block. None if the element
+    /// itself is not shown.
+    pub fn inner_text(&self, node: NodeId) -> Option<String> {
+        use crate::style::{Display, WhiteSpace};
+        let styles = self.styles.as_ref()?;
+        let of = |n: NodeId| styles.nodes.get(n.0 as usize).and_then(|s| s.as_ref());
+        of(node)?;
+        #[derive(Default)]
+        struct Out {
+            text: String,
+            space: bool,
+            /// Line breaks owed before the next character.
+            breaks: usize,
+        }
+        impl Out {
+            fn settle(&mut self) {
+                if self.breaks > 0 && !self.text.is_empty() {
+                    self.text.extend(std::iter::repeat_n('\n', self.breaks));
+                } else if self.space && !self.text.is_empty() && !self.text.ends_with(['\n', '\t']) {
+                    self.text.push(' ');
+                }
+                (self.breaks, self.space) = (0, false);
+            }
+            fn owe(&mut self, n: usize) {
+                (self.breaks, self.space) = (self.breaks.max(n), false);
+            }
+        }
+        let mut out = Out::default();
+        enum Step {
+            Enter(NodeId),
+            Owe(usize),
+            Tab,
+        }
+        let mut todo = vec![Step::Enter(node)];
+        while let Some(step) = todo.pop() {
+            let n = match step {
+                Step::Enter(n) => n,
+                Step::Owe(k) => {
+                    out.owe(k);
+                    continue;
+                }
+                Step::Tab => {
+                    out.settle();
+                    out.text.push('\t');
+                    continue;
+                }
+            };
+            match &self.doc.node(n).data {
+                crate::dom::NodeData::Text(t) => {
+                    let Some(st) = self.doc.node(n).parent.and_then(of).filter(|s| !s.visibility_hidden) else { continue };
+                    for c in t.chars() {
+                        match c {
+                            '\n' if matches!(st.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine) => {
+                                out.space = false;
+                                out.settle();
+                                out.text.push('\n');
+                            }
+                            ' ' | '\n' | '\t' | '\r' | '\u{c}' if st.white_space.collapses_spaces() => out.space = out.breaks == 0,
+                            _ => {
+                                out.settle();
+                                out.text.push(c);
+                            }
+                        }
+                    }
+                }
+                crate::dom::NodeData::Element(e) => {
+                    let Some(st) = of(n) else { continue };
+                    match e.name.as_str() {
+                        "br" => {
+                            out.space = false;
+                            out.settle();
+                            out.text.push('\n');
+                            continue;
+                        }
+                        "script" | "style" | "textarea" | "input" | "select" | "video" | "audio" | "iframe" | "canvas" if n != node => continue,
+                        _ => {}
+                    }
+                    let lines = match st.display {
+                        _ if n == node => 0,
+                        _ if e.name == "p" => 2,
+                        Display::Block | Display::Flex | Display::Grid | Display::Table | Display::ListItem | Display::TableCaption | Display::TableRow => 1,
+                        _ => 0,
+                    };
+                    if lines > 0 {
+                        out.owe(lines);
+                        todo.push(Step::Owe(lines));
+                    }
+                    // A tab between the cells of a row.
+                    if st.display == Display::TableCell && n != node {
+                        let next = self.doc.node(n).parent.is_some_and(|p| {
+                            let k = &self.doc.node(p).children;
+                            k.iter().position(|&x| x == n).is_some_and(|i| k[i + 1..].iter().any(|&x| of(x).is_some_and(|s| s.display == Display::TableCell)))
+                        });
+                        if next {
+                            todo.push(Step::Tab);
+                        }
+                    }
+                    todo.extend(self.doc.node(n).children.iter().rev().map(|&c| Step::Enter(c)));
+                }
+                _ => {}
+            }
+        }
+        Some(out.text)
+    }
+
+    /// Mark every place that shows `query`, `current` as the one the user
+    /// is at. None: stop searching.
+    pub fn set_find(&mut self, query: Option<(String, usize)>) {
+        if self.find != query {
+            self.find = query;
+            self.display_list = None;
+        }
+    }
+
+    /// Where the text searched for is: one rectangle for each match, in
+    /// page coordinates.
+    pub fn found(&self) -> Vec<crate::layout::Rect> {
+        let (Some((q, _)), Some(root)) = (&self.find, &self.root) else { return Vec::new() };
+        let mut out: Vec<crate::layout::Rect> = Vec::new();
+        for f in crate::selection::find(root, q) {
+            if f.nth == out.len() {
+                out.push(crate::layout::Rect { x: f.x0, y: f.line.y, w: f.x1 - f.x0, h: f.line.h });
+            }
+        }
+        out
+    }
+
     /// The selection as DOM points: (anchor node, char offset, focus node,
     /// char offset).
     pub fn dom_selection(&self) -> Option<(NodeId, usize, NodeId, usize)> {
@@ -1735,6 +1866,18 @@ impl Page {
     /// Highlight colours for the selected frags (::selection, inherited).
     fn selection_paint(&self) -> paint::SelPaint {
         let mut out = paint::SelPaint::new();
+        if let (Some((q, cur)), Some(root)) = (&self.find, &self.root) {
+            for f in crate::selection::find(root, q) {
+                // The text keeps its colour, so the marks have to suit it.
+                let (r, g, b) = match (f.nth == *cur, f.light) {
+                    (true, false) => (0xff, 0x96, 0x32),
+                    (false, false) => (0xff, 0xe9, 0x4d),
+                    (true, true) => (0xc2, 0x50, 0x00),
+                    (false, true) => (0x6b, 0x5a, 0x00),
+                };
+                out.entry(f.frag).or_default().push((f.x0, f.x1, crate::values::Color::rgb(r, g, b), None));
+            }
+        }
         let (Some(sel), Some(root)) = (&self.selection, &self.root) else { return out };
         let runs = crate::selection::runs(root);
         let styles = self.styles.as_ref();
@@ -1751,7 +1894,7 @@ impl Page {
                     n = self.doc.node(x).parent;
                 }
             }
-            out.insert(r.frag as *const crate::layout::Frag as usize, (x0, x1, colors.0, colors.1));
+            out.entry(r.frag as *const crate::layout::Frag as usize).or_default().push((x0, x1, colors.0, colors.1));
         }
         out
     }

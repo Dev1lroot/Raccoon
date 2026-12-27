@@ -87,13 +87,13 @@ impl Loader {
     pub fn document(&self, id: NavId, url: Url, referrer: Option<&Url>, scripts: bool) {
         self.navigate(id, url, referrer, None, scripts);
     }
-    /// Load a document; `body`: by submitting a urlencoded form.
-    pub fn navigate(&self, id: NavId, url: Url, referrer: Option<&Url>, body: Option<Vec<u8>>, scripts: bool) {
+    /// Load a document; `form`: by submitting one.
+    pub fn navigate(&self, id: NavId, url: Url, referrer: Option<&Url>, form: Option<crate::content::FormBody>, scripts: bool) {
         let req = raccoon_net::Request {
             url: url.clone(),
-            method: if body.is_some() { "POST" } else { "GET" }.into(),
-            headers: body.iter().map(|_| ("Content-Type".into(), "application/x-www-form-urlencoded".into())).collect(),
-            body,
+            method: if form.is_some() { "POST" } else { "GET" }.into(),
+            headers: form.iter().map(|f| ("Content-Type".into(), f.content_type.clone())).collect(),
+            body: form.map(|f| f.body),
             dest: if frames::is_frame(id.tab) { raccoon_net::Dest::Frame } else { raccoon_net::Dest::Document },
             referrer: referrer.cloned(),
             mode: raccoon_net::Mode::NoCors,

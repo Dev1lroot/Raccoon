@@ -7,6 +7,7 @@
 //! profile.key   the master key, wrapped with a key derived from the
 //!               user's password (Argon2id)
 //! history.db    SQLite: one encrypted row per visited URL
+//! bookmarks.db  SQLite: one encrypted row per bookmark
 //! forms.db      SQLite: saved logins and form entries, one encrypted row each
 //! plugins.enc   the enabled plugins and the SHA-256 of their files
 //! ```
@@ -274,12 +275,19 @@ pub struct Login {
     pub password: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bookmark {
+    pub url: String,
+    pub title: String,
+}
+
 pub struct Profile {
     pub name: String,
     dir: PathBuf,
     keys: Keys,
     history: Option<Connection>,
     forms: Option<Connection>,
+    marks: Option<Connection>,
 }
 
 fn now_unix() -> u64 {
@@ -318,7 +326,7 @@ impl Profile {
         let mut master = Zeroizing::new([0u8; 32]);
         getrandom::getrandom(master.as_mut()).map_err(|e| e.to_string())?;
         write_key_file(&dir.join(KEY_FILE), password, &master)?;
-        Ok(Profile { name: name.to_owned(), keys: Keys::derive(&master), dir, history: None, forms: None })
+        Ok(Profile { name: name.to_owned(), keys: Keys::derive(&master), dir, history: None, forms: None, marks: None })
     }
 
     /// Unlock an existing profile.
@@ -328,7 +336,7 @@ impl Profile {
         }
         let dir = profiles_dir().ok_or("no config directory")?.join(name);
         let master = read_master(&dir.join(KEY_FILE), password)?;
-        Ok(Profile { name: name.to_owned(), keys: Keys::derive(&master), dir, history: None, forms: None })
+        Ok(Profile { name: name.to_owned(), keys: Keys::derive(&master), dir, history: None, forms: None, marks: None })
     }
 
     /// Re-wrap the master key with a new password. No data is rewritten.
@@ -363,6 +371,54 @@ impl Profile {
             )?);
         }
         Ok(self.forms.as_ref().unwrap())
+    }
+
+    // -- bookmarks ------------------------------------------------------
+
+    fn marks_db(&mut self) -> Result<&Connection, String> {
+        if self.marks.is_none() {
+            self.marks = Some(open_db(
+                &self.dir.join("bookmarks.db"),
+                "CREATE TABLE IF NOT EXISTS bookmarks(id INTEGER PRIMARY KEY, tag BLOB NOT NULL UNIQUE, data BLOB NOT NULL);",
+            )?);
+        }
+        Ok(self.marks.as_ref().unwrap())
+    }
+
+    pub fn add_bookmark(&mut self, url: &str, title: &str) -> Result<(), String> {
+        let tag = self.keys.tag("bookmark", url);
+        let data = self.keys.seal(&aad("bookmarks", &tag), &[url, title])?;
+        self.marks_db()?
+            .execute("INSERT INTO bookmarks(tag, data) VALUES (?1, ?2) ON CONFLICT(tag) DO UPDATE SET data = excluded.data", params![tag, data])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remove_bookmark(&mut self, url: &str) -> Result<(), String> {
+        let tag = self.keys.tag("bookmark", url);
+        self.marks_db()?.execute("DELETE FROM bookmarks WHERE tag = ?1", params![tag]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn is_bookmarked(&mut self, url: &str) -> Result<bool, String> {
+        let tag = self.keys.tag("bookmark", url);
+        self.marks_db()?.query_row("SELECT 1 FROM bookmarks WHERE tag = ?1", params![tag], |_| Ok(())).optional().map(|r| r.is_some()).map_err(|e| e.to_string())
+    }
+
+    /// The newest first.
+    pub fn bookmarks(&mut self) -> Result<Vec<Bookmark>, String> {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = {
+            let db = self.marks_db()?;
+            let mut st = db.prepare("SELECT tag, data FROM bookmarks ORDER BY id DESC").map_err(|e| e.to_string())?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+            it.filter_map(Result::ok).collect()
+        };
+        Ok(rows
+            .iter()
+            .filter_map(|(t, d)| self.keys.open(&aad("bookmarks", t), d))
+            .filter(|f| f.len() >= 2)
+            .map(|f| Bookmark { url: f[0].clone(), title: f[1].clone() })
+            .collect())
     }
 
     // -- history --------------------------------------------------------

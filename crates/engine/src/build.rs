@@ -278,6 +278,7 @@ impl<'a> Builder<'a> {
             return b;
         }
         b.center_v = name == "button";
+        b.shrinks = b.center_v;
         if matches!(kind, BoxKind::Flex | BoxKind::Grid) {
             self.build_flex_items(&mut b, node);
             return b;
@@ -927,7 +928,10 @@ impl<'a> Builder<'a> {
                     let ifc = self.build_ifc(&bs, bitems, &mut btn.children);
                     btn.ifc = Some(Box::new(ifc));
                     extra.push(Item::Atomic(btn));
-                    text = if el.attr("multiple").is_some() { "No files selected." } else { "No file selected." }.into();
+                    text = match self.doc.chosen_files.get(&node) {
+                        Some(names) => names.clone(),
+                        None => if el.attr("multiple").is_some() { "No files selected." } else { "No file selected." }.into(),
+                    };
                     let mut s2 = (*style).clone();
                     s2.border_width = [0.0; 4];
                     s2.background_color = Color::TRANSPARENT;

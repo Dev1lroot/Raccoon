@@ -46,7 +46,7 @@ pub(super) struct FrameHost {
     pub place: Place,
     pub frozen: Arc<AtomicBool>,
     /// This thread is to end.
-    stop: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
     /// What `VIRTUAL + i` means: a frame and a node in it (-1: its page).
     regions: Vec<(NodeId, i64)>,
 }
@@ -221,7 +221,7 @@ impl Doc {
         }
     }
 
-    pub(super) fn go_frame(&mut self, n: NodeId, url: Url, referrer: Option<Url>, post: Option<Vec<u8>>) {
+    pub(super) fn go_frame(&mut self, n: NodeId, url: Url, referrer: Option<Url>, post: Option<FormBody>) {
         if !matches!(url.scheme(), "http" | "https" | "data" | "blob" | "file") || (url.scheme() == "file" && self.page.url.scheme() != "file") {
             return;
         }
@@ -492,14 +492,14 @@ impl Content {
                 self.frame_clipboard = Some(window);
                 self.send(Update::ReadClipboard);
             }
-            u @ (Update::Hover { .. } | Update::Copy(_) | Update::FormSubmitted { .. } | Update::Playing(_)) => self.send(u),
+            u @ (Update::Hover { .. } | Update::Copy(_) | Update::FormSubmitted { .. } | Update::Playing(_) | Update::PickFiles { .. } | Update::Notice(_)) => self.send(u),
             _ => {}
         }
     }
 
     /// Follow a link or submit a form into another window (`target`).
     /// False if it is for this one.
-    pub(super) fn go_target(&mut self, target: &str, url: &Url, referrer: &Option<Url>, post: &Option<Vec<u8>>) -> bool {
+    pub(super) fn go_target(&mut self, target: &str, url: &Url, referrer: &Option<Url>, post: &Option<FormBody>) -> bool {
         let place = &self.place;
         let to = match target.to_ascii_lowercase().as_str() {
             "" | "_self" | "_blank" => return false,

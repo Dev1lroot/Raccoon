@@ -96,7 +96,7 @@ fn check(out: &[Update]) {
     });
     let (url, post) = post.expect("form did not navigate");
     assert_eq!(url.path(), "/login");
-    assert_eq!(String::from_utf8(post.expect("not a POST")).unwrap(), "user=alice&pw=pw+12345");
+    assert_eq!(String::from_utf8(post.expect("not a POST").body).unwrap(), "user=alice&pw=pw+12345");
 }
 
 #[test]

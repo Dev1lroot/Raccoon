@@ -177,8 +177,9 @@ pub struct DisplayList {
     pub clear: bool,
 }
 
-/// Selected text to highlight: frag address → (x0, x1, background, text colour).
-pub type SelPaint = std::collections::HashMap<usize, (f32, f32, Color, Option<Color>)>;
+/// Text to highlight (selected or found): frag address → (x0, x1,
+/// background, text colour) of each part.
+pub type SelPaint = std::collections::HashMap<usize, Vec<(f32, f32, Color, Option<Color>)>>;
 
 struct Painter<'a> {
     sel: &'a SelPaint,
@@ -1240,7 +1241,7 @@ impl<'a> Painter<'a> {
                         continue;
                     }
                     let mut color = s.text_fill.unwrap_or(s.color).with_alpha_mul(opacity);
-                    if let Some(&(x0, x1, bg, fg)) = self.sel.get(&(f as *const Frag as usize)) {
+                    for &(x0, x1, bg, fg) in self.sel.get(&(f as *const Frag as usize)).into_iter().flatten() {
                         let m = tsd.metrics;
                         let top = baseline - m.ascent;
                         self.out.push(DisplayItem::Rect { rect: Rect::new(x0, top, x1 - x0, m.ascent + m.descent), color: bg.with_alpha_mul(opacity), radii: [0.0; 4], blur: 0.0 });

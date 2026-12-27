@@ -15,6 +15,7 @@ use isolation::{Context, Gate};
 pub use url::Url;
 
 pub mod app_files;
+pub mod download;
 mod isolation;
 pub mod privacy;
 pub mod tls;
@@ -43,11 +44,13 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// A document whose scripts must not run.
     pub inert: bool,
+    /// Not shown but being saved: the number of the download.
+    pub download: Option<u64>,
 }
 
 impl Default for Response {
     fn default() -> Response {
-        Response { url: Url::parse("about:blank").unwrap(), status: 200, content_type: String::new(), body: Vec::new(), shared: false, opaque: false, headers: Vec::new(), inert: false }
+        Response { url: Url::parse("about:blank").unwrap(), status: 200, content_type: String::new(), body: Vec::new(), shared: false, opaque: false, headers: Vec::new(), inert: false, download: None }
     }
 }
 
@@ -269,7 +272,7 @@ fn file_url(url: &Url) -> Result<Response, String> {
     Ok(Response { url: url.clone(), status: 200, content_type: type_of_extension(&ext).into(), body, ..Response::default() })
 }
 
-fn type_of_extension(ext: &str) -> &'static str {
+pub fn type_of_extension(ext: &str) -> &'static str {
     match ext {
         "html" | "htm" | "xhtml" => "text/html",
         "pug" | "jade" => "text/x-pug",
@@ -417,6 +420,10 @@ pub fn request(r: &Request) -> Result<Response, String> {
             inner_req.referrer = None;
             inner_req.dest = Dest::Document;
             let resp = request(&inner_req)?;
+            if let Some(id) = resp.download {
+                download::cancel(id);
+                return Err("this address is a file to download, not a page".into());
+            }
             let mime = resp.mime();
             Ok(Response {
                 url: Url::parse(&format!("inspect:{}", resp.url)).map_err(|e| e.to_string())?,
@@ -598,10 +605,22 @@ fn http_request(r: &Request) -> Result<Response, String> {
             return Err(format!("{} does not allow other pages to show it in a frame.", url.host_str().unwrap_or("This site")));
         }
         let ct = resp.header("content-type").unwrap_or("").to_owned();
+        if top_level && (200..300).contains(&status) {
+            if let Some(name) = download::name_if_wanted(&url, &ct, resp.header("content-disposition")) {
+                // The length of a compressed body is not that of the file.
+                let total = resp.header("content-length").filter(|_| resp.header("content-encoding").is_none()).and_then(|n| n.trim().parse().ok());
+                let id = download::save(&url, &name, total, resp.into_reader())?;
+                return Ok(Response { url, status, content_type: ct, download: Some(id), ..Response::default() });
+            }
+            // Played from its address, in parts: not loaded here as a whole.
+            if ct.starts_with("video/") || ct.starts_with("audio/") {
+                return Ok(Response { url, status, content_type: ct, ..Response::default() });
+            }
+        }
         let headers = if gate.opaque() { Vec::new() } else { isolation::visible_headers(&resp, gate.crossed, gate.credentials()) };
         let mut data = Vec::new();
         resp.into_reader().take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
-        return Ok(Response { url, status, content_type: ct, body: data, shared, opaque: gate.opaque(), headers, inert: false });
+        return Ok(Response { url, status, content_type: ct, body: data, shared, opaque: gate.opaque(), headers, inert: false, download: None });
     }
     Err("too many redirects".into())
 }

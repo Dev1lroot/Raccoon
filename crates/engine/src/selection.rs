@@ -34,6 +34,8 @@ pub struct Run<'a> {
     pub glyphs: &'a [ShapedGlyph],
     pub text: &'a str,
     pub node: NodeId,
+    /// Light text, so on a dark background.
+    light: bool,
 }
 
 impl Run<'_> {
@@ -70,8 +72,13 @@ impl Run<'_> {
 
 /// Text runs of `root` in tree order (selectable text only).
 pub fn runs(root: &LayoutBox) -> Vec<Run<'_>> {
-    fn walk<'a>(b: &'a LayoutBox, block: &mut usize, out: &mut Vec<Run<'a>>) {
-        if b.style.user_select_none {
+    collect(root, false)
+}
+
+/// All text of `root` in tree order, also what cannot be selected.
+fn collect(root: &LayoutBox, all: bool) -> Vec<Run<'_>> {
+    fn walk<'a>(b: &'a LayoutBox, all: bool, block: &mut usize, out: &mut Vec<Run<'a>>) {
+        if b.style.user_select_none && !all {
             return;
         }
         if let Some(ifc) = &b.ifc {
@@ -81,21 +88,90 @@ pub fn runs(root: &LayoutBox) -> Vec<Run<'_>> {
                 for f in &line.frags {
                     if let Frag::Text { x, w, glyphs, ts, node, text, .. } = f {
                         let st = &ifc.text_styles[*ts as usize].style;
-                        if st.user_select_none || st.visibility_hidden || text.is_empty() {
+                        if (st.user_select_none && !all) || st.visibility_hidden || text.is_empty() {
                             continue;
                         }
-                        out.push(Run { frag: f, line: line.rect, block: id, x: *x, w: *w, glyphs, text, node: *node });
+                        out.push(Run { frag: f, line: line.rect, block: id, x: *x, w: *w, glyphs, text, node: *node, light: st.color.r as u32 + st.color.g as u32 + st.color.b as u32 > 3 * 150 });
                     }
                 }
             }
         }
         for c in &b.children {
-            walk(c, block, out);
+            walk(c, all, block, out);
         }
     }
     let mut out = Vec::new();
     let mut block = 0;
-    walk(root, &mut block, &mut out);
+    walk(root, all, &mut block, &mut out);
+    out
+}
+
+/// One piece of a match of the text searched for: a match that spans words
+/// has one for each.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    /// Which match, from 0 in reading order.
+    pub nth: usize,
+    /// Address of the `Frag` it lies in.
+    pub frag: usize,
+    pub line: Rect,
+    pub x0: f32,
+    pub x1: f32,
+    /// Its text is light.
+    pub light: bool,
+}
+
+/// Every place where the page shows `query`, without regard to case or how
+/// lines are broken. Matches do not reach from one paragraph into the next.
+pub fn find(root: &LayoutBox, query: &str) -> Vec<Found> {
+    // (character, run, index of the character in it)
+    type C = (char, usize, usize);
+    let fold = |t: &str| -> Vec<char> { t.chars().flat_map(char::to_lowercase).map(|c| if c.is_whitespace() { ' ' } else { c }).collect() };
+    let mut q = fold(&query.split_whitespace().collect::<Vec<_>>().join(" "));
+    // Spaces at the ends count: "a " does not find "ab".
+    if !q.is_empty() && query.ends_with(char::is_whitespace) {
+        q.push(' ');
+    }
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let runs = collect(root, true);
+    let mut text: Vec<C> = Vec::new();
+    for (i, r) in runs.iter().enumerate() {
+        if let Some(p) = i.checked_sub(1).map(|p| &runs[p]) {
+            if p.block != r.block {
+                text.push(('\n', usize::MAX, 0));
+            } else if p.line != r.line || r.x > p.x + p.w + 0.5 {
+                text.push((' ', usize::MAX, 0));
+            }
+        }
+        for (k, c) in r.text.chars().enumerate() {
+            text.extend(c.to_lowercase().map(|c| (if c.is_whitespace() { ' ' } else { c }, i, k)));
+        }
+    }
+    let mut out = Vec::new();
+    let (mut at, mut nth) = (0, 0);
+    while at + q.len() <= text.len() {
+        let hit = &text[at..at + q.len()];
+        if !hit.iter().zip(&q).all(|(t, c)| t.0 == *c) {
+            at += 1;
+            continue;
+        }
+        let mut k = 0;
+        while k < hit.len() {
+            let (_, run, first) = hit[k];
+            let mut last = first;
+            while k < hit.len() && hit[k].1 == run {
+                last = hit[k].2;
+                k += 1;
+            }
+            if let Some(r) = runs.get(run) {
+                out.push(Found { nth, frag: r.frag as *const Frag as usize, line: r.line, x0: r.x_of(first), x1: r.x_of(last + 1), light: r.light });
+            }
+        }
+        nth += 1;
+        at += q.len();
+    }
     out
 }
 

@@ -49,10 +49,20 @@ struct Port {
     waiting: VecDeque<Msg>,
 }
 
+/// One `BroadcastChannel` object. `key` names the channel, with who may
+/// be on it.
+struct Channel {
+    id: u64,
+    key: String,
+    window: WinId,
+    tx: Sender<Cmd>,
+}
+
 #[derive(Default)]
 struct Registry {
     windows: HashMap<WinId, Window>,
     ports: HashMap<u64, Port>,
+    channels: Vec<Channel>,
 }
 
 fn reg() -> MutexGuard<'static, Registry> {
@@ -81,6 +91,7 @@ pub fn register(id: WinId, tx: Sender<Cmd>, parent: Option<WinId>, name: &str, c
 
 pub fn unregister(id: WinId) {
     let mut r = reg();
+    r.channels.retain(|c| c.window != id);
     let Some(w) = r.windows.remove(&id) else { return };
     if let Some(p) = w.parent.and_then(|p| r.windows.get_mut(&p)) {
         p.children.retain(|c| *c != id);
@@ -206,6 +217,29 @@ pub fn port_close(id: u64) {
     }
 }
 
+pub fn channel_open(key: String, window: WinId, tx: Sender<Cmd>) -> u64 {
+    let id = new_id();
+    reg().channels.push(Channel { id, key, window, tx });
+    id
+}
+
+/// Send to all the others on the channel of `id`; they get it like a
+/// message to a port with their number.
+pub fn channel_post(id: u64, msg: Msg) {
+    let mut r = reg();
+    let Some(key) = r.channels.iter().find(|c| c.id == id).map(|c| c.key.clone()) else { return };
+    r.channels.retain(|c| c.id == id || c.key != key || c.tx.send(Cmd::PortMessage { port: c.id, msg: msg.clone() }).is_ok());
+}
+
+pub fn channel_close(id: u64) {
+    reg().channels.retain(|c| c.id != id);
+}
+
+/// The document of `window` is gone.
+pub fn channels_drop(window: WinId) {
+    reg().channels.retain(|c| c.window != window);
+}
+
 /// What `<iframe sandbox>` leaves a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sandbox {
@@ -215,10 +249,11 @@ pub struct Sandbox {
     pub forms: bool,
     pub popups: bool,
     pub top_navigation: bool,
+    pub downloads: bool,
 }
 
 impl Sandbox {
-    pub const NONE: Sandbox = Sandbox { scripts: true, same_origin: true, forms: true, popups: true, top_navigation: true };
+    pub const NONE: Sandbox = Sandbox { scripts: true, same_origin: true, forms: true, popups: true, top_navigation: true, downloads: true };
 
     pub fn parse(attr: Option<&str>) -> Sandbox {
         let Some(v) = attr else { return Sandbox::NONE };
@@ -229,6 +264,7 @@ impl Sandbox {
             forms: has("allow-forms"),
             popups: has("allow-popups"),
             top_navigation: has("allow-top-navigation") || has("allow-top-navigation-by-user-activation"),
+            downloads: has("allow-downloads"),
         }
     }
 
@@ -240,6 +276,7 @@ impl Sandbox {
             forms: self.forms && outer.forms,
             popups: self.popups && outer.popups,
             top_navigation: self.top_navigation && outer.top_navigation,
+            downloads: self.downloads && outer.downloads,
         }
     }
 }

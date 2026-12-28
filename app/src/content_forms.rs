@@ -119,14 +119,16 @@ impl Doc {
         self.page.doc.element(n)?.attr(name).map(str::to_owned)
     }
 
-    /// The `integrity` of the <link> that asks for the style sheet `u`.
-    pub(super) fn sheet_integrity(&self, u: &Url) -> Option<String> {
+    /// The `integrity` of the <link> that asks for the style sheet `u`, and
+    /// what the page's policies may know of the element.
+    pub(super) fn sheet_element(&self, u: &Url) -> (Option<String>, csp::Element) {
         let doc = &self.page.doc;
-        doc.descendants(NodeId::ROOT).into_iter().find_map(|n| {
-            let e = doc.element(n).filter(|e| e.name == "link")?;
-            let listed = e.attr("integrity").filter(|i| !i.trim().is_empty())?;
-            (self.page.base.join(e.attr("href")?.trim()).ok()? == *u).then(|| listed.to_owned())
-        })
+        let link = doc.descendants(NodeId::ROOT).into_iter().find(|&n| {
+            let Some(e) = doc.element(n).filter(|e| e.name == "link") else { return false };
+            e.attr("rel").is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet")) && e.attr("href").and_then(|h| self.page.base.join(h.trim()).ok()).is_some_and(|h| h == *u)
+        });
+        let Some(n) = link else { return Default::default() };
+        (self.attribute(n, "integrity").filter(|i| !i.trim().is_empty()), self.csp_element(n, true))
     }
 
     /// Let the user choose files for `n`, if it takes any.

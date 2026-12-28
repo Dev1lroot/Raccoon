@@ -257,8 +257,14 @@ html
   as `co.uk`.
 - HTTPS pages do not load scripts, styles, fonts or data over plain HTTP.
 - Storage belongs to one origin.
-- Not there yet: Content-Security-Policy, `integrity` checks and a process for
-  each site.
+- `Content-Security-Policy` is enforced, from headers and `<meta>`: sources
+  (also after redirects), nonces, hashes, `'strict-dynamic'`, `eval`, inline
+  handlers and `style=`, workers, frames, forms, `<base>`, `sandbox` and
+  `upgrade-insecure-requests`. Report-only policies are told to the page and
+  the console. Reports go to the site's server only at the Regular and Enhanced
+  privacy levels. Not enforced: Trusted Types, and a `<meta>` added by script.
+- `integrity` on scripts and style sheets is checked.
+- Not there yet: a process for each site.
 
 ## Viewers and developer tools
 
@@ -385,8 +391,7 @@ Cloudflare Turnstile work with their public test keys. Whether a real check
 lets you through is up to the service, which also looks at the address and at
 how unusual the browser is.
 
-Not yet: WebAssembly, service workers, Content-Security-Policy (other than
-`frame-ancestors`), an HTTP cache, HTTP/2, printing, restoring the
+Not yet: WebAssembly, service workers, an HTTP cache, HTTP/2, printing, restoring the
 last session, camera and microphone capture, headsets,
 full CSS Grid, parent/child margin collapsing.
 

@@ -25,6 +25,8 @@ gl = ["raccoon-gfx/gl"]
 webgpu = ["raccoon-gfx/webgpu"]
 
 [dependencies]
+# Reports of policy violations (MIT/Apache-2.0; cookie_store uses it too).
+serde_json = "1"
 raccoon-engine = { path = "../crates/engine" }
 raccoon-net = { path = "../crates/net" }
 raccoon-gfx = { path = "../crates/gfx", default-features = false }

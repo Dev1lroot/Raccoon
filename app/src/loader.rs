@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use raccoon_gfx::RgbaImage;
+use raccoon_net::csp::{self, Pass};
 use raccoon_net::{Response, Url};
 
 use crate::devtools::NetEntry;
@@ -53,6 +54,8 @@ struct Job {
     kind: Kind,
     /// Keeps the page's list of servers.
     watch: raccoon_net::Watcher,
+    /// The policies it is made under.
+    pass: Option<Pass>,
 }
 
 pub type Sink = Arc<dyn Fn(LoadEvent) + Send + Sync>;
@@ -81,7 +84,12 @@ impl Loader {
 
     fn send(&self, id: NavId, url: Url, referrer: Option<&Url>, kind: Kind) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { id, url, referrer: referrer.cloned(), kind, watch: raccoon_net::watcher() });
+            // What a frame shows is up to the page around it.
+            let pass = match kind {
+                Kind::Document(..) => frames::parent(id.tab).and_then(frames::csp).map(|csp| Pass { csp, el: Default::default(), kind: None }),
+                _ => csp::current(),
+            };
+            let _ = tx.send(Job { pass, id, url, referrer: referrer.cloned(), kind, watch: raccoon_net::watcher() });
         }
     }
 
@@ -159,8 +167,9 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                 Err(_) => return,
             }
         };
-        let Job { id, url, referrer, kind, watch } = job;
+        let Job { id, url, referrer, kind, watch, pass } = job;
         raccoon_net::watch(watch);
+        csp::enter(pass);
         let r = referrer.as_ref();
         // Results for a frame go straight to its thread.
         let framed = frames::is_frame(id.tab);
@@ -188,6 +197,7 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
         match kind {
             Kind::Document(req, scripts) => {
                 let result = raccoon_net::request(&req);
+                csp::enter(None);
                 let net = record(&req.method, "document", &url, &result);
                 let result = result.map(|r| crate::pug::render(r, scripts));
                 sink(LoadEvent::Document { id, requested: url, result });

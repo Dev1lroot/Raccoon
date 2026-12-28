@@ -249,10 +249,12 @@ pub fn supports(ty: &str, limits: &Limits, mse: bool) -> &'static str {
 /// Download a file in ranges, pausing while enough is buffered ahead.
 fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Option<Url>, cors: u32) {
     const CHUNK: u64 = 512 << 10;
+    let pass = raccoon_net::csp::current();
     let _ = std::thread::Builder::new()
         .name("raccoon-media-dl".into())
         .stack_size(512 << 10)
         .spawn(move || {
+            raccoon_net::csp::enter(pass);
             let mut src = Source {
                 feed: Feed::Both,
                 demux: demux::Demux::new(),

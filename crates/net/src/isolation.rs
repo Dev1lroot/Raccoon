@@ -92,42 +92,6 @@ pub fn third_party(url: &Url) -> bool {
     EMBEDDING.with(|e| e.borrow().iter().any(|a| !same_site(a, url)))
 }
 
-/// Does a `frame-ancestors` source cover `page`? `own` is the framed URL.
-fn ancestor_matches(source: &str, page: &Url, own: &Url) -> bool {
-    let s = source.to_ascii_lowercase();
-    match s.as_str() {
-        "*" => return matches!(page.scheme(), "http" | "https") || page.scheme() == own.scheme(),
-        "'self'" => return page.origin() == own.origin(),
-        "'none'" => return false,
-        _ => {}
-    }
-    if let Some(scheme) = s.strip_suffix(':') {
-        return page.scheme() == scheme;
-    }
-    let (scheme, rest) = s.split_once("://").map_or((None, s.as_str()), |(a, b)| (Some(a), b));
-    let scheme_ok = match scheme {
-        Some("http") => matches!(page.scheme(), "http" | "https"),
-        Some(x) => page.scheme() == x,
-        None => page.scheme() == own.scheme() || page.scheme() == "https",
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    let (host, port) = match host.rsplit_once(':') {
-        Some((h, p)) if p == "*" || p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
-        _ => (host, None),
-    };
-    let have = page.host_str().unwrap_or("").to_ascii_lowercase();
-    let host_ok = match host.strip_prefix("*.") {
-        Some(base) => have.strip_suffix(base).is_some_and(|h| h.ends_with('.')),
-        None => host == "*" || have == host,
-    };
-    let port_ok = match port {
-        Some("*") => true,
-        Some(p) => page.port_or_known_default().map(|v| v.to_string()).as_deref() == Some(p),
-        None => page.port().is_none(),
-    };
-    scheme_ok && host_ok && port_ok
-}
-
 /// May `url` be shown in a frame of `ancestors`? A page that says no is
 /// protected from being overlaid and clicked through (clickjacking).
 pub(crate) fn may_frame(url: &Url, ancestors: &[Url], csp: &[&str], xfo: &[&str]) -> bool {
@@ -140,7 +104,7 @@ pub(crate) fn may_frame(url: &Url, ancestors: &[Url], csp: &[&str], xfo: &[&str]
             }
             said = true;
             let sources: Vec<&str> = w.collect();
-            if !ancestors.iter().all(|a| sources.iter().any(|s| ancestor_matches(s, a, url))) {
+            if !ancestors.iter().all(|a| sources.iter().any(|s| crate::csp::covers(s, a, url, true))) {
                 return false;
             }
             break;

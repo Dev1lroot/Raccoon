@@ -111,6 +111,8 @@ pub struct Page {
     pub sheet_extra: HashMap<NodeId, String>,
     /// `document.adoptedStyleSheets`, concatenated.
     pub adopted_css: String,
+    /// Set, then call `rescan_stylesheets`.
+    pub style_gate: Option<StyleGate>,
 }
 
 fn resolve(base: &Url, href: &str) -> Option<Url> {
@@ -336,7 +338,10 @@ fn in_noscript(doc: &Document, n: NodeId) -> bool {
     false
 }
 
-fn scan_sheets(doc: &Document, base: &Url, scripting: bool, extra: &HashMap<NodeId, String>, adopted: &str) -> Vec<SheetSlot> {
+/// Says whether a `<style>` with this text may be used.
+pub type StyleGate = std::sync::Arc<dyn Fn(NodeId, &crate::dom::ElementData, &str) -> bool + Send + Sync>;
+
+fn scan_sheets(doc: &Document, base: &Url, gate: Option<&StyleGate>, scripting: bool, extra: &HashMap<NodeId, String>, adopted: &str) -> Vec<SheetSlot> {
         let mut slots = Vec::new();
         for n in doc.descendants(NodeId::ROOT) {
             let Some(e) = doc.element(n) else { continue };
@@ -348,6 +353,9 @@ fn scan_sheets(doc: &Document, base: &Url, scripting: bool, extra: &HashMap<Node
                 "style" => {
                     let media = e.attr("media").map(|m| css::parse_media_query_list(&css::parse_component_values(m)));
                     let mut text = doc.text_content(n);
+                    if gate.is_some_and(|g| !g(n, e, &text)) {
+                        continue;
+                    }
                     if let Some(x) = extra.get(&n) {
                         text.push('\n');
                         text.push_str(x);
@@ -407,7 +415,7 @@ impl Page {
                 }
             }
         }
-        let slots = scan_sheets(&doc, &base, false, &HashMap::new(), "");
+        let slots = scan_sheets(&doc, &base, None, false, &HashMap::new(), "");
         Page {
             url,
             base,
@@ -453,6 +461,7 @@ impl Page {
             scroll_regions: Vec::new(),
             sheet_extra: HashMap::new(),
             adopted_css: String::new(),
+            style_gate: None,
         }
     }
 
@@ -1285,7 +1294,7 @@ impl Page {
 
     /// Re-read `<style>`/`<link>` elements after scripts added or changed them.
     pub fn rescan_stylesheets(&mut self) {
-        self.slots = scan_sheets(&self.doc, &self.base, self.scripting, &self.sheet_extra, &self.adopted_css);
+        self.slots = scan_sheets(&self.doc, &self.base, self.style_gate.as_ref(), self.scripting, &self.sheet_extra, &self.adopted_css);
         self.sheet_generation += 1;
         self.cascade = None;
         self.dom_changed();

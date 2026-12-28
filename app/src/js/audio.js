@@ -3,7 +3,7 @@
 // Called with (H, P); the sound itself is made in audio/graph.rs, where
 // nodes and parameters go by number. Returns the interfaces.
 "use strict";
-const { G, Event, EventTarget, DOMException, EVENTS, USER_ACTIVATION, MessageChannel, HTMLMediaElement, reportError, fetchText } = P;
+const { G, Event, EventTarget, DOMException, EVENTS, USER_ACTIVATION, MessageChannel, HTMLMediaElement, reportError, fetchText, compiler } = P;
 const err = (name, m) => new DOMException(m, name);
 const num = (v, what) => { v = Number(v); if (!Number.isFinite(v)) throw new TypeError(what + " is not a finite floating-point value."); return v; };
 const later = f => setTimeout(() => { try { f(); } catch (e) { reportError(e); } }, 0);
@@ -535,8 +535,8 @@ class AudioWorklet {
     let u;
     try { u = new G.URL(String(url), G.document.baseURI).href; } catch (e) { return Promise.reject(err("SyntaxError", "'" + url + "' is not a valid URL")); }
     if (!this.__rc_seen.has(u)) this.__rc_seen.set(u, fetchText(u).then(code => {
-      const w = this.__rc_scope();
-      new w.Function('"use strict";' + code + "\n//# sourceURL=" + u)();
+      this.__rc_scope();
+      new this.__rc_make('"use strict";' + code + "\n//# sourceURL=" + u)();
     }, () => { this.__rc_seen.delete(u); throw err("AbortError", "The module cannot be loaded"); }));
     return this.__rc_seen.get(u);
   }
@@ -544,7 +544,8 @@ class AudioWorklet {
 hide(AudioWorklet.prototype, {
   scope() {
     if (this.__rc_w) return this.__rc_w;
-    const w = this.__rc_w = H.newRealm(), self = this, ctx = this.__rc_c;
+    const w = this.__rc_w = H.newRealm(); hide(this, { make: compiler(w) });
+    const self = this, ctx = this.__rc_c;
     w.AudioWorkletProcessor = class AudioWorkletProcessor {
       constructor() { const p = self.__rc_port; if (!p) throw new TypeError("Illegal constructor."); self.__rc_port = null; Object.defineProperty(this, "port", { value: p, enumerable: true }); }
     };

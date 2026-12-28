@@ -501,6 +501,7 @@ impl Content {
     /// False if it is for this one.
     pub(super) fn go_target(&mut self, target: &str, url: &Url, referrer: &Option<Url>, post: &Option<FormBody>) -> bool {
         let place = &self.place;
+        let top_navigation = self.doc.as_ref().map_or(place.sandbox.top_navigation, |d| d.borrow().frames.place.sandbox.top_navigation);
         let to = match target.to_ascii_lowercase().as_str() {
             "" | "_self" | "_blank" => return false,
             "_top" => frames::top(place.window),
@@ -520,7 +521,7 @@ impl Content {
         if to == place.window {
             return false;
         }
-        if place.sandbox.top_navigation || frames::parent(to).is_some() {
+        if top_navigation || frames::parent(to).is_some() {
             frames::send(to, Cmd::Go { url: url.clone(), referrer: referrer.clone(), post: post.clone(), replace: false });
         }
         true
@@ -528,16 +529,16 @@ impl Content {
 }
 
 /// Fetch a script while the calling script waits.
-fn fetch_script(url: Url, referrer: Url, mode: raccoon_net::Mode) -> Result<(Url, String), String> {
+fn fetch_script(url: Url, referrer: Url, mode: raccoon_net::Mode) -> Result<raccoon_net::Response, String> {
     use raccoon_net::{Credentials, Dest};
     let what = url.to_string();
     let req = raccoon_net::Request { url, method: "GET".into(), headers: Vec::new(), body: None, dest: Dest::Script, referrer: Some(referrer), mode, credentials: Credentials::Include };
-    let r = raccoon_net::request(&req)?;
+    let mut r = raccoon_net::request(&req)?;
     if r.status >= 400 {
         return Err(format!("{what}: HTTP {}", r.status));
     }
-    let text = raccoon_net::decode_text(&r.body, "text/javascript;charset=utf-8");
-    Ok((r.url, text))
+    r.body = raccoon_net::decode_text(&r.body, "text/javascript;charset=utf-8").into_bytes();
+    Ok(r)
 }
 
 impl Content {
@@ -545,13 +546,17 @@ impl Content {
     /// runtime with a worker's globals, and the script in it.
     pub(super) fn work(&mut self, url: Url, module: bool, code: Option<String>, referrer: Url) {
         raccoon_net::set_embedding(frames::ancestors(self.place.window));
+        // Under the policies of the page that wants it.
+        let outer = self.place.parent.and_then(frames::csp);
+        csp::enter(outer.clone().map(|csp| csp::Pass { csp, el: Default::default(), kind: Some(csp::Kind::Worker) }));
         let got = match code {
-            Some(code) => Ok((url.clone(), code)),
-            None => fetch_script(url.clone(), referrer.clone(), raccoon_net::Mode::Cors).and_then(|(to, code)| {
-                if to.origin() == referrer.origin() || to.scheme() == "data" { Ok((to, code)) } else { Err(format!("{to} is of another origin")) }
+            Some(_) if outer.is_some_and(|c| !c.allows_url(csp::Kind::Worker, &url, &url, &Default::default())) => Err("blocked by the page's Content-Security-Policy (worker-src)".into()),
+            Some(code) => Ok(raccoon_net::Response { url: url.clone(), body: code.into_bytes(), ..Default::default() }),
+            None => fetch_script(url.clone(), referrer.clone(), raccoon_net::Mode::Cors).and_then(|r| {
+                if r.url.origin() == referrer.origin() || r.url.scheme() == "data" { Ok(r) } else { Err(format!("{} is of another origin", r.url)) }
             }),
         };
-        let (url, code) = match got {
+        let r = match got {
             Ok(g) => g,
             Err(e) => {
                 frames::send(self.place.parent.unwrap_or(0), Cmd::WorkerEnd { window: self.place.window, error: Some(e) });
@@ -559,7 +564,8 @@ impl Content {
             }
         };
         self.nav = 1;
-        let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), ..Default::default() };
+        let (url, code) = (r.url, String::from_utf8_lossy(&r.body).into_owned());
+        let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), headers: r.headers, ..Default::default() };
         self.commit(url.clone(), Ok(resp));
         self.styles_ready = true;
         self.call_js(|ctx| hook(&ctx, "hookWorkerScope")?.call::<_, ()>(()));
@@ -733,8 +739,8 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>, doc: &Rc<RefCell<Doc
                 (d.page.base.join(&url), d.request_referrer())
             };
             let fail = |e: String| rquickjs::Exception::throw_message(&ctx, &format!("importScripts: {e}"));
-            let (url, code) = fetch_script(url.map_err(|e| fail(e.to_string()))?, referrer, raccoon_net::Mode::NoCors).map_err(fail)?;
-            eval_classic(&ctx, code, url.as_str()).map(|_| ())
+            let r = fetch_script(url.map_err(|e| fail(e.to_string()))?, referrer, raccoon_net::Mode::NoCors).map_err(fail)?;
+            eval_classic(&ctx, String::from_utf8_lossy(&r.body).into_owned(), r.url.as_str()).map(|_| ())
         })?)?;
     }
     def!("portPair", |_d| -> Vec<f64> {

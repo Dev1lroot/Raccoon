@@ -71,14 +71,20 @@ impl Stream for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
 
 /// Open a WebSocket to `url` (ws: or wss:) on a new thread. `page` is the
 /// document's URL (for Origin and cookies).
-pub fn connect(url: Url, protocols: Vec<String>, page: Url, on_event: Box<dyn Fn(WsEvent) + Send>) -> WsHandle {
+pub fn connect(mut url: Url, protocols: Vec<String>, page: Url, on_event: Box<dyn Fn(WsEvent) + Send>) -> WsHandle {
     let watch = crate::watcher();
+    crate::csp::upgrade(crate::Dest::Empty, &mut url);
+    let refused = crate::csp::check(crate::Dest::Empty, &url, &url).err();
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new()
         .name("raccoon-ws".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             crate::watch(watch);
+            if let Some(e) = refused {
+                on_event(WsEvent::Error(e));
+                return on_event(WsEvent::Close { code: 1006, reason: String::new(), clean: false });
+            }
             run(url, protocols, page, rx, on_event)
         });
     WsHandle { tx }

@@ -7,6 +7,29 @@
   const H = globalThis.__rc;
   delete globalThis.__rc;
   const G = globalThis;
+  // Pages may lose these to their Content-Security-Policy; this layer does not.
+  const Function = G.Function, eval_ = G.eval;
+  let NO_EVAL = false;
+  function noEval(w) {
+    const refuse = (kind, text) => {
+      H.cspEval(text);
+      throw new w.EvalError("call to " + kind + "() blocked by CSP");
+    };
+    const swap = f => { NATIVE.add(f); return f; };
+    w.eval = swap({ eval(x) { return typeof x === "string" ? refuse("eval", x) : x; } }.eval);
+    Object.defineProperty(w, "eval", { enumerable: false });
+    const kinds = new w.Function("return [function () {}, async function () {}, function* () {}, async function* () {}]")();
+    for (const k of kinds) {
+      const proto = Object.getPrototypeOf(k), old = proto.constructor;
+      const F = swap(function (...a) { refuse("Function", a.length ? String(a[a.length - 1]) : ""); });
+      Object.defineProperty(F, "name", { value: old.name, configurable: true });
+      Object.defineProperty(F, "length", { value: 1, configurable: true });
+      Object.defineProperty(F, "prototype", { value: proto, writable: false, enumerable: false, configurable: false });
+      Object.defineProperty(proto, "constructor", { value: F, writable: true, configurable: true, enumerable: false });
+      if (old === w.Function || old.name === "Function") Object.defineProperty(w, "Function", { value: F, writable: true, configurable: true, enumerable: false });
+    }
+  }
+  H.hookNoEval = () => { NO_EVAL = true; noEval(G); };
 
   // ---------------------------------------------------------------------
   // Events
@@ -428,7 +451,7 @@
     const c = m.get(type);
     if (c && c.src === src) return c.fn;
     let fn = null;
-    try {
+    if (H.cspHandler(el.__rc_id, src)) try {
       const form = el.form || null;
       H.hookNamedAccess();
       fn = new Function("__doc", "__form", "__el",
@@ -705,8 +728,8 @@
   }
   class CSSStyleDeclaration {
     constructor(el) { this.__rc_el = el; }
-    __rc_map() { return parseStyle(this.__rc_el ? this.__rc_el.getAttribute("style") : ""); }
-    __rc_save(m) { if (!this.__rc_el) return; const s = [...m].map(([k, v]) => k + ": " + v).join("; "); if (s) this.__rc_el.setAttribute("style", s); else this.__rc_el.removeAttribute("style"); }
+    __rc_map() { return parseStyle(this.__rc_el && H.styleOwned(this.__rc_el.__rc_id) ? this.__rc_el.getAttribute("style") : ""); }
+    __rc_save(m) { if (!this.__rc_el) return; const s = [...m].map(([k, v]) => k + ": " + v).join("; "); if (s) { this.__rc_el.setAttribute("style", s); H.styleOwn(this.__rc_el.__rc_id); } else this.__rc_el.removeAttribute("style"); }
     getPropertyValue(p) { const v = this.__rc_map().get(String(p).toLowerCase()); return v === undefined ? "" : v.replace(/\s*!important$/, ""); }
     getPropertyPriority(p) { const v = this.__rc_map().get(String(p).toLowerCase()); return v && /!important$/.test(v) ? "important" : ""; }
     setProperty(p, v, prio) {
@@ -717,7 +740,7 @@
     }
     removeProperty(p) { const m = this.__rc_map(); const old = m.get(p) || ""; m.delete(p); this.__rc_save(m); return old; }
     get cssText() { return this.__rc_el ? this.__rc_el.getAttribute("style") || "" : ""; }
-    set cssText(v) { if (this.__rc_el) { if (v) this.__rc_el.setAttribute("style", String(v)); else this.__rc_el.removeAttribute("style"); } }
+    set cssText(v) { if (this.__rc_el) { if (v) { this.__rc_el.setAttribute("style", String(v)); H.styleOwn(this.__rc_el.__rc_id); } else this.__rc_el.removeAttribute("style"); } }
     get length() { return this.__rc_map().size; }
     item(i) { return [...this.__rc_map().keys()][i] || ""; }
   }
@@ -1274,7 +1297,7 @@
     }
   }
   reflectUrl(HTMLLinkElement, ["href"]);
-  reflect(HTMLLinkElement, ["rel", "media", "type", "as", "crossOrigin", "integrity", "sizes", "hreflang"]);
+  reflect(HTMLLinkElement, ["rel", "media", "type", "as", "crossOrigin", "integrity", "sizes", "hreflang", "nonce"]);
   const SHEETS = new WeakMap();
   let ADOPTED = [];
   class CSSStyleSheet {
@@ -1312,7 +1335,7 @@
       return s;
     }
   }
-  reflect(HTMLStyleElement, ["media", "type"]);
+  reflect(HTMLStyleElement, ["media", "type", "nonce"]);
   // A template's content is one persistent fragment (scripts such as
   // Polymer edit it and stamp copies). Parsed children move into it on
   // first use; markup assigned later replaces it.
@@ -1608,6 +1631,7 @@
     NATIVE.add(t);
     try { Object.defineProperty(w.Function.prototype, "toString", { value: t, writable: true, configurable: true, enumerable: false }); } catch (e) {}
     try { Object.defineProperty(w, Symbol.toStringTag, { value: "Window", configurable: true }); } catch (e) {}
+    if (NO_EVAL) noEval(w);
     return w;
   }
   class HTMLIFrameElement extends HTMLElement {
@@ -3282,7 +3306,12 @@
     if (!t) return;
     if (!repeating) TIMERS.delete(id);
     const [fn, args] = t;
-    try { if (typeof fn === "function") fn(...args); else (0, eval)(String(fn)); } catch (e) { reportError(e); }
+    try { if (typeof fn === "function") fn(...args); else if (!NO_EVAL || H.cspEval(String(fn))) (0, eval_)(String(fn)); } catch (e) { reportError(e); }
+  };
+  H.hookCsp = function (init) {
+    const ev = new G.SecurityPolicyViolationEvent("securitypolicyviolation", { ...init, bubbles: true, composed: true });
+    ev.__rc_trusted = true;
+    (H.isWorker ? G : DOC).dispatchEvent(ev);
   };
   H.hookFrame = function () {
     const cbs = [...RAF.values()]; RAF.clear();
@@ -3481,7 +3510,8 @@
     H.used("audio");
     AUDIO = new Function("H", "P", H.audioScript())(H, {
       G, Event, EventTarget, DOMException, EVENTS, USER_ACTIVATION, MessageChannel, HTMLMediaElement, reportError, media: loadMedia,
-      fetchText: u => fetch(u, { credentials: "same-origin" }).then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); }),
+      compiler: w => { const F = w.Function; if (NO_EVAL) noEval(w); return F; },
+      fetchText: async u => { let r; H.fetchesWorklet(true); try { r = fetch(u, { credentials: "same-origin" }); } finally { H.fetchesWorklet(false); } r = await r; if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); },
     });
     for (const [n, C] of Object.entries(AUDIO.ALL)) { markNatives(C); markNatives(C.prototype); Object.defineProperty(G, n, { value: C, writable: true, configurable: true, enumerable: false }); }
     return AUDIO;
@@ -4630,7 +4660,7 @@
   H.hookDevEval = function (code) {
     let v;
     try {
-      v = (0, eval)(code);
+      v = (0, eval_)(code);
     } catch (e) {
       // Frames of the console's own eval are noise.
       const st = e instanceof Error && e.stack ? String(e.stack).split("\n").filter(l => l.trim() && !/eval_script|> eval/.test(l)).join("\n") : "";

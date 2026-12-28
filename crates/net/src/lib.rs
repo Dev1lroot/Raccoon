@@ -15,6 +15,7 @@ use isolation::{Context, Gate};
 pub use url::Url;
 
 pub mod app_files;
+pub mod csp;
 pub mod download;
 mod isolation;
 pub use isolation::{clear_cookies, load_cookies, on_cookies_changed, save_cookies};
@@ -396,7 +397,17 @@ fn is_forbidden_header(name: &str) -> bool {
 
 /// Perform a request, following redirects and keeping cookies.
 pub fn request(r: &Request) -> Result<Response, String> {
+    let mut r = std::borrow::Cow::Borrowed(r);
+    if matches!(r.url.scheme(), "http") {
+        let mut url = r.url.clone();
+        csp::upgrade(r.dest, &mut url);
+        if url != r.url {
+            r.to_mut().url = url;
+        }
+    }
+    let r = &*r;
     let url = &r.url;
+    csp::check(r.dest, url, url)?;
     if let Some(answer) = app_files::request(r) {
         return answer;
     }
@@ -598,6 +609,8 @@ fn http_request(r: &Request) -> Result<Response, String> {
                 }
                 gate.redirect(&url, &next);
                 url = if top_level { privacy::clean_url(&next) } else { next };
+                csp::upgrade(dest, &mut url);
+                csp::check(dest, &url, &r.url)?;
                 continue;
             }
         }

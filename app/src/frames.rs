@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use raccoon_net::csp::Csp;
 use raccoon_net::Url;
 
 use crate::content::Cmd;
@@ -39,6 +40,8 @@ struct Window {
     parent: Option<WinId>,
     name: String,
     url: Option<Url>,
+    /// What its document lets itself do.
+    csp: Option<Arc<Csp>>,
     children: Vec<WinId>,
 }
 
@@ -83,7 +86,7 @@ pub fn is_frame(tab: u64) -> bool {
 /// `child`: the parent's scripts see it as one of its frames.
 pub fn register(id: WinId, tx: Sender<Cmd>, parent: Option<WinId>, name: &str, child: bool) {
     let mut r = reg();
-    r.windows.insert(id, Window { tx, parent, name: name.to_owned(), url: None, children: Vec::new() });
+    r.windows.insert(id, Window { tx, parent, name: name.to_owned(), url: None, csp: None, children: Vec::new() });
     if let Some(p) = parent.filter(|_| child).and_then(|p| r.windows.get_mut(&p)) {
         p.children.push(id);
     }
@@ -102,6 +105,16 @@ pub fn set_url(id: WinId, url: &Url) {
     if let Some(w) = reg().windows.get_mut(&id) {
         w.url = Some(url.clone());
     }
+}
+
+pub fn set_csp(id: WinId, csp: Arc<Csp>) {
+    if let Some(w) = reg().windows.get_mut(&id) {
+        w.csp = Some(csp);
+    }
+}
+
+pub fn csp(id: WinId) -> Option<Arc<Csp>> {
+    reg().windows.get(&id)?.csp.clone()
 }
 
 pub fn set_name(id: WinId, name: &str) {

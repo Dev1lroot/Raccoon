@@ -91,6 +91,8 @@ pub struct Document {
     pub shadow_host: std::collections::HashMap<NodeId, NodeId>,
     /// What `<input type=file>` shows as chosen.
     pub chosen_files: std::collections::HashMap<NodeId, String>,
+    /// If set, `style=` counts only on these (Content-Security-Policy).
+    pub own_styles: Option<std::collections::HashSet<NodeId>>,
 }
 
 impl Default for Document {
@@ -140,6 +142,7 @@ impl Document {
     pub fn new() -> Self {
         Document {
             chosen_files: Default::default(),
+            own_styles: None,
             nodes: vec![Node { parent: None, children: Vec::new(), data: NodeData::Document }],
             shadow: Default::default(),
             shadow_host: Default::default(),
@@ -495,6 +498,9 @@ impl Document {
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let data = self.nodes[id.idx()].data.clone();
         let copy = self.create(data);
+        if let Some(own) = self.own_styles.as_mut().filter(|o| o.contains(&id)) {
+            own.insert(copy);
+        }
         if deep {
             for c in self.nodes[id.idx()].children.clone() {
                 let cc = self.clone_node(c, true);

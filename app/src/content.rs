@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use raccoon_net::csp::{self, Csp, Violation};
+
 use raccoon_engine::dom::{NodeData, NodeId};
 use raccoon_engine::style::SelectorQuery;
 use raccoon_engine::{DisplayList, FontContext, Page};
@@ -41,6 +43,9 @@ use crate::settings::Settings;
 mod content_forms;
 pub use content_forms::FormBody;
 use content_forms::{Field, FindState};
+#[path = "content_csp.rs"]
+mod content_csp;
+use content_csp::under;
 #[path = "content_frames.rs"]
 mod content_frames;
 use content_frames::FrameHost;
@@ -231,6 +236,8 @@ pub enum Cmd {
     Audio { nav: u64, ev: crate::audio::Event },
     /// A slow crypto.subtle operation is done.
     Crypto { nav: u64, id: u32, result: Option<Vec<u8>> },
+    /// The document's Content-Security-Policy was violated.
+    Csp { nav: u64, violation: Box<Violation> },
     /// Wake the loop (after unfreezing).
     Wake,
     /// The developer tools attached to (true) or left (false) this tab.
@@ -577,6 +584,8 @@ enum Task {
     FetchDone { id: u32, result: Result<raccoon_net::Response, String> },
     Ws { id: u32, ev: raccoon_net::ws::WsEvent },
     Event { target: i64, kind: String, init: String },
+    /// The members of a SecurityPolicyViolationEvent, as JSON.
+    Csp(String),
     MouseDown { x: f32, y: f32, button: u8, mods: Mods, count: u32 },
     ContextMenu { x: f32, y: f32 },
     /// `selected`: the press selected text, so no default action.
@@ -654,6 +663,9 @@ struct Doc {
     media: crate::media::MediaHost,
     audio: Rc<RefCell<crate::audio::AudioHost>>,
     frames: FrameHost,
+    csp: Arc<Csp>,
+    /// A worklet's script is being asked for, not data.
+    worklet: bool,
     /// When the user last pressed a button or key here.
     last_input: Option<Instant>,
 }
@@ -728,8 +740,8 @@ impl Doc {
             self.page.rescan_stylesheets();
             for u in self.page.take_stylesheet_requests() {
                 self.pending_sheets += 1;
-                let listed = self.sheet_integrity(&u);
-                self.loader.stylesheet(self.nav_id(), u, Some(&self.page.url), listed);
+                let (listed, el) = self.sheet_element(&u);
+                under(&el, || self.loader.stylesheet(self.nav_id(), u, Some(&self.page.url), listed));
             }
         }
         if self.page.needs_layout() || self.page.root_box().is_none() {
@@ -1023,6 +1035,11 @@ fn describe_error(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 
 struct Content {
     place: Place,
+    /// The next document comes from the page around it (srcdoc).
+    srcdoc: bool,
+    /// `Reporting-Endpoints`, and how many reports went out.
+    report_groups: Vec<(String, Url)>,
+    reports_sent: u32,
     /// The frame the pointer is over, the one a button went down in, and
     /// the one that gets the keys.
     frame_hover: Option<NodeId>,
@@ -1132,6 +1149,9 @@ impl Content {
             frame_focus: None,
             frame_popup: None,
             frame_clipboard: None,
+            srcdoc: false,
+            report_groups: Vec::new(),
+            reports_sent: 0,
             inbox,
             tab,
             nav: 0,
@@ -1511,6 +1531,11 @@ impl Content {
                     self.tasks.push_back(Task::Crypto(id, result));
                 }
             }
+            Cmd::Csp { nav, violation } => {
+                if nav == self.nav {
+                    self.csp_violated(*violation);
+                }
+            }
             Cmd::Clipboard(t) => match self.frame_clipboard.take() {
                 Some(w) => {
                     frames::send(w, Cmd::Clipboard(t));
@@ -1548,6 +1573,7 @@ impl Content {
                 self.anchor = None;
                 self.referrer = None;
                 self.new_report();
+                self.srcdoc = self.place.parent.is_some();
                 let resp = raccoon_net::Response { url: url.clone(), status: 200, content_type: "text/html;charset=utf-8".into(), body: html.into_bytes(), ..Default::default() };
                 self.commit(url, Ok(resp));
             }
@@ -1863,8 +1889,8 @@ impl Content {
                 d.pending_sheets = d.pending_sheets.saturating_sub(1);
                 for u in d.page.take_stylesheet_requests() {
                     d.pending_sheets += 1;
-                    let listed = d.sheet_integrity(&u);
-                    self.loader.stylesheet(nav, u, Some(&d.page.url), listed);
+                    let (listed, el) = d.sheet_element(&u);
+                    under(&el, || self.loader.stylesheet(nav, u, Some(&d.page.url), listed));
                 }
                 if d.pending_sheets == 0 {
                     self.styles_ready = true;
@@ -2053,7 +2079,12 @@ impl Content {
         raccoon_net::set_embedding(frames::ancestors(self.place.window));
 
         let mut page = Page::new(final_url.clone(), &html);
-        let scripting = self.settings.javascript && is_doc && self.place.sandbox.scripts;
+        let csp = self.make_csp(&mut page, result.as_ref().ok().filter(|r| r.is_html()));
+        let mut place = self.place.clone();
+        for s in csp.sandboxes() {
+            place.sandbox = frames::Sandbox::parse(Some(&s)).within(place.sandbox);
+        }
+        let scripting = self.settings.javascript && is_doc && place.sandbox.scripts;
         page.set_scripting(scripting);
         let mut fonts = FontContext::new();
         fonts.sync();
@@ -2101,7 +2132,9 @@ impl Content {
             blobs: Default::default(),
             media: self.media_host(),
             audio: self.audio_host(),
-            frames: FrameHost::new(self.settings.clone(), self.place.clone(), self.frozen.clone(), html.contains("<iframe") || html.contains("<IFRAME"), self.shutdown.clone()),
+            frames: FrameHost::new(self.settings.clone(), place, self.frozen.clone(), html.contains("<iframe") || html.contains("<IFRAME"), self.shutdown.clone()),
+            csp: csp.clone(),
+            worklet: false,
             last_input: None,
         };
         let doc = Rc::new(RefCell::new(doc));
@@ -2110,8 +2143,8 @@ impl Content {
             let nav = d.nav_id();
             for u in d.page.take_stylesheet_requests() {
                 d.pending_sheets += 1;
-                let listed = d.sheet_integrity(&u);
-                self.loader.stylesheet(nav, u, Some(&final_url), listed);
+                let (listed, el) = d.sheet_element(&u);
+                under(&el, || self.loader.stylesheet(nav, u, Some(&final_url), listed));
             }
             self.styles_ready = d.pending_sheets == 0;
             if let Some((delay, url)) = d.page.meta_refresh() {
@@ -2124,9 +2157,14 @@ impl Content {
                 let mut deferred = Vec::new();
                 for s in scripts {
                     d.started_scripts.insert(s.node);
-                    if let Some(src) = &s.src {
-                        d.pending_scripts += 1;
-                        self.loader.script(nav, src.clone(), Some(&final_url), s.module, d.attribute(s.node, "integrity"));
+                    let el = d.csp_element(s.node, true);
+                    match &s.src {
+                        Some(src) => {
+                            d.pending_scripts += 1;
+                            under(&el, || self.loader.script(nav, src.clone(), Some(&final_url), s.module, d.attribute(s.node, "integrity")));
+                        }
+                        None if !csp.allows_inline(csp::Kind::Script, &el, &s.text) => continue,
+                        None => {}
                     }
                     let job = ScriptJob {
                         node: s.node,
@@ -2257,6 +2295,9 @@ impl Content {
                 ctx.eval::<(), _>(INTL).map_err(|e| describe_error(&ctx, e))?;
                 let _ = ctx.globals().remove("__rcIntlHost");
             }
+            if doc.borrow().csp.forbids_eval() {
+                hook(&ctx, "hookNoEval").and_then(|f| f.call::<_, ()>(())).map_err(|e| describe_error(&ctx, e))?;
+            }
             hook(&ctx, "hookSealNatives").and_then(|f| f.call::<_, ()>(())).map_err(|e| describe_error(&ctx, e))?;
             // Debugging aid: RACCOON_DEBUG_PRE=<file> runs before page scripts.
             if let Some(code) = std::env::var_os("RACCOON_DEBUG_PRE").and_then(|p| std::fs::read_to_string(p).ok()) {
@@ -2285,6 +2326,7 @@ impl Content {
                 dom.elements_by_tag("script")
                     .into_iter()
                     .filter(|&n| dom.element(n).and_then(|e| e.attr("type")).map_or(false, |t| t.trim().eq_ignore_ascii_case("importmap")))
+                    .filter(|&n| d.csp.allows_inline(csp::Kind::Script, &d.csp_element(n, true), &dom.text_content(n)))
                     .map(|n| dom.text_content(n))
                     .collect()
             };
@@ -2850,6 +2892,7 @@ impl Content {
                     let b = result.map(|r| rquickjs::ArrayBuffer::new(ctx.clone(), r)).transpose()?;
                     hook(ctx, "hookCrypto")?.call::<_, ()>((id, b))
                 }),
+                Task::Csp(json) => self.call_js(move |ctx| hook(ctx, "hookCsp")?.call::<_, ()>((ctx.json_parse(json)?,))),
                 Task::Audio(ev) => self.call_js(move |ctx| {
                     use crate::audio::Event;
                     let f: Function = hook(ctx, "hookAudio")?;
@@ -3373,7 +3416,11 @@ impl Content {
                             if let Some(code) = h.trim().strip_prefix("javascript:") {
                                 let code = percent_decode(code);
                                 let page_url = d.page.url.to_string();
+                                let may = d.csp.allows_inline(csp::Kind::Script, &Default::default(), h.trim());
                                 drop(d);
+                                if !may {
+                                    return;
+                                }
                                 self.call_js(move |ctx| {
                                     eval_classic(&ctx, code, &page_url)?;
                                     Ok(())
@@ -3392,7 +3439,7 @@ impl Content {
                                 let new_tab = asked || blank;
                                 let referrer = Some(d.page.url.clone());
                                 drop(d);
-                                if !asked && (self.go_target(&target, &url, &referrer, &None) || (blank && !self.place.sandbox.popups)) {
+                                if !asked && (self.go_target(&target, &url, &referrer, &None) || (blank && !doc.borrow().frames.place.sandbox.popups)) {
                                     return;
                                 }
                                 self.send(Update::Navigate { url, replace: false, new_tab, referrer, post: None });
@@ -3617,11 +3664,11 @@ impl Content {
 
     /// Submit without a `submit` event (form.submit(), or after one).
     fn submit_form_now(&mut self, form: NodeId, submitter: Option<NodeId>) {
-        if !self.place.sandbox.forms {
-            return;
-        }
         let Some(doc) = self.doc.clone() else { return };
         let d = doc.borrow();
+        if !d.frames.place.sandbox.forms {
+            return;
+        }
         let dom = &d.page.doc;
         let Some(fe) = dom.element(form) else { return };
         let target = link_target(&d, fe);
@@ -3633,6 +3680,9 @@ impl Content {
         let is_multipart = say("formenctype", "enctype").is_some_and(|t| t.trim().eq_ignore_ascii_case("multipart/form-data"));
         let action = say("formaction", "action").filter(|a| !a.trim().is_empty()).unwrap_or(d.page.url.as_str());
         let Ok(mut url) = d.page.base.join(action.trim()) else { return };
+        if !d.csp.allows_url(csp::Kind::Form, &url, &url, &Default::default()) {
+            return;
+        }
         let mut pairs: Vec<(String, Field)> = Vec::new();
         // For the password manager.
         let mut password: Option<String> = None;
@@ -4450,7 +4500,7 @@ fn script_request(d: &Doc, url: Url, method: String, headers: Vec<Vec<String>>, 
         method: if method.is_empty() { "GET".into() } else { method },
         headers: headers.into_iter().filter(|p| p.len() == 2).map(|mut p| (p.remove(0), p.remove(0))).collect(),
         body,
-        dest: raccoon_net::Dest::Empty,
+        dest: if d.worklet { raccoon_net::Dest::Script } else { raccoon_net::Dest::Empty },
         referrer: Some(d.request_referrer()),
         mode: match mode {
             "no-cors" => raccoon_net::Mode::NoCors,
@@ -5081,6 +5131,9 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
                 return;
             }
             d.page.doc.set_attr(n, &name, &value);
+            if name == "style" {
+                d.judge_style(n);
+            }
             d.changed_attr(n, &name);
             if d.page.doc.tag_name(n) == Some("link") {
                 d.styles_changed = true;
@@ -5117,6 +5170,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             let imported = d.page.doc.import(&frag, c);
             d.page.doc.append(n, imported);
         }
+        d.judge_styles(n);
         d.changed_children(n, None);
     });
     def!("parseDocument", |d, html: String| -> i64 {
@@ -6108,6 +6162,20 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             }
         })?)?;
     }
+    // --- Content-Security-Policy ---------------------------------------
+    def!("cspEval", |d, text: String| -> bool { d.csp.allows_eval(&text) });
+    def!("cspHandler", |d, id: i64, text: String| -> bool {
+        let el = d.valid(id).map(|n| d.csp_element(n, false)).unwrap_or_default();
+        d.csp.allows_inline(csp::Kind::ScriptAttr, &el, &text)
+    });
+    // `style.x = ...` is the script's own doing, unlike a `style=` it is given.
+    def!("styleOwned", |d, id: i64| -> bool { d.valid(id).is_none_or(|n| d.page.doc.own_styles.as_ref().is_none_or(|o| o.contains(&n))) });
+    def!("styleOwn", |d, id: i64| -> () {
+        if let (Some(n), Some(o)) = (d.valid(id), &mut d.page.doc.own_styles) {
+            o.insert(n);
+        }
+    });
+    def!("fetchesWorklet", |d, on: bool| -> () { d.worklet = on });
     def!("setSheetText", |d, id: i64, text: String| -> () {
         if let Some(n) = d.valid(id) {
             d.page.sheet_extra.insert(n, text);
@@ -6151,10 +6219,11 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
                             d.pending_scripts += 1;
                             let nav = d.nav_id();
                             let referrer = d.page.url.clone();
-                            d.loader.script(nav, src.clone(), Some(&referrer), s.module, d.attribute(s.node, "integrity"));
+                            under(&d.csp_element(n, false), || d.loader.script(nav, src.clone(), Some(&referrer), s.module, d.attribute(s.node, "integrity")));
                             d.inserted.push(ScriptJob { node: n, src: Some(src), text: None, module: s.module, failed: false });
                             None
                         }
+                        None if !d.csp.allows_inline(csp::Kind::Script, &d.csp_element(n, false), &s.text) => return Ok(()),
                         None => Some((n, s.text, s.module, d.current_script)),
                     }
                 };

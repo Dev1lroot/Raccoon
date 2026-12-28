@@ -1483,7 +1483,10 @@ impl Styles {
 }
 
 /// Inline `style=""` declarations are parsed once per element.
-fn inline_decls(el: &ElementData) -> Option<Vec<Declaration>> {
+fn inline_decls(doc: &Document, id: NodeId, el: &ElementData) -> Option<Vec<Declaration>> {
+    if doc.own_styles.as_ref().is_some_and(|o| !o.contains(&id)) {
+        return None;
+    }
     el.attr("style").map(css::parse_style_attribute)
 }
 
@@ -4312,7 +4315,7 @@ impl<'a> StyleEngine<'a> {
             if !hints.is_empty() {
                 matched.push(Matched { key: (1, 0, 0, 0), decls: Arc::new(hints), important_pass: false });
             }
-            if let Some(inline) = inline_decls(el) {
+            if let Some(inline) = inline_decls(self.doc, id, el) {
                 let inline = Arc::new(inline);
                 matched.push(Matched { key: (4, 0, u32::MAX, 0), decls: inline.clone(), important_pass: false });
                 if inline.iter().any(|d| d.important) {

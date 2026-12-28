@@ -218,6 +218,8 @@ pub enum Cmd {
     Bypass,
     /// Lay the page out for paper; the answer is `Update::Print`.
     Print,
+    /// To a frame: search it, `at` is the match to show.
+    FindAt { query: Option<String>, at: Option<usize> },
     /// Same-document navigation to a fragment.
     Fragment(Url),
     /// History traversal to an entry created by pushState.
@@ -371,7 +373,7 @@ pub enum Update {
     /// of navigation `back` stays (None: there is none).
     Stayed { nav: u64, back: Option<u64> },
     /// Place `at` of `total` (from 0) of the text searched for.
-    Found { at: usize, total: usize },
+    Found { at: usize, total: usize, y: Option<f32> },
     /// A file field was clicked: answered with `Cmd::Files` to `window`.
     PickFiles { window: frames::WinId, nav: u64, node: i64, multiple: bool, accept: String },
     /// Something the browser has to say about the page (a form field that
@@ -1081,6 +1083,8 @@ struct Content {
     last_layout: Option<Instant>,
     /// The search in the page, while there is one.
     found: Option<FindState>,
+    /// The frame with the current match.
+    found_in: Option<NodeId>,
     need_frame: bool,
     anchor: Option<String>,
     ordered: VecDeque<ScriptJob>,
@@ -1182,6 +1186,7 @@ impl Content {
             pending_images: 0,
             last_layout: None,
             found: None,
+            found_in: None,
             need_frame: false,
             anchor: None,
             ordered: VecDeque::new(),
@@ -1625,6 +1630,7 @@ impl Content {
             }
             Cmd::Edit(e) => self.edit_command(e),
             Cmd::Find { query, step } => self.find(query, step),
+            Cmd::FindAt { query, at } => self.find_at(query, at),
             Cmd::Files { nav, node, paths } => self.files_chosen(nav, node, paths),
             Cmd::ContextMenu { x, y } => {
                 if self.js.is_some() {
@@ -2090,6 +2096,7 @@ impl Content {
         self.last_layout = None;
         self.scroll_y = 0.0;
         self.found = None;
+        self.found_in = None;
         frames::channels_drop(self.place.window);
         self.frame_hover = None;
         self.frame_press = None;

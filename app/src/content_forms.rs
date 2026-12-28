@@ -200,44 +200,197 @@ impl Content {
         }
     }
 
-    /// Search the page: `step` 0 looks for the text from where the user is,
-    /// 1 and -1 go on to the next and the previous place.
+    /// Search the page and its frames: `step` 0 looks for the text from where
+    /// the user is, 1 and -1 go on to the next and the previous place.
     pub(super) fn find(&mut self, query: Option<String>, step: i32) {
-        let Some(doc) = self.doc.clone() else { return };
-        self.need_frame = true;
-        let Some(q) = query.filter(|q| !q.trim().is_empty()) else {
-            doc.borrow_mut().page.set_find(None);
-            self.found = None;
-            self.send(Update::Found { at: 0, total: 0 });
+        if !self.find_text(query) {
             return;
-        };
+        }
+        let order = self.find_order();
+        let Some(f) = &mut self.found else { return };
+        let total: usize = order.iter().map(|s| s.2).sum();
+        if total > 0 {
+            let now = f.at.and_then(|at| place_of(&order, at));
+            let to = match now {
+                Some(k) => (k as i64 + step as i64).rem_euclid(total as i64) as usize,
+                None => f.first.and_then(|i| place_of(&order, (None, i))).unwrap_or(0),
+            };
+            f.at = nth_place(&order, to);
+        }
+        self.show_found();
+    }
+
+    /// In a frame: the page around it searches, and says which match of this
+    /// document and the frames in it is the current one.
+    pub(super) fn find_at(&mut self, query: Option<String>, at: Option<usize>) {
+        if !self.find_text(query) {
+            return;
+        }
+        let order = self.find_order();
+        if let Some(f) = &mut self.found {
+            f.at = at.and_then(|k| nth_place(&order, k));
+        }
+        self.show_found();
+    }
+
+    /// Look for the text in this document, and have the frames do the same.
+    /// False if there is nothing to look for.
+    fn find_text(&mut self, query: Option<String>) -> bool {
+        let Some(doc) = self.doc.clone() else { return false };
+        self.need_frame = true;
         let mut d = doc.borrow_mut();
-        d.ensure_layout();
-        let before = self.found.take();
-        let from = before.as_ref().map_or(self.scroll_y, |f| f.from);
-        d.page.set_find(Some((q.clone(), usize::MAX)));
-        let all = d.page.found();
-        let total = all.len();
-        let at = match &before {
-            Some(f) if f.query == q && step != 0 && total > 0 => (f.at as i64 + step as i64).rem_euclid(total as i64) as usize,
-            Some(f) if f.query == q && step == 0 => f.at.min(total.saturating_sub(1)),
-            _ => all.iter().position(|r| r.y >= from).unwrap_or(0),
+        let Some(q) = query.filter(|q| !q.trim().is_empty()) else {
+            d.page.set_find(None);
+            for f in d.frames.frames.values() {
+                f.handle.send(Cmd::FindAt { query: None, at: None });
+            }
+            drop(d);
+            self.found = None;
+            self.send(Update::Found { at: 0, total: 0, y: None });
+            return false;
         };
-        d.page.set_find(Some((q.clone(), at)));
-        drop(d);
-        self.found = Some(FindState { query: q, at, from });
-        self.send(Update::Found { at, total });
-        if let Some(r) = all.get(at) {
-            let vh = self.viewport.1;
-            // Not under a bar at the edge of the page.
-            if r.y < self.scroll_y + 60.0 || r.bottom() > self.scroll_y + vh - 40.0 {
-                let max = (doc.borrow().page.content_height - vh).max(0.0);
-                self.scroll_y = (r.y - vh / 2.5).clamp(0.0, max);
-                doc.borrow_mut().scroll_y = self.scroll_y;
-                self.send(Update::ScrollTo(self.scroll_y));
+        d.ensure_layout();
+        d.page.set_find(Some((q.clone(), usize::MAX)));
+        let own = d.page.found();
+        let same = self.found.as_ref().is_some_and(|f| f.query == q);
+        if !same {
+            for f in d.frames.frames.values() {
+                f.handle.send(Cmd::FindAt { query: Some(q.clone()), at: None });
+            }
+            let from = self.found.as_ref().map_or(self.scroll_y, |f| f.from);
+            let first = own.iter().position(|r| r.y >= from);
+            self.found = Some(FindState { query: q, own, first, at: None, from, frames: HashMap::new() });
+        } else if let Some(f) = &mut self.found {
+            f.own = own;
+        }
+        true
+    }
+
+    /// The matches in the order the user goes through them: the frame (None:
+    /// this document), the first match of it, and how many follow.
+    fn find_order(&self) -> Vec<Segment> {
+        let (Some(f), Some(doc)) = (&self.found, &self.doc) else { return Vec::new() };
+        let mut d = doc.borrow_mut();
+        let sy = d.scroll_y;
+        // Frames come before the first match below their top edge.
+        let mut frames: Vec<(usize, i64, NodeId, usize)> = Vec::new();
+        for (n, count) in f.frames.iter().filter(|(n, c)| **c > 0 && d.frames.frames.contains_key(n)).map(|(n, c)| (*n, *c)).collect::<Vec<_>>() {
+            let Some(b) = d.frame_box(n).filter(|b| b.w > 1.0 && b.h > 1.0) else { continue };
+            let top = b.y + sy;
+            frames.push((f.own.iter().position(|r| r.y >= top).unwrap_or(f.own.len()), top as i64, n, count));
+        }
+        frames.sort();
+        let (mut out, mut done) = (Vec::new(), 0);
+        for (before, _, n, count) in frames {
+            if before > done {
+                out.push((None, done, before - done));
+                done = before;
+            }
+            out.push((Some(n), 0, count));
+        }
+        if f.own.len() > done {
+            out.push((None, done, f.own.len() - done));
+        }
+        out
+    }
+
+    /// Mark the current match, bring it into view and report.
+    fn show_found(&mut self) {
+        let Some(doc) = self.doc.clone() else { return };
+        let order = self.find_order();
+        let Some(f) = &self.found else { return };
+        let (at, q) = (f.at, f.query.clone());
+        let total = order.iter().map(|s| s.2).sum();
+        let own = at.filter(|a| a.0.is_none()).map(|a| a.1);
+        let rect = own.and_then(|i| f.own.get(i).copied());
+        let in_frame = at.and_then(|(n, i)| Some((n?, i)));
+        let left = self.found_in.filter(|n| Some(*n) != in_frame.map(|a| a.0));
+        self.found_in = in_frame.map(|a| a.0);
+        {
+            let mut d = doc.borrow_mut();
+            d.page.set_find(Some((q.clone(), own.unwrap_or(usize::MAX))));
+            if let Some(f) = left.and_then(|n| d.frames.frames.get(&n)) {
+                f.handle.send(Cmd::FindAt { query: Some(q.clone()), at: None });
+            }
+            if let Some((f, i)) = in_frame.and_then(|(n, i)| Some((d.frames.frames.get(&n)?, i))) {
+                // It answers where it shows the match.
+                f.handle.send(Cmd::FindAt { query: Some(q), at: Some(i) });
             }
         }
+        self.need_frame = true;
+        let y = rect.map(|r| self.reveal(r.y, r.bottom()));
+        self.send(Update::Found { at: at.and_then(|a| place_of(&order, a)).unwrap_or(0), total, y });
     }
+
+    /// Scroll so that y to `bottom` of the page is in view; where it is in
+    /// the viewport then.
+    fn reveal(&mut self, y: f32, bottom: f32) -> f32 {
+        let vh = self.viewport.1;
+        // Not under a bar at the edge of the page.
+        let edge = if vh > 200.0 { (60.0, 40.0) } else { (0.0, 0.0) };
+        if let Some(doc) = self.doc.clone().filter(|_| y < self.scroll_y + edge.0 || bottom > self.scroll_y + vh - edge.1) {
+            let max = (doc.borrow().page.content_height - vh).max(0.0);
+            self.scroll_y = (y - vh / 2.5).clamp(0.0, max);
+            doc.borrow_mut().scroll_y = self.scroll_y;
+            self.send(Update::ScrollTo(self.scroll_y));
+        }
+        y - self.scroll_y
+    }
+
+    /// A frame has so many matches; `y` is where it shows the current one.
+    pub(super) fn frame_found(&mut self, n: NodeId, count: usize, y: Option<f32>) {
+        let top = self.place.parent.is_none();
+        let Some(f) = &mut self.found else { return };
+        let news = f.frames.insert(n, count) != Some(count);
+        if let Some(y) = y.filter(|_| f.at.is_some_and(|a| a.0 == Some(n))) {
+            let b = self.doc.as_ref().and_then(|d| d.borrow_mut().frame_box(n));
+            if let Some(b) = b {
+                let y = b.y + self.scroll_y + y.clamp(0.0, b.h);
+                let y = self.reveal(y, y + 20.0);
+                self.report_found(Some(y));
+            }
+        } else if news {
+            // Nothing in the page itself: the first frame with a match.
+            if top && count > 0 && self.found.as_ref().is_some_and(|f| f.at.is_none()) {
+                let order = self.find_order();
+                if let Some(f) = &mut self.found {
+                    f.at = nth_place(&order, 0);
+                }
+                return self.show_found();
+            }
+            self.report_found(None);
+        }
+    }
+
+    fn report_found(&mut self, y: Option<f32>) {
+        let order = self.find_order();
+        let at = self.found.as_ref().and_then(|f| f.at).and_then(|a| place_of(&order, a)).unwrap_or(0);
+        self.send(Update::Found { at, total: order.iter().map(|s| s.2).sum(), y });
+    }
+}
+
+type Segment = (Option<NodeId>, usize, usize);
+
+/// Which match of all a match of a document is.
+fn place_of(order: &[Segment], at: (Option<NodeId>, usize)) -> Option<usize> {
+    let mut before = 0;
+    for (n, first, count) in order {
+        if *n == at.0 && (*first..first + count).contains(&at.1) {
+            return Some(before + at.1 - first);
+        }
+        before += count;
+    }
+    None
+}
+
+fn nth_place(order: &[Segment], mut k: usize) -> Option<(Option<NodeId>, usize)> {
+    for (n, first, count) in order {
+        if k < *count {
+            return Some((*n, first + k));
+        }
+        k -= count;
+    }
+    None
 }
 
 impl Doc {
@@ -259,8 +412,16 @@ impl Doc {
 
 /// The search in the page.
 pub(super) struct FindState {
-    query: String,
-    at: usize,
+    pub(super) query: String,
+    /// The matches in this document, not counting frames.
+    own: Vec<raccoon_engine::layout::Rect>,
+    /// The first of them from where the search began.
+    first: Option<usize>,
+    /// The current match: the frame it is in (None: this document) and
+    /// which one there.
+    at: Option<(Option<NodeId>, usize)>,
+    /// How many matches each frame has.
+    frames: HashMap<NodeId, usize>,
     /// Where the page was scrolled to when the search began.
     from: f32,
 }

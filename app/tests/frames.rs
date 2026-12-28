@@ -79,6 +79,18 @@ impl Page {
         }
     }
 
+    /// Run for a while.
+    fn settle(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.rx.recv_timeout(left) {
+                Ok(Ev::Load(e)) => self.content.send(Cmd::Load(e)),
+                Ok(Ev::Up(u)) => self.seen.push(u),
+                Err(_) => {}
+            }
+        }
+    }
+
     fn click(&self, x: f32, y: f32) {
         self.content.send(Cmd::PointerMove { x, y });
         self.content.send(Cmd::MouseDown { x, y, button: 0, mods: Mods::default() });
@@ -165,4 +177,45 @@ const spin=new Worker(URL.createObjectURL(new Blob(['postMessage(1);for(;;);']))
     for what in ["left:0", "SecurityError", "w:undefined,undefined,5,9,9", "error:true", "s:a1", "ended"] {
         p.until(what);
     }
+}
+
+#[test]
+fn find_goes_through_frames() {
+    let (port, _) = serve(&[
+        ("/find", "<!DOCTYPE html><body style='margin:0'><p>needle one</p>\
+            <iframe src='http://localhost:PORT/outer' width=500 height=300></iframe><div style='height:2000px'></div><p>needle last</p>"),
+        ("/outer", "<!DOCTYPE html><body style='margin:0'><p>a needle</p><iframe src='http://127.0.0.1:PORT/inner' width=400 height=100></iframe>\
+            <div style='height:1500px'></div><p>needle far down</p>"),
+        ("/inner", "<!DOCTYPE html><p>needle and needle</p>"),
+        ("/only", "<!DOCTYPE html><div style='height:1500px'></div><iframe src='http://localhost:PORT/inner' width=400 height=100></iframe>"),
+    ]);
+    let mut p = Page::open(&format!("http://127.0.0.1:{port}/find"));
+    p.settle(Duration::from_millis(1500));
+    // The last answer to a search, and how far the page is scrolled.
+    fn find(p: &mut Page, q: Option<&str>, step: i32) -> (usize, usize, f32) {
+        p.content.send(Cmd::Find { query: q.map(str::to_owned), step });
+        p.settle(Duration::from_millis(400));
+        let (at, total) = p.seen.iter().rev().find_map(|u| if let Update::Found { at, total, .. } = u { Some((*at, *total)) } else { None }).unwrap();
+        (at, total, p.seen.iter().rev().find_map(|u| if let Update::ScrollTo(y) = u { Some(*y) } else { None }).unwrap_or(0.0))
+    }
+    assert_eq!(find(&mut p, Some("needle"), 0), (0, 6, 0.0));
+    for at in 1..=4 {
+        // All in the frame, which is in view.
+        assert_eq!(find(&mut p, Some("needle"), 1), (at, 6, 0.0));
+    }
+    let last = find(&mut p, Some("needle"), 1);
+    assert!(last.0 == 5 && last.2 > 1000.0, "{last:?}");
+    assert_eq!(find(&mut p, Some("needle"), 1).0, 0);
+    find(&mut p, Some("needle"), -1);
+    // Back into the frame, which has to come into view again.
+    let back = find(&mut p, Some("needle"), -1);
+    assert!(back.0 == 4 && back.2 < 400.0, "{back:?}");
+    assert_eq!(find(&mut p, Some("far down"), 0).1, 1);
+    assert_eq!(find(&mut p, None, 0).1, 0);
+
+    // Only a frame has it: the page scrolls there by itself.
+    let mut p = Page::open(&format!("http://127.0.0.1:{port}/only"));
+    p.settle(Duration::from_millis(1500));
+    let r = find(&mut p, Some("needle"), 0);
+    assert!(r.0 == 0 && r.1 == 2 && r.2 > 900.0, "{r:?}");
 }

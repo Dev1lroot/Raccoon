@@ -459,6 +459,9 @@ impl Content {
             Update::MediaFrame { nav, key, image } if nav == f.nav => self.send(Update::MediaFrame { nav: self.nav, key, image }),
             Update::Loading(false) if !f.loaded => {
                 f.loaded = true;
+                if let Some(s) = &self.found {
+                    f.handle.send(Cmd::FindAt { query: Some(s.query.clone()), at: None });
+                }
                 self.tasks.push_back(Task::Event { target: n.0 as i64, kind: "load".into(), init: "{}".into() });
             }
             Update::ScrollTo(y) => {
@@ -492,7 +495,11 @@ impl Content {
                 self.frame_clipboard = Some(window);
                 self.send(Update::ReadClipboard);
             }
-            u @ (Update::Hover { .. } | Update::Copy(_) | Update::FormSubmitted { .. } | Update::Playing(_) | Update::PickFiles { .. } | Update::Notice(_)) => self.send(u),
+            Update::Found { total, y, .. } => {
+                drop(d);
+                self.frame_found(n, total, y);
+            }
+            u @ (Update::Print { .. } | Update::Hover { .. } | Update::Copy(_) | Update::FormSubmitted { .. } | Update::Playing(_) | Update::PickFiles { .. } | Update::Notice(_)) => self.send(u),
             _ => {}
         }
     }

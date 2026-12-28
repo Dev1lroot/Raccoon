@@ -1334,7 +1334,7 @@ impl Browser {
             }
             Update::Tell(t) => return self.on_tell(tab_id, t),
             Update::Stayed { nav, back } => return self.stayed(i, nav, back),
-            Update::Found { at, total } => {
+            Update::Found { at, total, .. } => {
                 if active {
                     self.found(at, total);
                 }

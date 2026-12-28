@@ -101,7 +101,7 @@ picks the change up when it is reloaded.
 
 | Keys | |
 |---|---|
-| Ctrl+F, F3, Shift+F3 | Find in the page (the page itself, not its frames) |
+| Ctrl+F, F3, Shift+F3 | Find in the page and its frames |
 | Ctrl + / - / 0, Ctrl+wheel | Zoom, kept for each site until Raccoon closes |
 | Ctrl+D, Ctrl+Shift+O | Bookmark the page (or click the ribbon in the address field), show bookmarks |
 | Ctrl+P | Save the page as a PDF, for printing |

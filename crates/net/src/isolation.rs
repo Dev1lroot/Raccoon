@@ -37,7 +37,8 @@ pub enum Credentials {
 
 /// The registrable domain of a host ("example.co.uk"), or the host itself
 /// if it has none.
-pub(crate) fn registrable(host: &str) -> &str {
+/// The domain someone registered: `a.b.example.co.uk` → `example.co.uk`.
+pub fn registrable(host: &str) -> &str {
     if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() {
         return host;
     }
@@ -49,7 +50,7 @@ fn is_public_suffix(host: &str) -> bool {
 }
 
 /// Same scheme and registrable domain.
-pub(crate) fn same_site(a: &Url, b: &Url) -> bool {
+pub fn same_site(a: &Url, b: &Url) -> bool {
     match (a.host_str(), b.host_str()) {
         (Some(x), Some(y)) => a.scheme() == b.scheme() && registrable(x) == registrable(y),
         _ => false,

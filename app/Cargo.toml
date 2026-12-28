@@ -50,6 +50,8 @@ p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 base64 = "0.22"
 flate2 = "1"
+# Filter rules that are regular expressions (MIT/Apache-2.0).
+regex-lite = "0.1"
 zeroize = "1"
 url = "2"
 libloading = "0.8"

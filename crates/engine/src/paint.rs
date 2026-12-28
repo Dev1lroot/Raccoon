@@ -1324,6 +1324,49 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Stands in the place of what looks like an advertisement.
+    fn paint_cover(&mut self, b: &LayoutBox, face: FaceId) {
+        let r = b.border_box();
+        if b.style.visibility_hidden || r.w < 8.0 || r.h < 8.0 {
+            return;
+        }
+        self.out.push(DisplayItem::Rect { rect: r, color: Color::rgb(0xe9, 0xea, 0xee), radii: [4.0; 4], blur: 0.0 });
+        self.out.push(DisplayItem::Ring { rect: r, color: Color::rgb(0xc4, 0xc7, 0xd0), radii: [4.0; 4], width: 1.0 });
+        let size = 13.0;
+        let line = |t: &str| {
+            let f = self.fonts.face(face);
+            let mut x = 0.0;
+            let mut glyphs = Vec::new();
+            for c in t.chars() {
+                let gid = f.glyph_index(c);
+                glyphs.push(ShapedGlyph { face, gid, x, y: 0.0 });
+                x += f.advance(gid, size);
+            }
+            (glyphs, x)
+        };
+        // As much of it as there is room for.
+        let whole = ["Blocked by AdBlock ", "(Show)"].map(|t| line(t));
+        let (gray, blue) = (Color::rgb(0x55, 0x59, 0x66), Color::rgb(0x1a, 0x5f, 0xc4));
+        let mut put = |(glyphs, _): (Vec<ShapedGlyph>, f32), x: f32, y: f32, color: Color| {
+            self.out.push(DisplayItem::Glyphs { x, y, size, color, glyphs: glyphs.into(), synthetic_bold: false, synthetic_italic: false, blur: 0.0, fill: None });
+        };
+        let [a, s] = whole;
+        let (mx, my) = (r.x + r.w / 2.0, r.y + r.h / 2.0 + size * 0.36);
+        if a.1 + s.1 + 12.0 <= r.w && r.h >= 18.0 {
+            let x = mx - (a.1 + s.1) / 2.0;
+            let next = x + a.1;
+            put(a, x, my, gray);
+            put(s, next, my, blue);
+        } else if a.1 + 8.0 <= r.w && r.h >= 40.0 {
+            let (xa, xs) = (mx - a.1 / 2.0, mx - s.1 / 2.0);
+            put(a, xa, my - 9.0, gray);
+            put(s, xs, my + 9.0, blue);
+        } else if s.1 + 4.0 <= r.w && r.h >= 14.0 {
+            let x = mx - s.1 / 2.0;
+            put(s, x, my, blue);
+        }
+    }
+
     fn paint_replaced(&mut self, b: &LayoutBox, opacity: f32) {
         if let (true, Some(n)) = (b.frame, b.node) {
             if !b.style.visibility_hidden && b.content.w > 0.0 && b.content.h > 0.0 {
@@ -1366,6 +1409,10 @@ impl<'a> Painter<'a> {
     fn paint_flow<'b>(&mut self, b: &'b LayoutBox, opacity: f32, deferred: &mut Vec<Deferred<'b>>, clips: &mut Vec<Clip>, skip_bg: bool) {
         let opacity = opacity * b.style.opacity;
         if opacity <= 0.003 {
+            return;
+        }
+        if let Some(face) = b.covered {
+            self.paint_cover(b, face);
             return;
         }
         if !skip_bg {
@@ -1680,7 +1727,7 @@ impl<'a> Painter<'a> {
         let mut cl = Vec::new();
         let b_op = opacity * b.style.opacity;
         // Negative z-index children paint above the background but below content.
-        if !skip_bg && b_op > 0.003 {
+        if !skip_bg && b.covered.is_none() && b_op > 0.003 {
             self.paint_background(b, b_op);
         }
         let mut flow = Vec::new();

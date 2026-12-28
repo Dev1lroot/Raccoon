@@ -208,6 +208,15 @@ impl Doc {
             }
             let referrer = (!self.opaque()).then(|| self.page.url.clone());
             match source {
+                Source::Url(url) if self.frame_blocked(n, &url) => {
+                    // An empty document from there, so that the page finds
+                    // what it expects of another site.
+                    let Some(f) = self.frames.frames.get_mut(&n) else { continue };
+                    f.nav += 1;
+                    f.loaded = false;
+                    f.scroll_y = 0.0;
+                    f.handle.send(Cmd::LoadHtml { nav: f.nav, url, html: "<!DOCTYPE html><html><head></head><body></body></html>".into() });
+                }
                 Source::Url(url) => self.go_frame(n, url, referrer, None),
                 Source::Html(html) => {
                     let url = self.page.url.clone();

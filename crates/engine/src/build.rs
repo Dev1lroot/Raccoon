@@ -344,7 +344,7 @@ impl<'a> Builder<'a> {
                 NodeData::Text(t) => run.push(Item::Text(t.clone(), parent.clone(), node)),
                 NodeData::Element(_) => {
                     let Some(style) = self.styles.get(c).cloned() else { continue };
-                    if style.display == Display::None {
+                    if style.display == Display::None || self.styles.veiled.contains(&c) {
                         continue;
                     }
                     if let Some(bd) = self.backdrop_box(c) {
@@ -540,7 +540,7 @@ impl<'a> Builder<'a> {
                 NodeData::Element(e) => {
                     let Some(style) = self.styles.get(c).cloned() else { continue };
                     let name = e.name.clone();
-                    if style.display == Display::None {
+                    if style.display == Display::None || self.styles.veiled.contains(&c) {
                         continue;
                     }
                     if let Some(bd) = self.backdrop_box(c) {

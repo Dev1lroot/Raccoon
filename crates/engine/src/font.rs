@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 pub type FaceId = u16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FaceStyle {
     pub bold: bool,
     pub italic: bool,

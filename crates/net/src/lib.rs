@@ -8,7 +8,7 @@
 
 use std::io::Read;
 
-pub use isolation::{embedding, is_loopback, set_embedding, third_party, Credentials, Mode};
+pub use isolation::{embedding, is_loopback, registrable, same_site, set_embedding, third_party, Credentials, Mode};
 use isolation::{Context, Gate, Head};
 pub use url::Url;
 
@@ -134,6 +134,33 @@ pub enum Seen {
     Plain,
     /// A tracker the privacy level keeps out.
     Blocked,
+}
+
+/// What a [`Filter`] says about a request.
+pub enum Verdict {
+    Pass,
+    /// Fail with this error.
+    Block(String),
+    /// Send nothing and take this for the answer.
+    Answer(Box<Response>),
+}
+
+/// Asked before each request (address, the page it is for) and each redirect.
+pub type Filter = fn(&Url, Option<&Url>, Dest) -> Verdict;
+
+static FILTER: std::sync::RwLock<Option<Filter>> = std::sync::RwLock::new(None);
+
+pub fn set_filter(f: Option<Filter>) {
+    *FILTER.write().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+pub(crate) fn filtered(url: &Url, page: Option<&Url>, dest: Dest) -> Verdict {
+    let f = *FILTER.read().unwrap_or_else(|e| e.into_inner());
+    let v = f.map_or(Verdict::Pass, |f| f(url, page, dest));
+    if !matches!(v, Verdict::Pass) {
+        saw(url, Seen::Blocked);
+    }
+    v
 }
 
 pub type Watcher = Option<std::sync::Arc<dyn Fn(&Url, Seen) + Send + Sync>>;
@@ -468,6 +495,11 @@ impl Answer {
 fn http_request(r: &Request) -> Result<Response, String> {
     let dest = r.dest;
     let top_level = dest == Dest::Document;
+    match filtered(&r.url, r.referrer.as_ref(), dest) {
+        Verdict::Pass => {}
+        Verdict::Block(e) => return Err(e),
+        Verdict::Answer(a) => return Ok(*a),
+    }
     if privacy::should_block(&r.url, top_level) {
         saw(&r.url, Seen::Blocked);
         return Err(format!("blocked tracker {}", r.url.host_str().unwrap_or("")));
@@ -509,6 +541,13 @@ fn http_request(r: &Request) -> Result<Response, String> {
                 ("same-site", "same-origin") => "same-site",
                 _ => now,
             };
+        }
+        if url != r.url {
+            match filtered(&url, page, dest) {
+                Verdict::Pass => {}
+                Verdict::Block(e) => return Err(e),
+                Verdict::Answer(a) => return Ok(*a),
+            }
         }
         if privacy::should_block(&url, top_level) {
             saw(&url, Seen::Blocked);

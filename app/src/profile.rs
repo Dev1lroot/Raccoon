@@ -10,6 +10,7 @@
 //! bookmarks.db  SQLite: one encrypted row per bookmark
 //! sites.db      SQLite: cookies and storage of sites, one row per part
 //! forms.db      SQLite: saved logins and form entries, one encrypted row each
+//! adblock.enc   what the user picked to be hidden, and sites left alone
 //! plugins.enc   the enabled plugins and the SHA-256 of their files
 //! ```
 //!
@@ -724,6 +725,19 @@ impl Profile {
         std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
         restrict(&tmp);
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    // -- AdBlock --------------------------------------------------------
+
+    /// The user's own rules. They name sites, so they are kept encrypted.
+    pub fn adblock_rules(&self) -> Vec<String> {
+        std::fs::read(self.dir.join("adblock.enc")).ok().and_then(|d| self.keys.open(b"adblock", &d)).unwrap_or_default()
+    }
+
+    pub fn save_adblock_rules(&self, rules: &[String]) -> Result<(), String> {
+        let l: Vec<&str> = rules.iter().map(String::as_str).collect();
+        let data = self.keys.seal(b"adblock", &l)?;
+        self.replace("adblock.enc", &data)
     }
 
     // -- plugins --------------------------------------------------------

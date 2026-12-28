@@ -209,6 +209,8 @@ pub struct Settings {
     pub restore_tabs: bool,
     /// When free memory runs low, move background tabs to disk.
     pub memory_saver: bool,
+    /// The AdBlock plugin.
+    pub adblock: bool,
     /// Let pages draw 3D graphics with WebGL.
     pub webgl: bool,
     /// "latitude, longitude" told to sites that may know the location.
@@ -244,6 +246,7 @@ impl Default for Settings {
             keep_site_data: true,
             restore_tabs: false,
             memory_saver: true,
+            adblock: true,
             webgl: true,
             location: String::new(),
             dns: String::new(),
@@ -314,6 +317,7 @@ impl Settings {
                 "keep_site_data" => s.keep_site_data = flag,
                 "restore_tabs" => s.restore_tabs = flag,
                 "memory_saver" => s.memory_saver = flag,
+                "adblock" => s.adblock = flag,
                 "webgl" => s.webgl = flag,
                 "location" => s.location = v.to_owned(),
                 "dns" => s.dns = if v == "system" { String::new() } else { v.to_owned() },
@@ -340,7 +344,7 @@ impl Settings {
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
-             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nkeep_site_data = {}\nrestore_tabs = {}\nmemory_saver = {}\nwebgl = {}\nlocation = {}\n\
+             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nkeep_site_data = {}\nrestore_tabs = {}\nmemory_saver = {}\nadblock = {}\nwebgl = {}\nlocation = {}\n\
              dns = {}\ndns_custom = {}\nproxy = {}\nproxy_custom = {}\n",
             self.javascript,
             self.js_memory_mb,
@@ -355,6 +359,7 @@ impl Settings {
             self.keep_site_data,
             self.restore_tabs,
             self.memory_saver,
+            self.adblock,
             self.webgl,
             self.location,
             if self.dns.is_empty() { "system" } else { &self.dns },

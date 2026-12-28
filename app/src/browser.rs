@@ -32,6 +32,8 @@ enum MenuAction {
     Back,
     Forward,
     Reload,
+    /// AdBlock: remove what is at this place in the page.
+    Remove(f32, f32),
 }
 
 /// An open `<select>` drop-down, drawn by the browser over the page.
@@ -56,6 +58,8 @@ use crate::loader::{LoadEvent, Loader};
 
 #[path = "browser_devtools.rs"]
 mod devtools_ui;
+#[path = "browser_adblock.rs"]
+mod ads_ui;
 #[path = "browser_tools.rs"]
 mod tools;
 use tools::Tools;
@@ -256,6 +260,8 @@ fn is_native_url(u: &str) -> bool {
 /// Clickable controls on the native settings page.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SettingsAction {
+    ToggleAdblock,
+    UpdateLists,
     ToggleJs,
     MemoryDown,
     MemoryUp,
@@ -434,6 +440,7 @@ pub struct Browser {
     popup: Option<SelectPopup>,
     shield: Shield,
     tools: Tools,
+    ads: ads_ui::AdUi,
     touch: Option<(u64, f32, f32, bool)>,
     start_url: Url,
     cursor: CursorIcon,
@@ -459,6 +466,7 @@ impl Browser {
         let small = settings::total_memory_mb().map_or(false, |m| m <= settings::SMALL_MACHINE_MB);
         let settings = Settings::load();
         settings.apply_global();
+        crate::adblock::set_enabled(settings.adblock, false);
         let system_dark = settings.appearance == settings::Appearance::System && settings::desktop_prefers_dark();
         set_color_scheme(&settings, system_dark);
         let lock = if opts.private {
@@ -524,6 +532,7 @@ impl Browser {
             popup: None,
             shield: Shield::default(),
             tools: Tools::default(),
+            ads: ads_ui::AdUi::default(),
             touch: None,
             start_url,
             cursor: CursorIcon::Default,
@@ -885,6 +894,7 @@ impl Browser {
         self.open_site_data();
         self.forget_bookmarks();
         self.load_decisions();
+        self.load_ad_rules();
         self.refresh_plugins();
     }
 
@@ -1348,6 +1358,8 @@ impl Browser {
                 return;
             }
             Update::Notify { title, body } => return self.notify(tab_id, title, body),
+            Update::Picker(s) => return self.picker_update(tab_id, s),
+            Update::PickerRules(r) => return self.picked_rules(r),
             Update::ReadClipboard => {
                 let text = if active { self.paste() } else { None };
                 return self.tabs[i].content.send(Cmd::Clipboard(text.unwrap_or_default()));
@@ -1358,8 +1370,11 @@ impl Browser {
         let tab = &mut self.tabs[i];
         match update {
             Update::Stayed { .. } | Update::Found { .. } | Update::PickFiles { .. } | Update::Notice(_) => {}
+            Update::Picker(_) | Update::PickerRules(_) => {}
             Update::Report(_) | Update::Tell(_) | Update::Notify { .. } | Update::ReadClipboard | Update::Embed(_) => {}
             Update::Committed { nav, url, ok } => {
+                self.ads.closed(tab_id);
+                let tab = &mut self.tabs[i];
                 if nav != tab.nav {
                     return;
                 }
@@ -1619,6 +1634,14 @@ impl Browser {
                 s.webgl = !s.webgl;
                 s.apply_global();
             }
+            SettingsAction::ToggleAdblock => {
+                s.adblock = !s.adblock;
+                crate::adblock::set_enabled(s.adblock, false);
+            }
+            SettingsAction::UpdateLists => {
+                crate::adblock::update();
+                return self.request_redraw();
+            }
             SettingsAction::ToggleMemorySaver => s.memory_saver = !s.memory_saver,
             SettingsAction::ClearHistory => {
                 raccoon_net::cache::clear();
@@ -1715,6 +1738,7 @@ impl Browser {
             self.draw_chrome();
         }
         self.draw_tools();
+        self.draw_picker();
         self.draw_popup();
         self.draw_shield();
     }
@@ -1795,6 +1819,10 @@ impl Browser {
         while entries.last().map_or(false, |e| e.0.is_empty()) {
             entries.pop();
         }
+        if self.ad_page().is_some_and(|u| !crate::adblock::paused(&u)) {
+            entries.push((String::new(), None));
+            entries.push(("Remove this from the page…".into(), Some(MenuAction::Remove(x, y))));
+        }
         let mut items = Vec::new();
         let mut actions = Vec::new();
         for (label, act) in entries {
@@ -1860,6 +1888,7 @@ impl Browser {
                 MenuAction::Back => self.go(idx, -1),
                 MenuAction::Forward => self.go(idx, 1),
                 MenuAction::Reload => self.reload(),
+                MenuAction::Remove(x, y) => self.start_picker(Some((x, y))),
             }
             self.request_redraw();
             return;
@@ -2362,6 +2391,18 @@ impl Browser {
 
         // --- Plugins ---------------------------------------------------
         y += self.heading(x0, y, "Plugins");
+        let (status, may_update) = self.ad_status();
+        let card = Rect::new(x0, y, col_w, row_h + sc(16.0));
+        self.card(card);
+        let ry = y + pad;
+        self.row_text(x0 + pad, ry, inner_w - sc(if may_update { 200.0 } else { 60.0 }), "AdBlock", &status);
+        self.checkbox(right, ry + sc(18.0), self.settings.adblock);
+        // The button lies over the row, and the first hit counts.
+        if may_update {
+            self.button(Rect::new(right - sc(180.0), ry + sc(1.0), sc(130.0), sc(34.0)), "Update lists", SettingsAction::UpdateLists, false);
+        }
+        self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::ToggleAdblock));
+        y += card.h + sc(12.0);
         let dir = profile::plugins_dir().map(|d| d.display().to_string()).unwrap_or_default();
         if !has_profile || self.plugin_list.is_empty() {
             let card = Rect::new(x0, y, col_w, sc(64.0));
@@ -3106,6 +3147,7 @@ impl Browser {
                     "0" => self.zoom_by(0),
                     "d" => self.toggle_bookmark(),
                     "o" if shift => self.open_own(tools::BOOKMARKS_URL),
+                    "x" if shift => self.start_picker(None),
                     "j" => self.open_own(tools::DOWNLOADS_URL),
                     "h" => self.open_own(HISTORY_URL),
                     n @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
@@ -3487,7 +3529,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.mouse = (position.x as f32, position.y as f32);
         }
-        if self.popup_event(&event) || self.shield_event(&event) || self.tools_event(&event) {
+        if self.popup_event(&event) || self.shield_event(&event) || self.tools_event(&event) || self.picker_event(&event) {
             return;
         }
         match event {
@@ -3684,7 +3726,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
-        if let Some(t) = self.toast_ends() {
+        if let Some(t) = self.ad_tick().into_iter().chain(self.toast_ends()).min() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(t));
         }
     }

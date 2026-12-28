@@ -19,6 +19,10 @@ enum Action {
     /// Next state of a permission: ask, allow, block.
     Cycle(Feature),
     Forget,
+    /// AdBlock: open the picker, pause here or go on, undo the picker.
+    Pick,
+    PauseAds,
+    ForgetPicked,
     /// yes, and for good.
     Answer(bool, bool),
 }
@@ -281,6 +285,15 @@ impl Browser {
                 permissions::decide(&origin, f, next);
                 self.keep_decisions(&origin, &[f], next);
             }
+            Action::Pick => return self.start_picker(None),
+            Action::PauseAds => {
+                self.close_shield();
+                return self.pause_ads();
+            }
+            Action::ForgetPicked => {
+                self.close_shield();
+                return self.forget_picked();
+            }
             Action::Forget => {
                 let Some(r) = self.shield_report() else { return };
                 let origin = r.origin();
@@ -483,6 +496,28 @@ impl Browser {
         let report = self.shield_report();
         let safety = Safety::of(&url, conn.as_deref(), report.as_deref());
         let mut rows = vec![Row::Text(safety.about(), theme::TEXT())];
+        if let Some(u) = self.ad_page() {
+            use crate::adblock;
+            let paused = adblock::paused(&u);
+            let blocked: u32 = report.as_ref().map_or(0, |r| r.hosts().iter().map(|h| h.1.blocked).sum());
+            rows.push(Row::Heading("AdBlock"));
+            rows.push(Row::Text(
+                match blocked {
+                    _ if paused => "Paused on this site.".into(),
+                    0 => "Nothing had to be blocked on this page.".into(),
+                    1 => "Blocked 1 request of this page.".into(),
+                    n => format!("Blocked {n} requests of this page."),
+                },
+                theme::MUTED(),
+            ));
+            if !paused {
+                rows.push(Row::Button("Remove something from this page", Action::Pick));
+            }
+            if adblock::picked(&u) > 0 {
+                rows.push(Row::Button("Bring back what I removed on this site", Action::ForgetPicked));
+            }
+            rows.push(Row::Button(if paused { "Use AdBlock on this site" } else { "Pause on this site" }, Action::PauseAds));
+        }
         if let Some(c) = conn.as_deref() {
             rows.push(Row::Heading("Certificate"));
             if let Some(cert) = c.chain.first() {

@@ -2272,6 +2272,8 @@
     return src;
   };
   NATIVE.add(nativeToString);
+  // For functions put in place of others (js/scriptlets.js).
+  H.hookNative = f => { NATIVE.add(f); return f; };
   Object.defineProperty(Function.prototype, "toString", { value: nativeToString, writable: true, configurable: true, enumerable: false });
   function markNatives(root) {
     const seen = new Set();
@@ -4073,8 +4075,8 @@
     }
   };
   class XMLHttpRequest extends EventTarget {
-    constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ""; this.responseText = ""; this.response = ""; this.responseType = ""; this.responseURL = ""; this.timeout = 0; this.withCredentials = false; this.__rc_h = {}; this.upload = new EventTarget(); }
-    open(method, url, async = true) { this.__rc_sync = !async; this.__rc_m = String(method).toUpperCase(); this.__rc_u = new URL(url, DOC.baseURI).href; this.readyState = 1; this.__rc_fire("readystatechange"); }
+    constructor() { super(); this.__rc_v_readyState = 0; this.__rc_v_status = 0; this.__rc_v_statusText = ""; this.__rc_v_responseText = ""; this.__rc_v_response = ""; this.responseType = ""; this.__rc_v_responseURL = ""; this.timeout = 0; this.withCredentials = false; this.__rc_h = {}; this.upload = new EventTarget(); }
+    open(method, url, async = true) { this.__rc_sync = !async; this.__rc_m = String(method).toUpperCase(); this.__rc_u = new URL(url, DOC.baseURI).href; this.__rc_v_readyState = 1; this.__rc_fire("readystatechange"); }
     setRequestHeader(k, v) { this.__rc_h[k] = v; }
     getResponseHeader(k) { return this.__rc_rh ? this.__rc_rh.get(k) : null; }
     getAllResponseHeaders() { return this.__rc_rh ? [...this.__rc_rh].map(([k, v]) => k + ": " + v + "\r\n").sort().join("") : ""; }
@@ -4085,7 +4087,7 @@
       if (this.__rc_sync) {
         const req = new Request(this.__rc_u, { method: this.__rc_m, headers: this.__rc_h, body: /^(GET|HEAD)$/.test(this.__rc_m) || body == null ? undefined : body });
         const r = H.fetchSync(this.__rc_u, this.__rc_m, [...req.headers], req.__rc_body === undefined ? undefined : toBytes(req.__rc_body), "cors", this.withCredentials ? "include" : "same-origin");
-        this.readyState = 4;
+        this.__rc_v_readyState = 4;
         if (typeof r === "string") { console.error("Request to " + this.__rc_u + " failed: " + r); throw new DOMException("A network error occurred.", "NetworkError"); }
         const bytes = new Uint8Array(r[3]), headers = new Headers(r[2]);
         this.__rc_take({ status: r[0], url: r[1], headers, __rc_bytes: () => bytes, __rc_text: () => utf8Decode(bytes) });
@@ -4094,21 +4096,22 @@
       fetch(this.__rc_u, { credentials: this.withCredentials ? "include" : "same-origin", method: this.__rc_m, headers: this.__rc_h, body: this.__rc_m === "GET" || this.__rc_m === "HEAD" ? undefined : body }).then(r => Promise.resolve().then(() => {
         if (this.__rc_aborted) return;
         this.__rc_take(r);
-      }), e => { if (this.__rc_aborted) return; this.readyState = 4; this.__rc_fire("readystatechange"); this.__rc_fire("error"); this.__rc_fire("loadend"); });
+      }), e => { if (this.__rc_aborted) return; this.__rc_v_readyState = 4; this.__rc_fire("readystatechange"); this.__rc_fire("error"); this.__rc_fire("loadend"); });
     }
     __rc_take(r) {
-        this.status = r.status; this.responseURL = r.url; this.__rc_rh = r.headers; this.__rc_ct = r.headers.get("content-type");
+        this.__rc_v_status = r.status; this.__rc_v_responseURL = r.url; this.__rc_rh = r.headers; this.__rc_ct = r.headers.get("content-type");
         const rt = this.responseType;
-        if (rt === "arraybuffer") this.response = r.__rc_bytes().slice().buffer;
-        else if (rt === "blob") this.response = new Blob([r.__rc_bytes()], { type: this.__rc_ct || "" });
+        if (rt === "arraybuffer") this.__rc_v_response = r.__rc_bytes().slice().buffer;
+        else if (rt === "blob") this.__rc_v_response = new Blob([r.__rc_bytes()], { type: this.__rc_ct || "" });
         else {
           const t = r.__rc_text();
-          this.responseText = t;
-          this.response = rt === "json" ? (() => { try { return JSON.parse(t); } catch (e) { return null; } })() : t;
+          this.__rc_v_responseText = t;
+          this.__rc_v_response = rt === "json" ? (() => { try { return JSON.parse(t); } catch (e) { return null; } })() : t;
         }
-        this.readyState = 4; this.__rc_fire("readystatechange"); this.__rc_fire("load"); this.__rc_fire("loadend");
+        this.__rc_v_readyState = 4; this.__rc_fire("readystatechange"); this.__rc_fire("load"); this.__rc_fire("loadend");
     }
   }
+  for (const k of ["readyState", "status", "statusText", "responseText", "response", "responseURL"]) Object.defineProperty(XMLHttpRequest.prototype, k, { get: { [k]() { return this["__rc_v_" + k]; } }[k], configurable: true, enumerable: true });
   XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
 
   // ---------------------------------------------------------------------

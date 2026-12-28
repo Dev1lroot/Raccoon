@@ -147,7 +147,8 @@ fn open(url: &Url, protocols: &[String], page: &Url) -> Result<(WebSocket<Box<dy
 }
 
 fn run(url: Url, protocols: Vec<String>, page: Url, rx: Receiver<WsCommand>, on_event: Box<dyn Fn(WsEvent) + Send>) {
-    if privacy::should_block(&url.as_str().replacen("ws", "http", 1).parse().unwrap_or_else(|_| url.clone()), false) {
+    let filtered = !matches!(crate::filtered(&url, Some(&page), crate::Dest::Empty), crate::Verdict::Pass);
+    if filtered || privacy::should_block(&url.as_str().replacen("ws", "http", 1).parse().unwrap_or_else(|_| url.clone()), false) {
         crate::saw(&url, crate::Seen::Blocked);
         on_event(WsEvent::Error("blocked".into()));
         on_event(WsEvent::Close { code: 1006, reason: String::new(), clean: false });

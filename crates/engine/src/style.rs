@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Computed style, the cascade, inheritance and selector matching.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::css::{
@@ -1477,6 +1477,12 @@ pub struct Styles {
     pub selection: HashMap<NodeId, (Color, Option<Color>)>,
     /// `::backdrop` of modal dialogs and open popovers.
     pub backdrop: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// Elements the user does not want to see: they have a style (which is
+    /// what scripts are told) but get no boxes.
+    pub veiled: HashSet<NodeId>,
+    /// Those of them a simple rule matches (the others are found anew after
+    /// each pass).
+    pub veiled_simple: HashSet<NodeId>,
 }
 
 impl Styles {
@@ -3854,6 +3860,8 @@ pub struct StyleEngine<'a> {
     pub scripting: bool,
     /// What runs on elements: animations and transitions.
     pub anims: crate::anim::Animator,
+    /// Elements that match are not shown (see `Styles::veiled`).
+    pub veil: Option<&'a Cascade>,
 }
 
 /// What the animator needs to know about the element being styled.
@@ -4047,6 +4055,8 @@ impl<'a> StyleEngine<'a> {
             placeholder: HashMap::new(),
             backdrop: HashMap::new(),
             selection: HashMap::new(),
+            veiled: HashSet::new(),
+            veiled_simple: HashSet::new(),
         };
         let root_parent = ComputedStyle::default();
         let mut cand = Vec::new();
@@ -4102,6 +4112,9 @@ impl<'a> StyleEngine<'a> {
                     if is_root {
                         self.ctx.root_font_size = prev.font_size;
                     }
+                    if o.veiled_simple.contains(&id) {
+                        styles.veiled_simple.insert(id);
+                    }
                     if let Some(p) = o.marker.get(&id) {
                         styles.marker.insert(id, p.clone());
                     }
@@ -4140,6 +4153,13 @@ impl<'a> StyleEngine<'a> {
             }
             if style.display == Display::None {
                 continue;
+            }
+            if let Some(v) = self.veil.filter(|_| scope.is_none() && !is_root) {
+                v.candidates(el, &mut cand);
+                let m = Matcher { doc: self.doc, state: self.state, scope: None };
+                if cand.iter().any(|&r| v.rules[r].selector.pseudo_element.is_none() && m.matches(&v.rules[r].selector, id)) {
+                    styles.veiled_simple.insert(id);
+                }
             }
             let (style, changed) = match prev {
                 Some(p) if *p == style => (p, ParentChange::None),
@@ -4577,7 +4597,7 @@ mod tests {
         let cascade = Cascade::new(&refs, &env);
         let state = ElementState::default();
         let shadow = HashMap::new();
-        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, shadow: &shadow, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) }, scripting: false, anims: Default::default() };
+        let mut eng = StyleEngine { doc: &doc, cascade: &cascade, shadow: &shadow, state: &state, ctx: StyleContext { root_font_size: 16.0, viewport: (1000.0, 800.0) }, scripting: false, anims: Default::default(), veil: None };
         let styles = eng.compute_all(None);
         let n = doc.find_element(tag).unwrap();
         styles.get(n).unwrap().clone()

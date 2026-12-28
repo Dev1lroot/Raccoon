@@ -180,6 +180,7 @@ fn live(url: &Url, opts: &Options, paper: bool) -> Result<Shown, String> {
     })));
     let mut settings = Settings::load();
     settings.apply_global();
+    crate::adblock::set_enabled(settings.adblock, true);
     settings.freeze_background_tabs = false;
     if std::env::var("RACCOON_JS").map_or(false, |v| v == "0") {
         settings.javascript = false;

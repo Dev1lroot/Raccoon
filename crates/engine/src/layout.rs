@@ -346,6 +346,8 @@ pub struct LayoutBox {
     /// position: sticky against the viewport: the renderer, hit testing
     /// and geometry shift the box by the page scroll.
     pub vsticky: Option<Sticky>,
+    /// A cover is painted in its place (see `Page::cover`).
+    pub covered: Option<crate::font::FaceId>,
     /// Scroll overflow extent, for `content_height`.
     pub fixed: bool,
     /// Set by the parent's block layout: this box sits in normal block flow,
@@ -398,6 +400,7 @@ impl LayoutBox {
             scroll_applied: (0.0, 0.0),
             sticky_applied: 0.0,
             vsticky: None,
+            covered: None,
             cols: Vec::new(),
             fixed: false,
             in_block_flow: false,

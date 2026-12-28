@@ -31,6 +31,12 @@ impl ImageSizes for ImageTable {
     }
 }
 
+impl ImageTable {
+    fn forget(&mut self, url: &str) {
+        self.sizes.remove(url);
+    }
+}
+
 /// Fetch state of an image element's source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageState {
@@ -115,6 +121,27 @@ pub struct Page {
     pub adopted_css: String,
     /// Set, then call `rescan_stylesheets`.
     pub style_gate: Option<StyleGate>,
+    user_css: String,
+    user_sheet: Option<Stylesheet>,
+    veil: Veil,
+    /// Drawn over the page, in its coordinates (the element picker).
+    overlay: Vec<paint::DisplayItem>,
+}
+
+/// What the user does not want to see. The page is not told.
+#[derive(Default)]
+struct Veil {
+    rules: String,
+    cascade: Option<Cascade>,
+    /// Selectors for which more than the element itself matters: searched
+    /// for in the whole document.
+    wide: Vec<style::SelectorQuery>,
+    /// Single elements.
+    nodes: HashSet<NodeId>,
+    /// Elements with a cover painted in their place.
+    covers: HashSet<NodeId>,
+    /// For the words on them.
+    face: Option<crate::font::FaceId>,
 }
 
 fn resolve(base: &Url, href: &str) -> Option<Url> {
@@ -465,6 +492,10 @@ impl Page {
             sheet_extra: HashMap::new(),
             adopted_css: String::new(),
             style_gate: None,
+            user_css: String::new(),
+            user_sheet: None,
+            veil: Veil::default(),
+            overlay: Vec::new(),
         }
     }
 
@@ -840,6 +871,7 @@ impl Page {
                 sheets.push(ua(style::dark_ua_stylesheet()));
             }
             sheets.extend(author);
+            sheets.extend(self.user_sheet.as_ref().map(|sheet| SheetUse { origin: Origin::Author, sheet, prefix: String::new(), names_only: false }));
             let cascade = Cascade::from_uses(&sheets, &env);
             self.used_dark = used_dark;
             self.cascade = Some((cascade, key, self.sheet_generation));
@@ -854,6 +886,7 @@ impl Page {
             ctx: StyleContext { root_font_size: 16.0, viewport: vp },
             scripting: self.scripting,
             anims: std::mem::take(&mut self.anims),
+            veil: self.veil.cascade.as_ref(),
         };
         let t_style = std::time::Instant::now();
         let full = regen || vp_changed || self.full_style || self.styles.is_none() || shadow_changed;
@@ -892,6 +925,9 @@ impl Page {
             }
         }
         self.anims = std::mem::take(&mut engine.anims);
+        styles.veiled = styles.veiled_simple.clone();
+        styles.veiled.extend(self.veil.nodes.iter().copied());
+        styles.veiled.extend(self.veil.wide.iter().flat_map(|q| q.query(&self.doc, &self.state, NodeId::ROOT, false)));
         self.full_style = false;
         self.style_marks.clear();
         let d_style = t_style.elapsed();
@@ -940,6 +976,7 @@ impl Page {
         }
         self.styles = Some(styles);
         self.root = root;
+        self.mark_covers();
         self.display_list = None;
         self.geometry = None;
         self.dirty = false;
@@ -1044,7 +1081,7 @@ impl Page {
         if old.nodes.len() != new.nodes.len() || old.before.len() != new.before.len() || old.after.len() != new.after.len() || old.selection != new.selection {
             return false;
         }
-        if old.marker != new.marker || old.placeholder != new.placeholder || old.backdrop != new.backdrop {
+        if old.veiled != new.veiled || old.marker != new.marker || old.placeholder != new.placeholder || old.backdrop != new.backdrop {
             return false;
         }
         let mut patch = Patch::default();
@@ -1587,9 +1624,124 @@ impl Page {
                 // Dark colour scheme: the default canvas is dark too.
                 list.background = crate::Color::rgb(0x1c, 0x1b, 0x22);
             }
+            list.items.extend(self.overlay.iter().cloned());
             self.display_list = Some(list);
         }
         self.display_list.as_ref()
+    }
+
+    // -- What the user does not want to see ------------------------------
+
+    /// Hide what matches these selectors, from now on. Those that cannot
+    /// be read are left out.
+    pub fn veil(&mut self, selectors: &[String]) {
+        for s in selectors {
+            // Between elements next to or inside each other.
+            if s.contains(":has(") || s.contains(['+', '~']) && !s.contains('[') || s.contains("-child") || s.contains("-of-type") || s.contains(":empty") || s.contains(" + ") || s.contains(" ~ ") {
+                self.veil.wide.extend(style::SelectorQuery::parse(s));
+            } else if !s.contains(['{', '}']) {
+                self.veil.rules.push_str(s);
+                self.veil.rules.push_str("{display:none}\n");
+            }
+        }
+        let sheet = css::parse_stylesheet(&self.veil.rules);
+        self.veil.cascade = Some(Cascade::new(&[(Origin::Author, &sheet)], &MediaEnv { width: 0.0, height: 0.0, touch: false, dark: false, print: false }));
+        self.full_style = true;
+        self.layout_changed();
+    }
+
+    /// Rules that count as the last of the page's own sheets.
+    pub fn add_user_css(&mut self, css: &str) {
+        self.user_css.push_str(css);
+        self.user_sheet = Some(css::parse_stylesheet(&self.user_css));
+        self.sheet_generation += 1;
+        self.layout_changed();
+    }
+
+    /// Ask for the image again when it is next needed.
+    pub fn forget_image(&mut self, url: &Url) {
+        self.requested_images.remove(url.as_str());
+        self.failed_images.remove(url.as_str());
+        self.images.forget(url.as_str());
+        self.layout_changed();
+    }
+
+    /// Hide a single element, or show it again.
+    pub fn veil_node(&mut self, n: NodeId, on: bool) {
+        if if on { self.veil.nodes.insert(n) } else { self.veil.nodes.remove(&n) } {
+            self.layout_changed();
+        }
+    }
+
+    /// Is it, or something it is in, hidden this way?
+    pub fn veiled(&self, n: NodeId) -> bool {
+        let Some(s) = self.styles.as_ref().filter(|s| !s.veiled.is_empty()) else { return false };
+        let mut n = Some(n);
+        while let Some(x) = n {
+            if s.veiled.contains(&x) {
+                return true;
+            }
+            n = self.doc.composed_parent(x);
+        }
+        false
+    }
+
+    /// About where a hidden element would be, for scripts that measure it.
+    pub fn veiled_rect(&mut self, n: NodeId) -> Option<Rect> {
+        if !self.veiled(n) {
+            return None;
+        }
+        let style = self.computed_style(n)?.clone();
+        // What it is in, if that is shown.
+        let mut p = self.doc.composed_parent(n);
+        let mut around = Rect::new(0.0, 0.0, self.viewport.0, 0.0);
+        while let Some(x) = p {
+            if let Some(r) = self.element_rect(x) {
+                around = r;
+                break;
+            }
+            p = self.doc.composed_parent(x);
+        }
+        let own = |len: Option<crate::values::Len>, of: f32, attr: &str| match len {
+            Some(l) => Some(l.resolve(of)),
+            None => self.doc.element(n).and_then(|e| e.attr(attr)).and_then(|v| v.trim().trim_end_matches("px").parse().ok()),
+        };
+        let edges = |a: usize, b: usize| style.padding[a].px + style.padding[b].px + style.border_width[a] + style.border_width[b];
+        let w = own(style.width, around.w, "width").unwrap_or(if style.display.is_inline_level() && !matches!(self.doc.tag_name(n), Some("img" | "iframe" | "video")) { 60.0 } else { around.w });
+        let text = !self.doc.text_content(n).trim_matches([' ', '\n', '\t', '\r']).is_empty();
+        let h = own(style.height, 0.0, "height").unwrap_or(if text { style.line_height_px(style.font_size * 1.2) } else { 0.0 });
+        Some(Rect::new(around.x, around.y, w + edges(1, 3), h + edges(0, 2)))
+    }
+
+    /// Paint a cover in place of an element, or take it away.
+    pub fn cover(&mut self, n: NodeId, on: bool, fonts: &mut FontContext) {
+        if on && self.veil.face.is_none() {
+            self.veil.face = Some(fonts.resolve(&["sans-serif".to_owned()], Default::default()));
+        }
+        if if on { self.veil.covers.insert(n) } else { self.veil.covers.remove(&n) } {
+            self.mark_covers();
+            self.display_list = None;
+        }
+    }
+
+    pub fn covers(&self) -> &HashSet<NodeId> {
+        &self.veil.covers
+    }
+
+    fn mark_covers(&mut self) {
+        fn walk(b: &mut LayoutBox, covers: &HashSet<NodeId>, face: Option<crate::font::FaceId>) {
+            b.covered = face.filter(|_| b.node.is_some_and(|n| covers.contains(&n)));
+            b.children.iter_mut().for_each(|c| walk(c, covers, face));
+        }
+        if let Some(r) = self.root.as_mut() {
+            walk(r, &self.veil.covers, self.veil.face);
+        }
+    }
+
+    /// Draw this over the page.
+    pub fn set_overlay(&mut self, items: Vec<paint::DisplayItem>) {
+        self.overlay = items;
+        self.display_list = None;
     }
 
     pub fn root_box(&self) -> Option<&LayoutBox> {

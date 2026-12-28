@@ -14,6 +14,7 @@ pub mod loader;
 pub mod permissions;
 pub mod settings;
 pub mod profile;
+pub mod adblock;
 pub mod plugins;
 pub mod memory;
 pub mod media;

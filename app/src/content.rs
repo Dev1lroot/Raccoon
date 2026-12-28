@@ -44,6 +44,9 @@ use crate::settings::Settings;
 mod content_forms;
 pub use content_forms::FormBody;
 use content_forms::{Field, FindState};
+#[path = "content_adblock.rs"]
+mod ads;
+pub use ads::{Pick, PickState};
 #[path = "content_csp.rs"]
 mod content_csp;
 use content_csp::under;
@@ -60,6 +63,8 @@ const MEDIA_JS: &str = include_str!("js/media.js");
 const IDB_JS: &str = include_str!("js/idb.js");
 #[cfg(feature = "gl")]
 const WEBGL_JS: &str = include_str!("js/webgl.js");
+/// Script injections of AdBlock.
+const SCRIPTLETS: &str = include_str!("js/scriptlets.js");
 const WEBXR_JS: &str = include_str!("js/webxr.js");
 #[cfg(feature = "webgpu")]
 const WEBGPU_JS: &str = include_str!("js/webgpu.js");
@@ -245,6 +250,8 @@ pub enum Cmd {
     Crypto { nav: u64, id: u32, result: Option<Vec<u8>> },
     /// The document's Content-Security-Policy was violated.
     Csp { nav: u64, violation: Box<Violation> },
+    /// The element picker of AdBlock.
+    Pick(Pick),
     /// Wake the loop (after unfreezing).
     Wake,
     /// The developer tools attached to (true) or left (false) this tab.
@@ -379,6 +386,10 @@ pub enum Update {
     /// Something the browser has to say about the page (a form field that
     /// is not filled in right).
     Notice(String),
+    /// The element picker of AdBlock changed (None: closed).
+    Picker(Option<PickState>),
+    /// What the user picked is to stay away: rules to keep.
+    PickerRules(Vec<String>),
     /// A message for the user, from the page (Notification).
     Notify { title: String, body: String },
 }
@@ -677,6 +688,7 @@ struct Doc {
     worklet: bool,
     /// When the user last pressed a button or key here.
     last_input: Option<Instant>,
+    ads: ads::Ads,
 }
 
 impl Doc {
@@ -754,6 +766,7 @@ impl Doc {
             }
         }
         if self.page.needs_layout() || self.page.root_box().is_none() {
+            self.filter_scan();
             let (w, h) = self.viewport;
             let t = std::time::Instant::now();
             self.page.layout(&mut self.fonts, w, h);
@@ -771,6 +784,9 @@ impl Doc {
     /// An attribute of `node` changed.
     fn changed_attr(&mut self, node: NodeId, name: &str) {
         self.page.note_attr(node, name);
+        if matches!(name, "class" | "id") {
+            self.ad_renamed(node);
+        }
         self.check_sheets(node);
         if self.frames.any && matches!(name, "src" | "srcdoc" | "name" | "sandbox" | "loading") && self.page.doc.tag_name(node) == Some("iframe") {
             self.frames.dirty = true;
@@ -1058,6 +1074,10 @@ struct Content {
     frame_focus: Option<NodeId>,
     /// The frame an open drop-down belongs to, and its node there.
     frame_popup: Option<(NodeId, i64)>,
+    /// A press on a cover of AdBlock.
+    cover_press: Option<NodeId>,
+    /// The site this page warns of.
+    danger: Option<Url>,
     /// The frame that waits for the clipboard.
     frame_clipboard: Option<frames::WinId>,
     /// This tab's own command channel (WebSocket threads report here).
@@ -1161,6 +1181,8 @@ impl Content {
             frame_press: None,
             frame_focus: None,
             frame_popup: None,
+            cover_press: None,
+            danger: None,
             frame_clipboard: None,
             srcdoc: false,
             bypass: false,
@@ -1339,7 +1361,7 @@ impl Content {
         let mut nodes = d.page.doc.elements_by_tag("video");
         nodes.extend(d.page.doc.elements_by_tag("audio"));
         for n in nodes {
-            if d.page.doc.element(n).map_or(true, |e| e.attr("autoplay").is_none()) || d.media.for_node(n).is_some() {
+            if d.is_covered(n) || d.page.doc.element(n).map_or(true, |e| e.attr("autoplay").is_none()) || d.media.for_node(n).is_some() {
                 continue;
             }
             let Some(url) = media_src(&d, n) else { continue };
@@ -1510,6 +1532,7 @@ impl Content {
     }
 
     fn handle(&mut self, c: Cmd) {
+        let Some(c) = self.ad_input(c) else { return };
         let Some(c) = self.route_input(c) else { return };
         match c {
             Cmd::Frame { window, update } => self.on_frame(window, update),
@@ -1572,6 +1595,7 @@ impl Content {
                 self.need_frame = true;
             }
             Cmd::Bypass => self.bypass = true,
+            Cmd::Pick(p) => self.pick(p),
             Cmd::Print => {
                 self.call_js(|ctx| hook(ctx, "hookPrint")?.call::<_, ()>((true,)));
                 self.print();
@@ -2063,8 +2087,10 @@ impl Content {
                 r.text().replace('&', "&amp;").replace('<', "&lt;")
             ),
             Ok(r) => raccoon_net::error_page(r.url.as_str(), &format!("Raccoon can't display files of type \"{}\" yet.", r.mime())),
+            Err(e) if e.starts_with(crate::adblock::DANGER) => danger_page(&requested),
             Err(e) => raccoon_net::error_page(requested.as_str(), e),
         };
+        self.danger = result.as_ref().is_err_and(|e| e.starts_with(crate::adblock::DANGER)).then(|| requested.clone());
         let is_doc = matches!(&result, Ok(r) if r.is_html() && !r.inert);
         let ok = matches!(&result, Ok(r) if r.status < 400);
         let final_url = result.as_ref().map(|r| r.url.clone()).unwrap_or(requested);
@@ -2168,10 +2194,12 @@ impl Content {
             csp: csp.clone(),
             worklet: false,
             last_input: None,
+            ads: ads::Ads::default(),
         };
         let doc = Rc::new(RefCell::new(doc));
         {
             let mut d = doc.borrow_mut();
+            d.start_filter();
             let nav = d.nav_id();
             for u in d.page.take_stylesheet_requests() {
                 d.pending_sheets += 1;
@@ -2228,6 +2256,13 @@ impl Content {
                 Ok(js) => {
                     self.js = Some(js);
                     self.js_state = JsState::Running;
+                    // Injections may have changed the text of scripts.
+                    let d = doc.borrow();
+                    if !d.injections().is_empty() {
+                        for j in self.ordered.iter_mut().chain(self.async_scripts.iter_mut()).filter(|j| j.src.is_none()) {
+                            j.text = Some(d.page.doc.text_content(j.node));
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("raccoon: cannot start script sandbox: {e}");
@@ -2333,6 +2368,16 @@ impl Content {
                 hook(&ctx, "hookNoEval").and_then(|f| f.call::<_, ()>(())).map_err(|e| describe_error(&ctx, e))?;
             }
             hook(&ctx, "hookSealNatives").and_then(|f| f.call::<_, ()>(())).map_err(|e| describe_error(&ctx, e))?;
+            let inject = doc.borrow().injections();
+            if !inject.is_empty() {
+                let run = || -> rquickjs::Result<()> {
+                    let f: Function = ctx.eval(SCRIPTLETS)?;
+                    f.call((inject, hook(&ctx, "hookNative")?))
+                };
+                if let Err(e) = run() {
+                    eprintln!("raccoon: adblock: {}", describe_error(&ctx, e));
+                }
+            }
             // Debugging aid: RACCOON_DEBUG_PRE=<file> runs before page scripts.
             if let Some(code) = std::env::var_os("RACCOON_DEBUG_PRE").and_then(|p| std::fs::read_to_string(p).ok()) {
                 if let Err(e) = ctx.eval::<(), _>(code) {
@@ -2515,6 +2560,8 @@ impl Content {
         }
         if self.need_frame && self.visible && self.styles_ready {
             self.publish();
+            self.tell_faked();
+            self.pick_watch();
         }
         if anim_frame {
             // Smoothed: one slow frame should not make the next ones late.
@@ -3465,6 +3512,12 @@ impl Content {
                             }
                             if let Some(url) = d.page.base.join(h.trim()).ok() {
                                 let target = link_target(&d, e);
+                                if let Some(u) = self.danger.clone().filter(|_| url.as_str() == OPEN_ANYWAY) {
+                                    drop(d);
+                                    crate::adblock::risk(u.host_str().unwrap_or(""));
+                                    self.send(Update::Navigate { url: u, replace: true, new_tab: false, referrer: None, post: None });
+                                    return;
+                                }
                                 if let Some(name) = e.attr("download").filter(|_| button == 0 && !mods.alt) {
                                     if content_forms::download(&d, &url, name) {
                                         return;
@@ -4360,12 +4413,15 @@ impl Content {
         self.send(Update::Frame { nav: self.nav, list, height });
         let mut regions: Vec<_> = page.scroll_regions.iter().filter(|r| r.user).copied().collect();
         d.frame_regions(&mut regions);
-        let page = &mut d.page;
         if regions != self.last_scrollers {
             self.last_scrollers = regions.clone();
             self.send(Update::Scrollers(regions));
         }
         let nav = NavId { tab: self.tab, nav: self.nav };
+        d.judge_media();
+        let page = &mut d.page;
+        // Covers and hidden pictures change the page once more.
+        self.need_frame |= page.needs_layout() || page.needs_paint();
         for u in page.take_image_requests() {
             self.pending_images += 1;
             self.loader.image(nav, u, Some(&page.url));
@@ -4528,6 +4584,22 @@ fn max_nodes(s: &Settings) -> usize {
 fn body_bytes(b: Option<rquickjs::TypedArray<'_, u8>>) -> Option<Vec<u8>> {
     // SAFETY: no JavaScript runs while the native has the slice.
     b.map(|b| unsafe { b.as_bytes() }.unwrap_or_default().to_vec())
+}
+
+/// The link that opens a dangerous site all the same; it works only on the
+/// page that warns of it.
+const OPEN_ANYWAY: &str = "about:open-anyway";
+
+fn danger_page(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("").replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        "<!DOCTYPE html><html><head><title>Dangerous site</title><style>\
+         body{{font-family:sans-serif;background:#8c1d18;color:#fff;margin:0}}main{{max-width:600px;margin:90px auto;padding:0 24px}}\
+         h1{{font-size:28px}}p{{line-height:1.5}}code{{background:#0004;padding:2px 6px;border-radius:4px;word-break:break-all}}\
+         a{{color:#fff}}.b{{display:inline-block;background:#fff;color:#8c1d18;text-decoration:none;border-radius:8px;padding:10px 18px;margin:10px 18px 0 0;font-weight:bold}}\
+         </style></head><body><main><h1>This site is dangerous</h1><p><code>{host}</code> is on a list of sites that spread malware, steal passwords or cheat. AdBlock did not open it.</p>\
+         <p><a class=b href=\"about:home\">Go to the start page</a> <a href=\"{OPEN_ANYWAY}\">Open it anyway</a></p></main></body></html>"
+    )
 }
 
 /// A URL as js/prelude.js keeps it.
@@ -5314,7 +5386,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         let sy = d.scroll_y;
         match d.page.element_rect_page(n, sy) {
             Some(r) => vec![r.x as f64, r.y as f64, r.w as f64, r.h as f64],
-            None => vec![0.0; 4],
+            None => d.page.veiled_rect(n).map_or(vec![0.0; 4], |r| vec![r.x as f64, r.y as f64, r.w as f64, r.h as f64]),
         }
     });
     def!("elementAt", |d, x: f64, y: f64| -> i64 {
@@ -5485,7 +5557,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         match d.page.scroll_regions.iter().find(|r| r.node == n) {
             Some(r) => vec![x as f64, y as f64, (r.rect.w + r.max_x) as f64, (r.rect.h + r.max_y) as f64, r.rect.w as f64, r.rect.h as f64],
             None => {
-                let (w, h) = d.page.client_size(n).map_or((0.0, 0.0), |s| (s.0 as f64, s.1 as f64));
+                let (w, h) = d.page.client_size(n).or_else(|| d.page.veiled_rect(n).map(|r| (r.w, r.h))).map_or((0.0, 0.0), |s| (s.0 as f64, s.1 as f64));
                 vec![x as f64, y as f64, w, h, w, h]
             }
         }

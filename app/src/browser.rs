@@ -270,6 +270,7 @@ enum SettingsAction {
     Appearance(settings::Appearance),
     ToggleSaveForms,
     ToggleSiteData,
+    ToggleRestore,
     ClearSiteData,
     ToggleMemorySaver,
     ToggleWebGl,
@@ -951,6 +952,7 @@ impl Browser {
             Ok(p) => {
                 self.set_profile(Some(p));
                 self.leave_lock();
+                self.restore_session();
             }
             Err(e) => {
                 let mut e = e;
@@ -966,6 +968,7 @@ impl Browser {
 
     fn lock_profile(&mut self) {
         let name = self.profile.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "default".into());
+        self.save_session(true);
         self.set_profile(None);
         let mut l = LockScreen { profiles: profile::list_profiles(), focus: 1, ..Default::default() };
         l.fields[0].set(&name);
@@ -1587,6 +1590,7 @@ impl Browser {
                     }
                 }
             }
+            SettingsAction::ToggleRestore => s.restore_tabs = !s.restore_tabs,
             SettingsAction::ClearSiteData => {
                 raccoon_net::cache::clear();
                 if let Err(e) = crate::site_data::delete() {
@@ -2319,7 +2323,7 @@ impl Browser {
 
         // --- Profile ---------------------------------------------------
         y += self.heading(x0, y, "Profile");
-        let card = Rect::new(x0, y, col_w, row_h + sc(16.0));
+        let card = Rect::new(x0, y, col_w, 2.0 * row_h + sc(16.0));
         self.card(card);
         let ry = y + pad;
         let (title, desc, btn) = match &self.profile {
@@ -2332,6 +2336,12 @@ impl Browser {
         };
         self.row_text(x0 + pad, ry, inner_w - sc(170.0), &title, &desc);
         self.button(Rect::new(right - sc(150.0), ry + sc(1.0), sc(150.0), sc(34.0)), btn, SettingsAction::LockProfile, false);
+        let ry = ry + row_h;
+        self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
+        let desc = if has_profile { "When you unlock your profile. If this is off, Ctrl+Shift+T brings them back one by one." } else { "Needs an unlocked profile." };
+        self.row_text(x0 + pad, ry, inner_w - sc(60.0), "Open the tabs of the last session", desc);
+        self.checkbox(right, ry + sc(18.0), self.settings.restore_tabs);
+        self.settings_hits.push((Rect::new(x0, ry - sc(8.0), col_w, row_h), SettingsAction::ToggleRestore));
         y += card.h + sc(28.0);
 
         // --- Plugins ---------------------------------------------------
@@ -3646,6 +3656,7 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.save_session(false);
         if self.settings.memory_saver && memory::info().is_some() {
             self.check_memory();
             event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_memory_check + MEMORY_CHECK));
@@ -3658,6 +3669,7 @@ impl ApplicationHandler<UserEvent> for Browser {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_session(true);
         // Tear down GPU resources while the window still exists.
         self.gpu = None;
         self.tabs.clear();

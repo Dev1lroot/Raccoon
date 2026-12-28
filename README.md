@@ -104,7 +104,7 @@ picks the change up when it is reloaded.
 | Ctrl + / - / 0, Ctrl+wheel | Zoom, kept for each site until Raccoon closes |
 | Ctrl+D, Ctrl+Shift+O | Bookmark the page (or click the ribbon in the address field), show bookmarks |
 | Ctrl+J, Ctrl+H | Downloads (`about:downloads`), history |
-| Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, open the closed one again |
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, open the closed one again (after a start: those of the last session) |
 | Ctrl+Tab, Ctrl+1 … Ctrl+9 | Change tabs |
 
 Files a server sends as attachments, or of a kind Raccoon cannot show, go to
@@ -267,6 +267,9 @@ html
   `proxy = http://…`). The proxy looks up the names. Only this machine
   (`localhost`) is reached directly. Tor hides your address, but Raccoon is
   not Tor Browser: sites can still tell it from other browsers.
+- With a profile, the open tabs are written down encrypted. Settings, Profile
+  has a switch to open them again when the profile is unlocked; each loads when
+  it is first looked at.
 - The HTTP cache is kept apart by the site in the address bar, so a file one
   site made you load says nothing to another. It holds up to 32 MB in memory
   (6 MB on machines with 1 GB or less) and, with a profile that keeps site
@@ -409,8 +412,7 @@ how unusual the browser is.
 WebAssembly runs in an interpreter (wasmi): safe and small, but much slower
 than a compiler, and without threads or exceptions.
 
-Not yet: service workers, HTTP/2, printing, restoring the
-last session, camera and microphone capture, headsets,
+Not yet: service workers, HTTP/2, printing, camera and microphone capture, headsets,
 full CSS Grid, parent/child margin collapsing.
 
 ## Shaders

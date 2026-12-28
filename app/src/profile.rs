@@ -443,6 +443,21 @@ impl Profile {
         }
     }
 
+    // -- open tabs ------------------------------------------------------
+
+    /// Write down the open tabs, encrypted.
+    pub fn save_session(&self, fields: &[&str]) -> Result<(), String> {
+        let data = self.keys.seal(b"session", fields)?;
+        let (tmp, path) = (self.dir.join("session.tmp"), self.dir.join("session"));
+        std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        restrict(&tmp);
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    pub fn session(&self) -> Option<Vec<String>> {
+        self.keys.open(b"session", &std::fs::read(self.dir.join("session")).ok()?)
+    }
+
     // -- bookmarks ------------------------------------------------------
 
     fn marks_db(&mut self) -> Result<&Connection, String> {
@@ -814,6 +829,10 @@ mod tests {
             let mut p = Profile::unlock("work", "battery staple").unwrap();
             assert_eq!(p.history_count().unwrap(), 2);
             p.clear_history().unwrap();
+            assert!(p.session().is_none());
+            p.save_session(&["1", "https://a.example/"]).unwrap();
+            assert_eq!(p.session().unwrap(), ["1", "https://a.example/"]);
+            assert!(!std::fs::read(p.dir.join("session")).unwrap().windows(7).any(|w| w == b"example"));
             let d = p.cache_disk();
             let (name, other) = ((d.name)("https://a.example/ 1"), (d.name)("https://a.example/ 2"));
             let sealed = (d.seal)(&name, b"secret page").unwrap();

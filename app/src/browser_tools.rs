@@ -13,6 +13,12 @@ const ZOOMS: [f32; 15] = [0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2
 const FIND_W: f32 = 380.0;
 const FIND_H: f32 = 40.0;
 const CLOSED_TABS: usize = 20;
+/// Of open tabs, in the profile: how often, how many, how many pages before and
+/// after the one shown, and how much of what a page keeps with each.
+const SESSION_EVERY: Duration = Duration::from_secs(10);
+const SESSION_TABS: usize = 200;
+const SESSION_PAGES: usize = 10;
+const SESSION_STATE: usize = 16 << 10;
 const MAX_LINES: usize = 14;
 
 pub(super) const DOWNLOADS_URL: &str = "about:downloads";
@@ -62,6 +68,9 @@ pub(super) struct Tools {
     zooms: HashMap<String, f32>,
     /// History and position of closed tabs.
     closed: Vec<(Vec<HistEntry>, usize)>,
+    /// The open tabs as last written down, and when.
+    session: Vec<String>,
+    session_at: Option<Instant>,
     /// Without a profile: kept until the browser ends.
     bookmarks: Vec<profile::Bookmark>,
     /// Whether the page shown is bookmarked: (address, answer).
@@ -71,6 +80,32 @@ pub(super) struct Tools {
     wheel: f32,
     /// The downloads changed while their page was loading.
     pub(super) stale: bool,
+}
+
+/// Title, history and position in it of a tab.
+type SavedTab = (String, Vec<HistEntry>, usize);
+
+/// The tabs `save_session` wrote, and which was shown.
+fn read_session(fields: Vec<String>) -> Option<(usize, Vec<SavedTab>)> {
+    let mut f = fields.into_iter();
+    let active: usize = f.next()?.parse().ok()?;
+    let mut tabs = Vec::new();
+    while let Some(title) = f.next() {
+        let (pos, n): (usize, usize) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+        let mut history = Vec::new();
+        for i in 0..n {
+            let url = Url::parse(&f.next()?).ok()?;
+            let scroll = f.next()?.parse::<i64>().ok()? as f32;
+            let state = f.next().filter(|s| !s.is_empty());
+            // Every page has to be loaded again.
+            history.push(HistEntry { url, scroll, doc: u64::MAX - i as u64, state });
+        }
+        if pos >= history.len() {
+            return None;
+        }
+        tabs.push((title, history, pos));
+    }
+    (active < tabs.len()).then_some((active, tabs))
 }
 
 /// `about:` pages the browser writes itself; web pages may not open them.
@@ -409,6 +444,83 @@ impl Browser {
         self.navigate(i, url, false);
         self.tabs[i].restore_scroll = Some(scroll);
         self.sync_address();
+    }
+
+    // --- the last session ----------------------------------------------------
+
+    /// Write down the open tabs in the profile, if they changed; unless
+    /// `now`, not more often than every few seconds.
+    pub(super) fn save_session(&mut self, now: bool) {
+        if self.lock.is_some() || (!now && self.tools.session_at.is_some_and(|t| t.elapsed() < SESSION_EVERY)) {
+            return;
+        }
+        let Some(p) = self.profile.as_ref() else { return };
+        self.tools.session_at = Some(Instant::now());
+        let (mut fields, mut active) = (Vec::new(), 0);
+        let own = |u: &Url| u.as_str() == "about:home" || is_native_url(u.as_str());
+        let kept = self.tabs.iter().enumerate().filter(|(_, t)| t.url().is_some_and(|u| !own(u)));
+        for (n, (i, t)) in kept.take(SESSION_TABS).enumerate() {
+            if i <= self.active {
+                active = n;
+            }
+            // What is near the page shown.
+            let from = t.pos.saturating_sub(SESSION_PAGES);
+            let list = &t.history[from..t.history.len().min(t.pos + SESSION_PAGES)];
+            fields.extend([t.title.clone(), (t.pos - from).to_string(), list.len().to_string()]);
+            for (k, e) in list.iter().enumerate() {
+                let scroll = if from + k == t.pos { t.scroll_y } else { e.scroll };
+                let state = e.state.clone().filter(|s| s.len() <= SESSION_STATE).unwrap_or_default();
+                fields.extend([e.url.to_string(), (scroll as i64).to_string(), state]);
+            }
+        }
+        fields.insert(0, active.to_string());
+        if self.tools.session == fields {
+            return;
+        }
+        match p.save_session(&fields.iter().map(String::as_str).collect::<Vec<_>>()) {
+            Ok(()) => self.tools.session = fields,
+            Err(e) => eprintln!("raccoon: cannot save the open tabs: {e}"),
+        }
+    }
+
+    /// After a profile was unlocked: its tabs from last time, or, if they are
+    /// not to be opened, make them the ones closed last.
+    pub(super) fn restore_session(&mut self) {
+        self.tools.session.clear();
+        let blank = |t: &Tab| t.url().is_none_or(|u| u.as_str() == "about:home" || is_native_url(u.as_str()));
+        let at_home = self.tabs.len() == 1 && blank(&self.tabs[0]);
+        // Tabs that stayed open while the profile was locked are still here.
+        if self.tabs.len() > 1 {
+            return;
+        }
+        let Some((active, list)) = self.profile.as_ref().and_then(Profile::session).and_then(read_session) else { return };
+        if !self.settings.restore_tabs {
+            let mut list: Vec<_> = list.into_iter().map(|(_, h, pos)| (h, pos)).collect();
+            // The one last shown comes back first.
+            let shown = list.remove(active);
+            list.reverse();
+            list.push(shown);
+            let extra = list.len().saturating_sub(CLOSED_TABS);
+            list.drain(..extra);
+            self.tools.closed = list;
+            return;
+        }
+        for (title, history, pos) in list {
+            self.open_tab(Url::parse("about:blank").unwrap(), false);
+            let i = self.tabs.len() - 1;
+            // It loads when it is first looked at.
+            let fresh = self.spawn_content(self.tabs[i].id, false);
+            let t = &mut self.tabs[i];
+            t.content = fresh;
+            t.scroll_y = history[pos].scroll;
+            (t.title, t.history, t.pos) = (title, history, pos);
+            (t.loading, t.hibernated) = (false, true);
+        }
+        if at_home {
+            self.activate(active + 1);
+            self.drop_tab(0);
+        }
+        self.request_redraw();
     }
 
     /// The navigation `nav` of a tab led nowhere: back to the page of `back`.

@@ -205,6 +205,8 @@ pub struct Settings {
     pub save_form_data: bool,
     /// Cookies and storage of sites outlive the session (in the profile).
     pub keep_site_data: bool,
+    /// Open the tabs of the last session when a profile is unlocked.
+    pub restore_tabs: bool,
     /// When free memory runs low, move background tabs to disk.
     pub memory_saver: bool,
     /// Let pages draw 3D graphics with WebGL.
@@ -240,6 +242,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             save_form_data: true,
             keep_site_data: true,
+            restore_tabs: false,
             memory_saver: true,
             webgl: true,
             location: String::new(),
@@ -309,6 +312,7 @@ impl Settings {
                 "appearance" => s.appearance = Appearance::from_key(v).unwrap_or(s.appearance),
                 "save_form_data" => s.save_form_data = flag,
                 "keep_site_data" => s.keep_site_data = flag,
+                "restore_tabs" => s.restore_tabs = flag,
                 "memory_saver" => s.memory_saver = flag,
                 "webgl" => s.webgl = flag,
                 "location" => s.location = v.to_owned(),
@@ -336,7 +340,7 @@ impl Settings {
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
-             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nkeep_site_data = {}\nmemory_saver = {}\nwebgl = {}\nlocation = {}\n\
+             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nkeep_site_data = {}\nrestore_tabs = {}\nmemory_saver = {}\nwebgl = {}\nlocation = {}\n\
              dns = {}\ndns_custom = {}\nproxy = {}\nproxy_custom = {}\n",
             self.javascript,
             self.js_memory_mb,
@@ -349,6 +353,7 @@ impl Settings {
             self.appearance.key(),
             self.save_form_data,
             self.keep_site_data,
+            self.restore_tabs,
             self.memory_saver,
             self.webgl,
             self.location,

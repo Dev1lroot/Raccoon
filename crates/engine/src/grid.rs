@@ -28,7 +28,7 @@ pub struct Track {
 impl Track {
     pub const AUTO: Track = Track { min: Breadth::Auto, max: Breadth::Auto, fit: None };
 
-    fn single(b: Breadth) -> Track {
+    pub fn single(b: Breadth) -> Track {
         match b {
             // A bare flexible size is minmax(auto, <flex>).
             Breadth::Fr(_) => Track { min: Breadth::Auto, max: b, fit: None },
@@ -55,6 +55,9 @@ pub struct TrackList {
     /// Names of each line: `tracks.len() + 1` entries.
     pub names: Vec<Vec<String>>,
     pub auto_repeat: Option<AutoRepeat>,
+    /// `subgrid`: the tracks are those of the grid around it, `names` are
+    /// further names for their lines.
+    pub subgrid: bool,
 }
 
 impl TrackList {
@@ -147,13 +150,18 @@ fn names_of(block: &[Cv]) -> Vec<String> {
 }
 
 /// Parse a track list (`grid-template-columns` / `-rows`). `None` for
-/// `none` or anything we cannot use (subgrid, masonry, invalid).
+/// `none` or anything we cannot use (masonry, invalid).
 pub fn parse_track_list(v: &[Cv], len: &dyn Fn(&Cv) -> Option<Len>) -> Option<TrackList> {
     let toks: Vec<&Cv> = v.iter().filter(|c| !c.is_ws()).collect();
     if toks.is_empty() || toks.len() == 1 && toks[0].ident().map_or(false, |i| i.eq_ignore_ascii_case("none")) {
         return None;
     }
-    let mut tl = TrackList { tracks: Vec::new(), names: vec![Vec::new()], auto_repeat: None };
+    if toks[0].ident().is_some_and(|i| i.eq_ignore_ascii_case("subgrid")) {
+        // (Not repeat() of names.)
+        let names = toks[1..].iter().map(|c| if let Cv::Block('[', inner) = c { names_of(inner) } else { Vec::new() }).collect();
+        return Some(TrackList { names, subgrid: true, ..TrackList::default() });
+    }
+    let mut tl = TrackList { names: vec![Vec::new()], ..TrackList::default() };
     for c in toks {
         match c {
             Cv::Block('[', inner) => tl.names.last_mut().unwrap().extend(names_of(inner)),
@@ -189,9 +197,6 @@ pub fn parse_track_list(v: &[Cv], len: &dyn Fn(&Cv) -> Option<Len>) -> Option<Tr
                 }
             }
             _ => {
-                if c.ident().map_or(false, |i| i.eq_ignore_ascii_case("subgrid") || i.eq_ignore_ascii_case("masonry")) {
-                    return None;
-                }
                 tl.tracks.push(track(c, len)?);
                 tl.names.push(Vec::new());
             }

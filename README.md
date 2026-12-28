@@ -414,8 +414,7 @@ how unusual the browser is.
 WebAssembly runs in an interpreter (wasmi): safe and small, but much slower
 than a compiler, and without threads or exceptions.
 
-Not yet: service workers, HTTP/2, camera and microphone capture, headsets,
-full CSS Grid, parent/child margin collapsing.
+Not yet: service workers, HTTP/2, camera and microphone capture, headsets.
 
 ## Shaders
 

@@ -334,6 +334,8 @@ pub struct LayoutBox {
     pub margin: Edges,
     pub first_baseline: Option<f32>,
     pub last_baseline: Option<f32>,
+    /// A grid in a grid: the tracks it may use for `subgrid`.
+    sub: Option<Box<grid_layout::Subgrid>>,
     intrinsic_cache: Option<(f32, f32)>,
     /// Scroll offset the content of this scroll container has been moved
     /// by (see `scroll::apply`).
@@ -392,6 +394,7 @@ impl LayoutBox {
             first_baseline: None,
             last_baseline: None,
             intrinsic_cache: None,
+            sub: None,
             scroll_applied: (0.0, 0.0),
             sticky_applied: 0.0,
             vsticky: None,
@@ -886,9 +889,12 @@ impl LayoutBox {
         // bottom alone, percentages of the height).
         if s.is_positioned() && s.position != Position::Fixed && definite_h.is_none() {
             let cb = AbsCb { rect: self.padding_box_with_h(self.content.h), definite_h: true };
-            fn fix(b: &mut LayoutBox, ctx: &mut LayoutCtx, cb: AbsCb) {
+            fn fix(b: &mut LayoutBox, ctx: &mut LayoutCtx, cb: AbsCb, own: bool) {
+                let grid = own && b.kind == BoxKind::Grid;
                 for ch in &mut b.children {
                     match ch.style.position {
+                        // Placed on the grid, and done.
+                        Position::Absolute if grid && ch.in_grid_area() => {}
                         Position::Absolute => {
                             let st = &ch.style;
                             let needs = st.inset[2].is_some()
@@ -901,12 +907,12 @@ impl LayoutBox {
                                 ch.layout_abs(ctx, mb.x, mb.y, cb);
                             }
                         }
-                        Position::Static => fix(ch, ctx, cb),
+                        Position::Static => fix(ch, ctx, cb, false),
                         _ => {}
                     }
                 }
             }
-            fix(self, ctx, cb);
+            fix(self, ctx, cb, true);
         }
 
         // Margins collapsed through from the first/last child.

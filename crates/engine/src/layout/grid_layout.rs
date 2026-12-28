@@ -6,6 +6,46 @@
 use super::*;
 use crate::grid::{area_rects, Breadth, GridTemplate, Line, Track};
 
+/// Tracks of the grid around this one, for each axis that is a subgrid.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Subgrid {
+    cols: Option<SubAxis>,
+    rows: Option<SubAxis>,
+}
+
+#[derive(Debug, Clone)]
+struct SubAxis {
+    /// The names of the lines, one more than there are tracks.
+    names: Vec<Vec<String>>,
+    /// The sizes less the edges of this box, once they are known.
+    sizes: Option<Vec<f32>>,
+    gap: f32,
+}
+
+impl SubAxis {
+    fn len(&self) -> usize {
+        self.names.len() - 1
+    }
+
+    /// The gap to use: its own if it has one.
+    fn gap(&self, own: f32) -> f32 {
+        if own > 0.0 { own } else { self.gap }
+    }
+
+    /// Tracks of the sizes `outer`, inside a box with edges `a` and `b`.
+    fn resize(&mut self, outer: &[f32], own_gap: f32, a: f32, b: f32) {
+        let mut v = outer.to_vec();
+        // Its gaps are centred on those of the outer grid.
+        let d = (self.gap - self.gap(own_gap)) / 2.0;
+        let n = v.len();
+        for (i, s) in v.iter_mut().enumerate() {
+            *s += if i > 0 { d } else { -a } + if i + 1 < n { d } else { -b };
+            *s = s.max(0.0);
+        }
+        self.sizes = Some(v);
+    }
+}
+
 /// Where every in-flow item goes, in track indices (end-exclusive).
 struct Placement {
     cols: Vec<Track>,
@@ -13,6 +53,9 @@ struct Placement {
     /// auto-fit repetitions that hold no item (sized and gapped as 0).
     col_collapsed: Vec<bool>,
     row_collapsed: Vec<bool>,
+    /// The names of the explicit lines.
+    col_names: Vec<Vec<String>>,
+    row_names: Vec<Vec<String>>,
     /// (child index, row start, row end, column start, column end).
     items: Vec<(usize, usize, usize, usize, usize)>,
 }
@@ -75,8 +118,25 @@ fn explicit_axis(
     avail: Option<f32>,
     gap: f32,
     areas: &[(String, usize, usize)],
+    sub: Option<&SubAxis>,
 ) -> (Vec<Track>, Vec<Vec<String>>, Option<(usize, usize)>) {
-    let (mut tracks, mut names, rep) = match tl {
+    if let (Some(tl), Some(sub)) = (tl.filter(|t| t.subgrid), sub) {
+        let tracks = match &sub.sizes {
+            Some(s) => s.iter().map(|s| Track::single(Breadth::Len(Len::px(*s)))).collect(),
+            None => vec![Track::AUTO; sub.len()],
+        };
+        let mut names = sub.names.clone();
+        for (all, own) in names.iter_mut().zip(&tl.names) {
+            all.extend(own.iter().cloned());
+        }
+        let lines = names.len();
+        for (name, a, b) in areas.iter().filter(|a| a.2 < lines) {
+            names[*a].push(format!("{name}-start"));
+            names[*b].push(format!("{name}-end"));
+        }
+        return (tracks, names, None);
+    }
+    let (mut tracks, mut names, rep) = match tl.filter(|t| !t.subgrid) {
         Some(tl) => {
             let n = repeat_count(tl, avail, gap);
             let (t, nm) = tl.expand(n);
@@ -457,8 +517,10 @@ impl LayoutBox {
         let rects = g.areas.as_deref().map(area_rects).unwrap_or_default();
         let col_areas: Vec<(String, usize, usize)> = rects.iter().map(|a| (a.0.clone(), a.2, a.4)).collect();
         let row_areas: Vec<(String, usize, usize)> = rects.iter().map(|a| (a.0.clone(), a.1, a.3)).collect();
-        let (mut cols, col_names, col_fit) = explicit_axis(g.columns.as_ref(), avail_w, col_gap, &col_areas);
-        let (mut rows, row_names, row_fit) = explicit_axis(g.rows.as_ref(), avail_h, row_gap, &row_areas);
+        let sub_cols = self.sub.as_ref().and_then(|s| s.cols.as_ref());
+        let sub_rows = self.sub.as_ref().and_then(|s| s.rows.as_ref());
+        let (mut cols, col_names, col_fit) = explicit_axis(g.columns.as_ref(), avail_w, col_gap, &col_areas, sub_cols);
+        let (mut rows, row_names, row_fit) = explicit_axis(g.rows.as_ref(), avail_h, row_gap, &row_areas, sub_rows);
 
         let mut order: Vec<usize> = (0..self.children.len()).filter(|&i| !self.children[i].style.is_out_of_flow()).collect();
         order.sort_by_key(|&i| self.children[i].style.order);
@@ -485,7 +547,7 @@ impl LayoutBox {
             .unwrap_or(1)
             .max(1);
         auto_place(&mut tmp, minor_n, g.dense);
-        let items: Vec<(usize, usize, usize, usize, usize)> = order
+        let mut items: Vec<(usize, usize, usize, usize, usize)> = order
             .iter()
             .zip(&tmp)
             .map(|(&i, t)| {
@@ -497,6 +559,17 @@ impl LayoutBox {
                 }
             })
             .collect();
+        // A subgrid has no tracks but those it got.
+        if let Some(n) = sub_rows.map(|s| s.len()) {
+            for t in &mut items {
+                (t.1, t.2) = (t.1.min(n - 1), t.2.min(n));
+            }
+        }
+        if let Some(n) = sub_cols.map(|s| s.len()) {
+            for t in &mut items {
+                (t.3, t.4) = (t.3.min(n - 1), t.4.min(n));
+            }
+        }
         // Implicit tracks after the explicit grid.
         let n_cols = items.iter().map(|t| t.4).max().unwrap_or(0).max(cols.len());
         let n_rows = items.iter().map(|t| t.2).max().unwrap_or(0).max(rows.len());
@@ -513,7 +586,79 @@ impl LayoutBox {
         };
         let col_collapsed = collapse(col_fit, cols.len(), &|i| items.iter().any(|t| t.3 <= i && i < t.4));
         let row_collapsed = collapse(row_fit, rows.len(), &|i| items.iter().any(|t| t.1 <= i && i < t.2));
-        Placement { cols, rows, col_collapsed, row_collapsed, items }
+        Placement { cols, rows, col_collapsed, row_collapsed, col_names, row_names, items }
+    }
+
+    /// Placed absolutely, but in an area of the grid?
+    pub(super) fn in_grid_area(&self) -> bool {
+        let line = |l: &Line| !matches!(l, Line::Auto | Line::Span(..));
+        self.style.position == Position::Absolute
+            && self.style.grid_place.as_deref().is_some_and(|p| line(&p.row.0) || line(&p.row.1) || line(&p.col.0) || line(&p.col.1))
+    }
+
+    /// Tell a child which tracks it is in, if it is a subgrid.
+    fn offer_tracks(&mut self, p: &Placement, i: usize, col_gap: f32, row_gap: f32) {
+        let Some(&(_, r0, r1, c0, c1)) = p.items.iter().find(|t| t.0 == i) else { return };
+        let ch = &mut self.children[i];
+        ch.sub = None;
+        let Some(g) = ch.style.grid.as_deref().filter(|_| ch.kind == BoxKind::Grid) else { return };
+        let axis = |own: &Option<crate::grid::TrackList>, names: &[Vec<String>], a: usize, b: usize, gap: f32| {
+            own.as_ref().filter(|t| t.subgrid && b > a)?;
+            Some(SubAxis { names: (a..=b).map(|i| names.get(i).cloned().unwrap_or_default()).collect(), sizes: None, gap })
+        };
+        let s = Subgrid { cols: axis(&g.columns, &p.col_names, c0, c1, col_gap), rows: axis(&g.rows, &p.row_names, r0, r1, row_gap) };
+        if s.cols.is_some() || s.rows.is_some() {
+            ch.sub = Some(Box::new(s));
+        }
+    }
+
+    /// What child `i`, in the columns from `c0`, needs of them: a subgrid
+    /// asks for each of its items.
+    fn column_needs(&mut self, ctx: &mut LayoutCtx, c0: usize, c1: usize, out: &mut Vec<Contribution>) {
+        let Some(sub) = self.sub.as_ref().and_then(|s| s.cols.clone()) else {
+            let (min, max) = self.intrinsic(ctx);
+            out.push(Contribution { start: c0, end: c1, min, max });
+            return;
+        };
+        self.compute_edges(0.0);
+        let (l, r) = (self.margin.l + self.border.l + self.padding.l, self.margin.r + self.border.r + self.padding.r);
+        let (gap, row_gap) = (sub.gap(self.style.column_gap.px), self.style.row_gap.px);
+        let p = self.grid_placement(None, None, gap, row_gap);
+        for &(i, _, _, a, b) in &p.items {
+            self.offer_tracks(&p, i, gap, row_gap);
+            let from = out.len();
+            self.children[i].column_needs(ctx, c0 + a, c0 + b, out);
+            for c in &mut out[from..] {
+                let e = if c.start == c0 { l } else { 0.0 } + if c.end == c1 { r } else { 0.0 };
+                c.min += e;
+                c.max += e;
+            }
+        }
+        // Its edges count even where nothing is.
+        out.push(Contribution { start: c0, end: c0 + 1, min: l, max: l });
+        out.push(Contribution { start: c1 - 1, end: c1, min: r, max: r });
+    }
+
+    /// The same for rows, after a layout.
+    fn row_needs(&self, r0: usize, r1: usize, out: &mut Vec<Contribution>) {
+        let Some(sub) = self.sub.as_ref().and_then(|s| s.rows.as_ref()) else {
+            let h = self.margin_box().h;
+            out.push(Contribution { start: r0, end: r1, min: h, max: h });
+            return;
+        };
+        let (t, b) = (self.margin.t + self.border.t + self.padding.t, self.margin.b + self.border.b + self.padding.b);
+        let p = self.grid_placement(Some(self.content.w), None, self.style.column_gap.resolve(self.content.w), sub.gap(self.style.row_gap.px));
+        for &(i, a, z, _, _) in &p.items {
+            let from = out.len();
+            self.children[i].row_needs(r0 + a, r0 + z, out);
+            for c in &mut out[from..] {
+                let e = if c.start == r0 { t } else { 0.0 } + if c.end == r1 { b } else { 0.0 };
+                c.min += e;
+                c.max += e;
+            }
+        }
+        out.push(Contribution { start: r0, end: r0 + 1, min: t, max: t });
+        out.push(Contribution { start: r1 - 1, end: r1, min: b, max: b });
     }
 
     /// Min-content and max-content widths of the grid's content box.
@@ -525,10 +670,10 @@ impl LayoutBox {
         let mut mins = Vec::new();
         let mut maxs = Vec::new();
         for &(i, _, _, c0, c1) in &p.items {
-            let (a, b) = self.children[i].intrinsic(ctx);
-            mins.push(Contribution { start: c0, end: c1, min: a, max: a });
-            maxs.push(Contribution { start: c0, end: c1, min: a, max: b });
+            self.offer_tracks(&p, i, gap, row_gap);
+            self.children[i].column_needs(ctx, c0, c1, &mut maxs);
         }
+        mins.extend(maxs.iter().map(|c| Contribution { max: c.min, ..*c }));
         let live = p.col_collapsed.iter().filter(|c| !**c).count();
         let gaps = gap * (live.max(1) - 1) as f32;
         let mn: f32 = size_tracks(&p.cols, &p.col_collapsed, &mut mins, None, gap, false).iter().sum::<f32>() + gaps;
@@ -539,12 +684,17 @@ impl LayoutBox {
     pub(super) fn layout_grid(&mut self, ctx: &mut LayoutCtx, abs: AbsCb, definite_h: Option<f32>) -> f32 {
         let s = self.style.clone();
         let cw = self.content.w;
-        let col_gap = s.column_gap.resolve(cw);
-        let row_gap = definite_h.map_or(s.row_gap.px, |h| s.row_gap.resolve(h));
+        let mut col_gap = s.column_gap.resolve(cw);
+        let mut row_gap = definite_h.map_or(s.row_gap.px, |h| s.row_gap.resolve(h));
+        if let Some(sub) = &self.sub {
+            col_gap = sub.cols.as_ref().map_or(col_gap, |a| a.gap(col_gap));
+            row_gap = sub.rows.as_ref().map_or(row_gap, |a| a.gap(row_gap));
+        }
+        let holds_abs = s.is_positioned();
         let x0 = self.content.x;
         let y0 = self.content.y;
         let mut children = std::mem::take(&mut self.children);
-        for ch in children.iter_mut().filter(|c| c.style.is_out_of_flow()) {
+        for ch in children.iter_mut().filter(|c| c.style.is_out_of_flow() && !(holds_abs && c.in_grid_area())) {
             ch.layout_abs(ctx, x0, y0, abs);
         }
         self.children = children;
@@ -553,8 +703,8 @@ impl LayoutBox {
         // Columns from the items' min/max-content widths.
         let mut contrib: Vec<Contribution> = Vec::with_capacity(p.items.len());
         for &(i, _, _, c0, c1) in &p.items {
-            let (a, b) = self.children[i].intrinsic(ctx);
-            contrib.push(Contribution { start: c0, end: c1, min: a, max: b });
+            self.offer_tracks(&p, i, col_gap, row_gap);
+            self.children[i].column_needs(ctx, c0, c1, &mut contrib);
         }
         let col_sizes = size_tracks(&p.cols, &p.col_collapsed, &mut contrib, Some(cw), col_gap, s.justify_content_normal);
         let col_pos = track_positions(&col_sizes, &p.col_collapsed, col_gap, x0);
@@ -569,16 +719,39 @@ impl LayoutBox {
             let js = if cs.justify_self == Align::Auto { s.justify_items } else { cs.justify_self };
             let auto_margin = cs.margin[1].is_none() || cs.margin[3].is_none();
             let stretch = matches!(js, Align::Auto | Align::Stretch) && !auto_margin && !ch.is_replaced();
+            // A subgrid fills its area.
+            let stretch = stretch || ch.sub.as_ref().is_some_and(|s| s.cols.is_some());
             stretch_w[i] = stretch;
+            ch.compute_edges(area_w);
+            let (l, r) = (ch.margin.l + ch.border.l + ch.padding.l, ch.margin.r + ch.border.r + ch.padding.r);
+            if let Some(a) = ch.sub.as_mut().and_then(|s| s.cols.as_mut()) {
+                a.resize(&col_sizes[c0..c1], cs.column_gap.px, l, r);
+            }
             let mode = if stretch || cs.width.is_some() { WidthMode::Fill } else { WidthMode::Shrink };
             ch.layout(ctx, Constraint { x: col_pos[c0], y: y0, cb_w: area_w, cb_h: None, width: mode, height: None }, None, abs);
         }
 
         // Rows from the item heights.
         let mut rcontrib: Vec<Contribution> = Vec::with_capacity(p.items.len());
+        // Items aligned by their baselines: how far each is from its top, and
+        // the lowest of each row.
+        let mut bases = vec![0.0f32; children.len()];
+        let mut lowest = vec![0.0f32; p.rows.len()];
+        for &(i, r0, ..) in &p.items {
+            let ch = &children[i];
+            if (if ch.style.align_self == Align::Auto { s.align_items } else { ch.style.align_self }) == Align::Baseline {
+                bases[i] = ch.first_baseline.unwrap_or(ch.border_box().bottom()) - ch.margin_box().y;
+                lowest[r0] = lowest[r0].max(bases[i]);
+            }
+        }
+        let shim = |i: usize, r0: usize| if bases[i] > 0.0 { lowest[r0] - bases[i] } else { 0.0 };
         for &(i, r0, r1, _, _) in &p.items {
-            let h = children[i].margin_box().h;
-            rcontrib.push(Contribution { start: r0, end: r1, min: h, max: h });
+            let from = rcontrib.len();
+            children[i].row_needs(r0, r1, &mut rcontrib);
+            for c in &mut rcontrib[from..] {
+                c.min += shim(i, r0);
+                c.max += shim(i, r0);
+            }
         }
         let stretch_rows = matches!(s.align_content, Align::Auto | Align::Stretch);
         let row_sizes = size_tracks(&p.rows, &p.row_collapsed, &mut rcontrib, definite_h, row_gap, stretch_rows);
@@ -625,11 +798,14 @@ impl LayoutBox {
             let pct_h = cs.height.map_or(false, |l| l.has_pct()) || cs.min_height.has_pct() || cs.max_height.map_or(false, |l| l.has_pct());
             let bb = ch.border_box();
             let mb = ch.margin_box();
-            if stretch_h {
+            let (t, b) = (ch.margin.t + ch.border.t + ch.padding.t, ch.margin.b + ch.border.b + ch.padding.b);
+            let rows = ch.sub.as_mut().and_then(|s| s.rows.as_mut());
+            let sub_rows = rows.map(|a| a.resize(&row_sizes[r0..r1], cs.row_gap.px, t, b)).is_some();
+            if stretch_h || sub_rows {
                 // Stretched, but still within min/max-height.
                 let edges = ch.padding.v() + ch.border.v();
                 let target = ch.clamp_height((area_h - ch.margin.v() - edges).max(0.0), Some(area_h)) + edges;
-                if (target - bb.h).abs() > 0.01 || pct_h {
+                if (target - bb.h).abs() > 0.01 || pct_h || sub_rows {
                     let mode = WidthMode::Exact(bb.w);
                     ch.layout(ctx, Constraint { x: mb.x, y: area_y, cb_w: area_w, cb_h: Some(area_h), width: mode, height: Some(target) }, None, abs);
                 } else {
@@ -655,6 +831,7 @@ impl LayoutBox {
                 match al {
                     Align::Center => free_v / 2.0,
                     Align::End => free_v,
+                    Align::Baseline => shim(i, r0),
                     _ => 0.0,
                 }
             };
@@ -682,8 +859,31 @@ impl LayoutBox {
                 ch.translate(dx, dy);
             }
         }
-        self.children = children;
         let end = row_pos.last().copied().unwrap_or(y0);
+        // Absolute children of a positioned grid are placed in their area; a
+        // side that is auto is the edge of the padding.
+        let h = definite_h.unwrap_or((end - y0).max(0.0));
+        let pb = self.padding_box_with_h(h);
+        for ch in children.iter_mut().filter(|c| holds_abs && c.in_grid_area()) {
+            let place = ch.style.grid_place.clone().unwrap_or_default();
+            let side = |lines: &(Line, Line), names: &[Vec<String>], pos: &[f32], sizes: &[f32], edge: (f32, f32)| -> (f32, f32) {
+                let n = sizes.len();
+                let mut a = resolve_line(&lines.0, names, false).filter(|a| *a <= n);
+                let mut b = resolve_line(&lines.1, names, true).filter(|b| *b <= n);
+                if let (Some(x), Some(y)) = (a, b) {
+                    (a, b) = if x < y { (a, b) } else if y < x { (b, a) } else { (a, None) };
+                }
+                if let (Some(x), Line::Span(k, _)) = (a, &lines.1) {
+                    b = Some((x + *k as usize).min(n));
+                }
+                let end_of = |i: usize| if i == 0 { pos[0] } else { pos[i - 1] + sizes[i - 1] };
+                (a.map_or(edge.0, |i| pos[i]), b.map_or(edge.1, end_of))
+            };
+            let (x0, x1) = side(&place.col, &p.col_names, &col_pos, &col_sizes, (pb.x, pb.right()));
+            let (y0, y1) = side(&place.row, &p.row_names, &row_pos, &row_sizes, (pb.y, pb.bottom()));
+            ch.layout_abs(ctx, x0, y0, AbsCb { rect: Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)), definite_h: true });
+        }
+        self.children = children;
         // A grid's baseline is its first item's.
         if let Some(&(i, ..)) = p.items.iter().min_by_key(|t| (t.1, t.3)) {
             let c = &self.children[i];

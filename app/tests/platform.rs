@@ -52,6 +52,8 @@ ok("confirm", confirm("sure?") === true); ok("prompt", prompt("name", "dflt") ==
   s.cssText = "padding:1px 2px;border:3px solid red"; document.body.append(d); const c = getComputedStyle(d); is("computed", [c.padding, c.borderWidth, c.borderTopWidth, c.getPropertyValue("padding-left")].join(), "1px 2px,3px,3px,2px");
   ok("computed names", "transform" in c && c.fooBar === undefined && c.length > 300 && [...c].includes("color") && c instanceof CSSStyleDeclaration); let no = 0; try { c.color = "red"; } catch (e) { no = e.name; } is("read only", no, "NoModificationAllowedError"); d.remove();
   ok("supports", CSS.supports("display", "grid") && CSS.supports("(display: grid) and (not (foo: bar))") && !CSS.supports("foo", "bar") && !CSS.supports("width", "blue") && CSS.supports("selector(a:hover)")); }
+{ const t = document.doctype; ok("doctype", t instanceof DocumentType && t instanceof Node && t.name === "html" && t.nodeType === 10 && t === document.doctype && document.implementation.createDocumentType("a", "b", "c").systemId === "c");
+  ok("measure since navigation", performance.measure("m", "navigationStart").startTime === 0); }
 // Analytics scripts listen again for each load they see before the page is done.
 { const seen = []; addEventListener("load", e => seen.push("window"), true); document.addEventListener("load", e => seen.push("document"), true);
   const i = document.createElement("img"); i.dispatchEvent(new Event("load")); document.body.append(i); i.dispatchEvent(new Event("load")); i.dispatchEvent(new Event("error", { bubbles: true })); i.remove();

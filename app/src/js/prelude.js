@@ -648,6 +648,17 @@
     splitText(o) { const d = this.data; this.data = d.slice(0, o); const t = DOC.createTextNode(d.slice(o)); this.after(t); return t; }
   }
   class Comment extends CharacterData { constructor(s) { super(); return wrap(H.createComment(String(s || ""))); } }
+  // Not a node of the tree here, but it answers like one.
+  class DocumentType extends Node {
+    constructor() { illegal(); }
+    get name() { return this.__rc_dt[0]; } get publicId() { return this.__rc_dt[1]; } get systemId() { return this.__rc_dt[2]; }
+    get nodeType() { return 10; } get nodeName() { return this.name; } get nodeValue() { return null; } get textContent() { return null; }
+    get ownerDocument() { return DOC; } get parentNode() { return this === DOCTYPE ? DOC : null; } get isConnected() { return this === DOCTYPE; }
+    get childNodes() { return []; } get firstChild() { return null; } get lastChild() { return null; } get previousSibling() { return null; }
+    get nextSibling() { return this === DOCTYPE ? DOC.documentElement : null; } remove() {}
+  }
+  const newDoctype = (...a) => { const d = Object.create(DocumentType.prototype); hidden(d, "__rc_dt", a); return d; };
+  let DOCTYPE = null;
   class DocumentFragment extends Node {
     constructor() { super(); return wrap(H.createFragment()); }
     getElementById(id) { const r = H.query(this.__rc_id, "#" + CSS.escape(String(id)), true); return r && r.length ? wrap(r[0]) : null; }
@@ -2765,7 +2776,7 @@
     get characterSet() { return "UTF-8"; } get charset() { return "UTF-8"; } get inputEncoding() { return "UTF-8"; }
     get contentType() { return "text/html"; }
     get defaultView() { return G; }
-    get doctype() { return { name: "html", publicId: "", systemId: "" }; }
+    get doctype() { return this.compatMode === "BackCompat" ? null : DOCTYPE || (DOCTYPE = newDoctype("html", "", "")); }
     get visibilityState() { return H.hidden() ? "hidden" : "visible"; }
     get hidden() { return H.hidden(); }
     hasFocus() { return !H.hidden(); }
@@ -3031,7 +3042,7 @@
   const IMPLEMENTATION = {
     createHTMLDocument(title) { return inertDocument("<!DOCTYPE html><html><head>" + (title === undefined ? "" : "<title>" + esc(title) + "</title>") + "</head><body></body></html>"); },
     createDocument() { return inertDocument("<html><head></head><body></body></html>"); },
-    createDocumentType(name) { return { name, publicId: "", systemId: "" }; },
+    createDocumentType(name, p, s) { return newDoctype(String(name), String(p === undefined ? "" : p), String(s === undefined ? "" : s)); },
     hasFeature() { return true; },
   };
   // XML documents from DOMParser ("text/xml", "application/xml"): a small
@@ -4609,7 +4620,8 @@
         if (typeof v === "number") return v;
         const m = perfFind(String(v), "mark").pop();
         if (!m) {
-          if (v in PERF_TIMES) return PERF_TIMES[v];
+          const t = PERF_TIMING.toJSON()[v];
+          if (typeof t === "number") return Math.max(0, t - PERF_TIMING.navigationStart);
           throw new DOMException("Performance.measure: Given mark name, " + v + ", is unknown", "SyntaxError");
         }
         return m.startTime;
@@ -5722,7 +5734,7 @@
     customElements, visualViewport: null, name: H.winName(), closed: false, status: "", origin: H.winOrigin(),
     ...EVENTS,
     EventTarget, Node, Element, HTMLElement, SVGElement, SVGSVGElement: SVGElement, Text, Comment, CharacterData, DocumentFragment, Document, HTMLDocument: Document, ShadowRoot, Attr, NamedNodeMap, NodeList, HTMLCollection: NodeList, DOMTokenList,
-    CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly: DOMRect, DOMException,
+    DocumentType, CSSStyleDeclaration, CSSStyleSheet, DOMRect, DOMRectReadOnly: DOMRect, DOMException,
     HTMLAnchorElement, HTMLImageElement, HTMLScriptElement, HTMLLinkElement, HTMLStyleElement, HTMLTemplateElement, HTMLInputElement,
     HTMLTextAreaElement, HTMLButtonElement, HTMLSelectElement, HTMLOptionElement, HTMLFormElement, HTMLIFrameElement, HTMLCanvasElement,
     HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, HTMLDialogElement, HTMLDetailsElement, HTMLBodyElement, HTMLHeadElement,

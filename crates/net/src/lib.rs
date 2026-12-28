@@ -7,8 +7,6 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read;
-use std::sync::OnceLock;
-use std::time::Duration;
 
 pub use isolation::{embedding, is_loopback, set_embedding, third_party, Credentials, Mode};
 use isolation::{Context, Gate, Head};
@@ -17,10 +15,12 @@ pub use url::Url;
 pub mod app_files;
 pub mod cache;
 pub mod csp;
+pub mod dns;
 pub mod download;
 mod isolation;
 pub use isolation::{clear_cookies, load_cookies, on_cookies_changed, save_cookies};
 pub mod privacy;
+pub mod route;
 pub mod tls;
 pub mod ws;
 
@@ -153,18 +153,6 @@ pub(crate) fn saw(url: &Url, what: Seen) {
     if let Some(w) = watcher() {
         w(url, what);
     }
-}
-
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(30))
-            .redirects(0)
-            .tls_connector(std::sync::Arc::new(tls::Connector))
-            .build()
-    })
 }
 
 /// Built-in pages.
@@ -525,10 +513,11 @@ fn http_request(r: &Request) -> Result<Response, String> {
             return Err(format!("blocked tracker {}", url.host_str().unwrap_or("")));
         }
         let origin = gate.origin().unwrap_or_else(|| page.map_or("null".into(), |p| p.origin().ascii_serialization()));
+        let agent = route::agent(&url)?;
         if gate.asks() {
-            isolation::preflight(agent(), &url, &method, &headers, &origin, gate.credentials())?;
+            isolation::preflight(&agent, &url, &method, &headers, &origin, gate.credentials())?;
         }
-        let mut req = agent()
+        let mut req = agent
             .request(&method, url.as_str())
             .set("User-Agent", privacy::user_agent())
             .set("Accept", dest.accept())

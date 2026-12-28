@@ -211,6 +211,15 @@ pub struct Settings {
     pub webgl: bool,
     /// "latitude, longitude" told to sites that may know the location.
     pub location: String,
+    /// Who finds the addresses of sites: "" (the system), a key of
+    /// `raccoon_net::dns::SERVERS`, or "custom".
+    pub dns: String,
+    /// https://... (DoH) or tls://... (DoT), for "custom".
+    pub custom_dns: String,
+    /// "" (none), a key of `raccoon_net::route::PROXIES`, or "custom".
+    pub proxy: String,
+    /// socks5://... or http://..., for "custom".
+    pub custom_proxy: String,
 }
 
 /// The `webgl` setting, for the pages' threads.
@@ -234,6 +243,10 @@ impl Default for Settings {
             memory_saver: true,
             webgl: true,
             location: String::new(),
+            dns: String::new(),
+            custom_dns: String::new(),
+            proxy: String::new(),
+            custom_proxy: String::new(),
         }
     }
 }
@@ -299,7 +312,17 @@ impl Settings {
                 "memory_saver" => s.memory_saver = flag,
                 "webgl" => s.webgl = flag,
                 "location" => s.location = v.to_owned(),
+                "dns" => s.dns = if v == "system" { String::new() } else { v.to_owned() },
+                "dns_custom" => s.custom_dns = v.to_owned(),
+                "proxy" => s.proxy = if v == "none" { String::new() } else { v.to_owned() },
+                "proxy_custom" => s.custom_proxy = v.to_owned(),
                 _ => {}
+            }
+        }
+        // An address may also stand in the place of a name.
+        for (choice, custom) in [(&mut s.dns, &mut s.custom_dns), (&mut s.proxy, &mut s.custom_proxy)] {
+            if choice.contains("://") {
+                *custom = std::mem::replace(choice, "custom".into());
             }
         }
         s
@@ -313,7 +336,8 @@ impl Settings {
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
-             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nkeep_site_data = {}\nmemory_saver = {}\nwebgl = {}\nlocation = {}\n",
+             render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nkeep_site_data = {}\nmemory_saver = {}\nwebgl = {}\nlocation = {}\n\
+             dns = {}\ndns_custom = {}\nproxy = {}\nproxy_custom = {}\n",
             self.javascript,
             self.js_memory_mb,
             self.js_time_limit_s,
@@ -327,7 +351,11 @@ impl Settings {
             self.keep_site_data,
             self.memory_saver,
             self.webgl,
-            self.location
+            self.location,
+            if self.dns.is_empty() { "system" } else { &self.dns },
+            self.custom_dns,
+            if self.proxy.is_empty() { "none" } else { &self.proxy },
+            self.custom_proxy
         );
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
@@ -338,6 +366,10 @@ impl Settings {
     /// network and graphics layers.
     pub fn apply_global(&self) {
         raccoon_net::privacy::set_level(self.privacy);
+        let pick = |choice: &str, custom: &str| if choice == "custom" { custom.to_owned() } else { choice.to_owned() };
+        if let Err(e) = raccoon_net::route::set(&pick(&self.dns, &self.custom_dns), &pick(&self.proxy, &self.custom_proxy)) {
+            eprintln!("raccoon: {e}; nothing is loaded until this is changed");
+        }
         raccoon_net::cache::set_memory(if total_memory_mb().is_some_and(|m| m <= SMALL_MACHINE_MB) { 6 << 20 } else { 32 << 20 });
         raccoon_net::privacy::set_custom_user_agent(&self.custom_user_agent);
         raccoon_net::privacy::set_identity(self.identity);

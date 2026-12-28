@@ -265,6 +265,8 @@ enum SettingsAction {
     Render(RenderQuality),
     Privacy(PrivacyLevel),
     Identity(settings::Identity),
+    Dns(&'static str),
+    Proxy(&'static str),
     Appearance(settings::Appearance),
     ToggleSaveForms,
     ToggleSiteData,
@@ -1562,6 +1564,14 @@ impl Browser {
                 s.identity = i;
                 s.apply_global();
             }
+            SettingsAction::Dns(k) => {
+                s.dns = k.to_owned();
+                s.apply_global();
+            }
+            SettingsAction::Proxy(k) => {
+                s.proxy = k.to_owned();
+                s.apply_global();
+            }
             SettingsAction::ToggleSaveForms => s.save_form_data = !s.save_form_data,
             SettingsAction::ToggleSiteData => {
                 s.keep_site_data = !s.keep_site_data;
@@ -2213,6 +2223,40 @@ impl Browser {
         self.segmented(Rect::new(x0 + pad, y + sc(66.0), inner_w, sc(34.0)), &opts);
         let ua = self.ellipsize(face, small, raccoon_net::user_agent(), inner_w);
         self.scene.text(&mut self.fonts, face, small, x0 + pad, (y + sc(112.0) + small).round(), theme::MUTED(), &ua);
+        y += card.h + sc(28.0);
+
+        // --- Connection ------------------------------------------------
+        y += self.heading(x0, y, "Connection");
+        let card = Rect::new(x0, y, col_w, sc(232.0));
+        self.card(card);
+        let error = raccoon_net::route::error();
+        let (dns, proxy) = (self.settings.dns.clone(), self.settings.proxy.clone());
+        let desc = match (dns.as_str(), &error) {
+            (_, Some(e)) => format!("Nothing can be loaded: {e}."),
+            _ if !proxy.is_empty() => "The proxy finds the addresses of sites; this is not used.".to_string(),
+            ("", _) => "The system asks, usually unencrypted: your network can see which sites you visit.".to_string(),
+            _ => "Encrypted (DNS over HTTPS or TLS), and never sent in the clear instead.".to_string(),
+        };
+        self.row_text(x0 + pad, y + pad, inner_w, "Finding the addresses of sites (DNS)", &desc);
+        // Own addresses are written in settings.conf.
+        let mut opts = vec![("System", SettingsAction::Dns(""), dns.is_empty())];
+        opts.extend(raccoon_net::dns::SERVERS.iter().map(|x| (x.1, SettingsAction::Dns(x.0), dns == x.0)));
+        if !self.settings.custom_dns.is_empty() || dns == "custom" {
+            opts.push(("Custom", SettingsAction::Dns("custom"), dns == "custom"));
+        }
+        self.segmented(Rect::new(x0 + pad, y + sc(68.0), inner_w, sc(34.0)), &opts);
+        let desc = match proxy.as_str() {
+            "" => "Sites are reached directly and see your address.",
+            "tor" | "tor-browser" => "Hides your address and opens .onion sites. Tor, or Tor Browser, must be running.",
+            _ => "All connections go through your proxy.",
+        };
+        self.row_text(x0 + pad, y + sc(122.0), inner_w, "Proxy", desc);
+        let mut opts = vec![("None", SettingsAction::Proxy(""), proxy.is_empty())];
+        opts.extend(raccoon_net::route::PROXIES.iter().map(|x| (x.1, SettingsAction::Proxy(x.0), proxy == x.0)));
+        if !self.settings.custom_proxy.is_empty() || proxy == "custom" {
+            opts.push(("Custom", SettingsAction::Proxy("custom"), proxy == "custom"));
+        }
+        self.segmented(Rect::new(x0 + pad, y + sc(176.0), inner_w, sc(34.0)), &opts);
         y += card.h + sc(28.0);
 
         // --- Memory ----------------------------------------------------

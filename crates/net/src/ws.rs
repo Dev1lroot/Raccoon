@@ -6,7 +6,7 @@
 //! timeout. Events go to the caller through a callback.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{TcpStream};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
@@ -97,8 +97,7 @@ fn open(url: &Url, protocols: &[String], page: &Url) -> Result<(WebSocket<Box<dy
     let host = url.host_str().ok_or("no host")?.to_owned();
     let secure = url.scheme() == "wss";
     let port = url.port().unwrap_or(if secure { 443 } else { 80 });
-    let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("host not found")?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string())?;
+    let tcp = crate::route::connect(&host, port)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
     let stream: Box<dyn Stream> = if secure {

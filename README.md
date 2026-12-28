@@ -257,6 +257,16 @@ html
   as `co.uk`.
 - HTTPS pages do not load scripts, styles, fonts or data over plain HTTP.
 - Storage belongs to one origin.
+- Addresses of sites can be looked up encrypted, over HTTPS (DoH) or TLS
+  (DoT): choose a server under Settings, Connection, or write your own into
+  `settings.conf` (`dns = https://…/dns-query` or `dns = tls://…`). If it does
+  not answer, the page fails; Raccoon does not fall back to unencrypted DNS.
+  Names of the local network (`printer`, `nas.local`) still go to the system.
+- All connections can go through Tor (it, or Tor Browser, must be running;
+  `.onion` sites then open) or another proxy (`proxy = socks5://…` or
+  `proxy = http://…`). The proxy looks up the names. Only this machine
+  (`localhost`) is reached directly. Tor hides your address, but Raccoon is
+  not Tor Browser: sites can still tell it from other browsers.
 - The HTTP cache is kept apart by the site in the address bar, so a file one
   site made you load says nothing to another. It holds up to 32 MB in memory
   (6 MB on machines with 1 GB or less) and, with a profile that keeps site

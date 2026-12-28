@@ -342,7 +342,8 @@ html
   source of what they point to. Web pages cannot open `inspect:` URLs.
 - **Developer tools**: F12 (or Ctrl+Shift+I) opens a panel under the page,
   as in Firefox:
-  - **Code**: the live DOM as a tree (Ctrl+Shift+C).
+  - **Code**: the live DOM as a tree (Ctrl+Shift+C). "Inspect" in the
+    context menu opens it at the element you clicked.
   - **Console**: the page's messages and uncaught errors, and a prompt that
     runs JavaScript in the page (Ctrl+Shift+K). Up and Down go through what
     you typed before.

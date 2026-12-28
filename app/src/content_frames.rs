@@ -198,7 +198,7 @@ impl Doc {
                 let tx = self.inbox.clone();
                 let sink: UpdateSink = Arc::new(move |_, update| {
                     // The rest is of use only to the browser around a tab.
-                    if !matches!(update, Update::Stats(_) | Update::Title(_) | Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. }) {
+                    if !matches!(update, Update::Stats(_) | Update::Title(_) | Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. } | Update::DevReveal { .. }) {
                         let _ = tx.send(Cmd::Frame { window, update });
                     }
                 });
@@ -491,6 +491,7 @@ impl Content {
             }
             Update::ContextMenu { x, y, info } => {
                 if let Some(b) = d.frame_box(n) {
+                    let info = crate::content::ContextInfo { node: Some(n.0 as i64), ..info };
                     self.send(Update::ContextMenu { x: x + b.x, y: y + b.y, info });
                 }
             }

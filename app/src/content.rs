@@ -260,6 +260,8 @@ pub enum Cmd {
     DevEval(String),
     /// The inspector wants the children of a node (-1: the document).
     DevDom(i64),
+    /// The inspector wants to show this node: everything above it.
+    DevReveal(i64),
     /// From the content thread of a frame in this page.
     Frame { window: frames::WinId, update: Update },
     /// postMessage from another window, for a document of origin `target`.
@@ -323,6 +325,8 @@ pub struct ContextInfo {
     pub image: Option<String>,
     pub selection: Option<String>,
     pub editable: bool,
+    /// The element, for the inspector (in a frame: the frame's).
+    pub node: Option<i64>,
 }
 
 pub enum Update {
@@ -368,6 +372,8 @@ pub enum Update {
     DevNet(Vec<crate::devtools::NetEntry>),
     /// Developer tools: the children of node `parent` (-1: the document).
     DevDom { parent: i64, children: Vec<crate::devtools::DomLine> },
+    /// Developer tools: open `path` and select `node`.
+    DevReveal { path: Vec<i64>, node: i64 },
     /// What the new document does and may do is kept here.
     Report(Arc<Report>),
     /// The report has news, or a question for the user.
@@ -1842,6 +1848,16 @@ impl Content {
             }
             Cmd::DevEval(code) => self.dev_eval(code),
             Cmd::Embed(text) => self.tasks.push_back(Task::Embed(text)),
+            Cmd::DevReveal(node) => {
+                let Some(doc) = self.doc.clone() else { return };
+                let d = doc.borrow();
+                let Some(path) = d.valid(node).and_then(|n| crate::devtools::path_to(&d.page.doc, n)) else { return };
+                for &parent in &path {
+                    let children = crate::devtools::dom_children(&d.page.doc, (parent >= 0).then_some(NodeId(parent as u32)));
+                    self.send(Update::DevDom { parent, children });
+                }
+                self.send(Update::DevReveal { path, node });
+            }
             Cmd::DevDom(parent) => {
                 let children = match &self.doc {
                     Some(doc) => {
@@ -3413,7 +3429,9 @@ impl Content {
                 }
             }
             let editable = d.focus.is_some() && target == d.focus;
-            ContextInfo { link: d.page.link_at(x, y, d.scroll_y), image, selection: None, editable }
+            // Beside everything: the page itself.
+            let node = target.or_else(|| d.page.doc.node(NodeId::ROOT).children.iter().copied().find(|&n| d.page.doc.element(n).is_some()));
+            ContextInfo { link: d.page.link_at(x, y, d.scroll_y), image, selection: None, editable, node: node.map(|n| n.0 as i64) }
         };
         let selection = self.selected_text();
         self.send(Update::ContextMenu { x, y, info: ContextInfo { selection, ..info } });

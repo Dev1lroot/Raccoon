@@ -148,7 +148,45 @@ pub fn dom_children(doc: &raccoon_engine::dom::Document, parent: Option<raccoon_
     out
 }
 
+/// The way from the document (-1) down to `node`, without `node` itself:
+/// what has to be open in the inspector to see it. `None` if it is no
+/// longer in the document.
+pub fn path_to(doc: &raccoon_engine::dom::Document, node: raccoon_engine::dom::NodeId) -> Option<Vec<i64>> {
+    use raccoon_engine::dom::NodeId;
+    let mut path = Vec::new();
+    let mut n = node;
+    while n != NodeId::ROOT {
+        // A shadow root hangs off its host.
+        n = doc.node(n).parent.or_else(|| doc.shadow.iter().find(|s| *s.1 == n).map(|s| *s.0))?;
+        path.push(if n == NodeId::ROOT { -1 } else { n.0 as i64 });
+    }
+    path.reverse();
+    Some(path)
+}
+
 /// Text with runs of whitespace collapsed to one space (and trimmed).
 fn collapse(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raccoon_engine::dom::NodeId;
+
+    #[test]
+    fn the_way_to_a_node() {
+        let page = raccoon_engine::Page::new(raccoon_engine::Url::parse("about:t").unwrap(), "<div><p>a</p><p id=x>b</p></div>");
+        let doc = &page.doc;
+        let x = doc.descendants(NodeId::ROOT).into_iter().find(|&n| doc.element(n).is_some_and(|e| e.attr("id") == Some("x"))).unwrap();
+        let path = path_to(doc, x).unwrap();
+        assert_eq!(path[0], -1);
+        // Every step is listed among the children of the one before.
+        for (i, p) in path.iter().enumerate() {
+            let next = path.get(i + 1).copied().unwrap_or(x.0 as i64);
+            let kids = dom_children(doc, (*p >= 0).then_some(NodeId(*p as u32)));
+            assert!(kids.iter().any(|k| k.id == next), "{next} below {p}");
+        }
+        assert_eq!(path.len(), 4, "document, html, body, div");
+    }
 }

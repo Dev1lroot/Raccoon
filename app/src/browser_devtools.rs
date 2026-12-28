@@ -59,6 +59,9 @@ pub(super) struct DevPanel {
     /// Inspector: loaded children by parent id (-1: the document).
     dom: HashMap<i64, Vec<DomLine>>,
     expanded: HashSet<i64>,
+    /// The selected node, and whether to scroll to it at the next draw.
+    selected: Option<i64>,
+    reveal: bool,
     scroll: [f32; 3],
     /// The console keeps showing the newest messages.
     follow: bool,
@@ -176,6 +179,8 @@ impl Browser {
                 net: Vec::new(),
                 dom: HashMap::new(),
                 expanded: HashSet::new(),
+                selected: None,
+                reveal: false,
                 scroll: [0.0; 3],
                 follow: true,
                 input: TextField::default(),
@@ -200,6 +205,20 @@ impl Browser {
         self.request_redraw();
     }
 
+    /// "Inspect" in the context menu: the Code tool, opened at `node` of the
+    /// active tab.
+    pub(super) fn inspect(&mut self, node: i64) {
+        match &mut self.devtools {
+            Some(p) => p.tool = Tool::Code,
+            None => self.toggle_devtools(Some(Tool::Code)),
+        }
+        self.devtools_follow();
+        if let Some(t) = self.tabs.get(self.active) {
+            t.content.send(Cmd::DevReveal(node));
+        }
+        self.request_redraw();
+    }
+
     /// Attaches the panel to the active tab if it shows another one.
     pub(super) fn devtools_follow(&mut self) {
         let Some(active) = self.tabs.get(self.active) else { return };
@@ -214,6 +233,7 @@ impl Browser {
         p.net.clear();
         p.dom.clear();
         p.expanded.clear();
+        p.selected = None;
         p.open_req.clear();
         p.scroll = [0.0; 3];
         p.follow = true;
@@ -252,6 +272,8 @@ impl Browser {
                 p.console.clear();
                 p.net.clear();
                 p.dom.clear();
+                p.expanded.clear();
+                p.selected = None;
                 p.open_req.clear();
                 p.scroll = [0.0; 3];
                 p.follow = true;
@@ -281,6 +303,11 @@ impl Browser {
                     }
                 }
                 p.dom.insert(parent, children);
+            }
+            Update::DevReveal { path, node } => {
+                p.expanded.extend(path.into_iter().filter(|&n| n >= 0));
+                p.selected = Some(node);
+                p.reveal = true;
             }
             _ => {}
         }
@@ -336,7 +363,7 @@ impl Browser {
                             DomKind::ShadowRoot => runs.push(("#shadow-root (open)".into(), muted)),
                         }
                         let toggle = c.has_children.then_some(open);
-                        rows.push(Row { indent: depth as f32, runs, bg: None, hit: c.has_children.then_some(DevHit::Node(c.id)), toggle, sep: false });
+                        rows.push(Row { indent: depth as f32, runs, bg: (p.selected == Some(c.id)).then(theme::SELECTION), hit: Some(DevHit::Node(c.id)), toggle, sep: false });
                         if c.has_children && open {
                             walk(p, c.id, depth + 1, pal, text, muted, rows);
                             if c.kind == DomKind::Element {
@@ -536,6 +563,13 @@ impl Browser {
         if p.tool == Tool::Console && p.follow {
             p.scroll[ti] = max_scroll;
         }
+        if p.tool == Tool::Code && p.reveal {
+            // In the middle, to show what is around it.
+            if let Some(i) = p.selected.and_then(|n| rows.iter().position(|r| r.hit == Some(DevHit::Node(n)))) {
+                p.scroll[ti] = i as f32 * rh - (body.h - rh) / 2.0;
+                p.reveal = false;
+            }
+        }
         p.scroll[ti] = p.scroll[ti].clamp(0.0, max_scroll);
         let scroll = p.scroll[ti];
         self.scene.push_clip_rect(body);
@@ -681,8 +715,9 @@ impl Browser {
                 }
             }
             Some(DevHit::Node(id)) => {
-                if p.expanded.remove(&id) {
-                } else {
+                p.selected = Some(id);
+                let opens = p.dom.values().flatten().any(|c| c.id == id && c.has_children);
+                if opens && !p.expanded.remove(&id) {
                     p.expanded.insert(id);
                     if !p.dom.contains_key(&id) {
                         send(self, Cmd::DevDom(id));

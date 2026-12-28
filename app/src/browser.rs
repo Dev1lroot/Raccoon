@@ -32,6 +32,8 @@ enum MenuAction {
     Back,
     Forward,
     Reload,
+    /// Show this node in the developer tools.
+    Inspect(i64),
     /// AdBlock: remove what is at this place in the page.
     Remove(f32, f32),
 }
@@ -1299,7 +1301,7 @@ impl Browser {
     }
 
     fn on_content(&mut self, tab_id: u64, update: Update) {
-        if matches!(update, Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. }) {
+        if matches!(update, Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. } | Update::DevReveal { .. }) {
             return self.devtools_update(tab_id, update);
         }
         let Some(i) = self.tab_by_id(tab_id) else { return };
@@ -1496,7 +1498,7 @@ impl Browser {
             }
             Update::Fullscreen(_) => {}
             Update::SelectPopup { .. } | Update::Copy(_) | Update::ContextMenu { .. } => {}
-            Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. } => {}
+            Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. } | Update::DevReveal { .. } => {}
             Update::Print { list, height, title } => {
                 let (images, url) = (tab.images.clone(), tab.url().cloned());
                 let Some(url) = url else { return };
@@ -1823,6 +1825,10 @@ impl Browser {
             entries.push((String::new(), None));
             entries.push(("Remove this from the page…".into(), Some(MenuAction::Remove(x, y))));
         }
+        if let Some(n) = info.node.filter(|_| self.tabs.iter().any(|t| t.id == tab && !t.is_settings())) {
+            entries.push((String::new(), None));
+            entries.push(("Inspect".into(), Some(MenuAction::Inspect(n))));
+        }
         let mut items = Vec::new();
         let mut actions = Vec::new();
         for (label, act) in entries {
@@ -1888,6 +1894,7 @@ impl Browser {
                 MenuAction::Back => self.go(idx, -1),
                 MenuAction::Forward => self.go(idx, 1),
                 MenuAction::Reload => self.reload(),
+                MenuAction::Inspect(n) => self.inspect(n),
                 MenuAction::Remove(x, y) => self.start_picker(Some((x, y))),
             }
             self.request_redraw();

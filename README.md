@@ -318,7 +318,8 @@ some of them, for example `scripts/build-packages.sh linux/arm android`.
 
 - **Linux:** built against glibc 2.31, so the same binary runs on Debian 11,
   Ubuntu 20.04 and older Armbian images. The `.deb` recommends libvpx, Opus
-  and ALSA for media; they are loaded only when a video plays.
+  and ALSA for media; they are loaded only when something plays. Windows plays
+  through winmm and Android through AAudio.
 - **Windows:** a single `.exe` that only needs DLLs Windows ships with.
 - **Android:** a NativeActivity `.apk` per ABI (API 26+, GLES 3), signed with
   `~/.android/debug.keystore` unless `RACCOON_KEYSTORE` /
@@ -365,7 +366,15 @@ JavaScript runs in a per-page QuickJS sandbox with a DOM, events, timers,
 on P-256 and P-384 (no RSA). `integrity` on scripts and style sheets is checked.
 
 Media: `<video>`/`<audio>` and Media Source Extensions with WebM (VP8, VP9,
-Opus); see *Video and audio*.
+Opus); see *Video and audio*. Ogg (Vorbis, Opus, FLAC) and WAV files play too.
+
+Web Audio (`AudioContext`, `OfflineAudioContext`): all nodes, parameter
+automation, `decodeAudioData`, `ScriptProcessorNode` and `AudioWorklet`. Sound
+starts with the first click or key press on the page. Limits: worklets run on
+the page's thread, so heavy ones can stutter; the HRTF panning model sounds
+like `equalpower`; `WaveShaperNode` does not oversample; there are no
+microphone streams. The sample rate a page sees is always 48 kHz, whatever the
+sound card.
 
 Frames (`<iframe>`) run in a thread and script sandbox of their own, with
 `postMessage`, `sandbox`, `X-Frame-Options`/`frame-ancestors` and storage kept
@@ -375,7 +384,7 @@ lets you through is up to the service, which also looks at the address and at
 how unusual the browser is.
 
 Not yet: WebAssembly, service workers, Content-Security-Policy (other than
-`frame-ancestors`), an HTTP cache, HTTP/2, Web Audio, printing, restoring the
+`frame-ancestors`), an HTTP cache, HTTP/2, printing, restoring the
 last session, camera and microphone capture, headsets, RSA in `crypto.subtle`,
 full CSS Grid, parent/child margin collapsing.
 

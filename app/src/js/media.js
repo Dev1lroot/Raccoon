@@ -20,6 +20,8 @@ function st(el) {
   }
   return s;
 }
+function sendTo(s) { if (s.pid) H.mediaTap(s.pid, s.route[0], s.route[1]); }
+function route(el, ctx, node) { const s = st(el); s.route = [ctx, node]; sendTo(s); }
 const later = f => setTimeout(() => { try { f(); } catch (e) { reportError(e); } }, 0);
 const fire = (t, type) => t.dispatchEvent(new Event(type));
 
@@ -521,22 +523,24 @@ function loadElement(el) {
   }
   if (ms) {
     if (ms.__rc_state !== "closed") { mediaFailed(el, 4, "MediaSource already attached"); return; }
-    s.pid = H.mediaCreate(el.__rc_id, "");
+    s.pid = H.mediaCreate(el.__rc_id, "", 0);
     s.ms = ms;
     ms.__rc_attach(el, s.pid);
   } else if (blob) {
-    s.pid = H.mediaCreate(el.__rc_id, "");
+    s.pid = H.mediaCreate(el.__rc_id, "", 0);
     const i = H.mediaAddSource(s.pid, "file");
     const r = H.mediaAppend(s.pid, i, blob.__rc_b);
     H.mediaEos(s.pid);
     if (r) { mediaFailed(el, 4, r); return; }
   } else if (url && /^https?:/.test(url)) {
-    s.pid = H.mediaCreate(el.__rc_id, url);
+    const co = el.getAttribute("crossorigin");
+    s.pid = H.mediaCreate(el.__rc_id, url, co === null ? 0 : co.toLowerCase() === "use-credentials" ? 2 : 1);
   } else {
     mediaFailed(el, 4, "Unsupported source");
     return;
   }
   if (!s.pid) { mediaFailed(el, 4, "Cannot load media"); return; }
+  if (s.route) sendTo(s);
   H.mediaVolume(s.pid, s.volume, s.muted);
   if (s.rate !== 1) H.mediaRate(s.pid, s.rate);
   H.mediaLoop(s.pid, el.hasAttribute("loop"));
@@ -747,4 +751,5 @@ if (G.HTMLTrackElement) for (const [k, v] of [["NONE", 0], ["LOADING", 1], ["LOA
 
 const exports = { MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError, TextTrack, TextTrackList, TextTrackCue, TextTrackCueList, VTTCue };
 for (const k of Object.keys(exports)) Object.defineProperty(G, k, { value: exports[k], writable: true, configurable: true, enumerable: false });
+exports.route = route;
 return exports;

@@ -10,7 +10,7 @@
 //! clock does.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{c_int, c_long, c_void};
+use std::ffi::{c_int, c_void};
 use std::ops::Bound;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use raccoon_gfx::RgbaImage;
 use super::avdec::{self, AvDecoder};
 use super::demux::Demux;
 use super::libs::{self, Libs};
+use super::output::Pcm;
 use super::webm::{Event, Kind};
 
 /// Limits from the render quality setting.
@@ -46,6 +47,7 @@ pub enum Codec {
     /// Decoded by libavcodec: "h264", "hevc", "av1", "aac", "mp3",
     /// "vorbis" or "flac".
     Av(&'static str),
+    Pcm,
     Unsupported,
 }
 
@@ -56,6 +58,7 @@ impl Codec {
             "V_VP8" | "vp08" | "vp8" => Codec::Vp8,
             "V_VP9" | "vp09" | "vp9" => Codec::Vp9,
             "A_OPUS" | "opus" => Codec::Opus,
+            "pcm" => Codec::Pcm,
             "avc1" | "avc3" | "V_MPEG4/ISO/AVC" => Codec::Av("h264"),
             "hvc1" | "hev1" | "V_MPEGH/ISO/HEVC" => Codec::Av("hevc"),
             "av01" | "V_AV1" => Codec::Av("av1"),
@@ -181,6 +184,11 @@ pub struct State {
     pub rate: f64,
     pub volume: f32,
     pub muted: bool,
+    /// Set: the sound goes to a MediaElementAudioSourceNode.
+    pub tap: Option<crate::audio::graph::TapRef>,
+    /// Another site's sound that it did not let this page read: such a
+    /// node gets silence, as a canvas does not give back its pictures.
+    pub foreign: bool,
     clock_base: f64,
     clock_at: Instant,
     pub seek_gen: u64,
@@ -362,6 +370,8 @@ impl Player {
                 audio_out: false,
                 received: 0,
                 restart_download: false,
+                tap: None,
+                foreign: false,
             }),
             cv: Condvar::new(),
         });
@@ -1108,7 +1118,7 @@ fn video_thread(shared: Arc<Shared>, libs: Arc<Libs>, key: Arc<str>, frames: Fra
 // Audio
 // ----------------------------------------------------------------------
 
-struct OpusDecoder {
+pub(crate) struct OpusDecoder {
     st: *mut c_void,
     libs: Arc<Libs>,
     channels: usize,
@@ -1118,7 +1128,7 @@ struct OpusDecoder {
 unsafe impl Send for OpusDecoder {}
 
 impl OpusDecoder {
-    fn new(libs: &Arc<Libs>, channels: u32) -> Result<OpusDecoder, String> {
+    pub(crate) fn new(libs: &Arc<Libs>, channels: u32) -> Result<OpusDecoder, String> {
         let opus = libs.opus.as_ref().ok_or("libopus is not installed")?;
         let channels = channels.clamp(1, 2);
         let mut err: c_int = 0;
@@ -1154,110 +1164,24 @@ impl Drop for OpusDecoder {
     }
 }
 
-struct Pcm {
-    h: *mut c_void,
-    libs: Arc<Libs>,
-    channels: usize,
-    rate: u32,
-}
-
-unsafe impl Send for Pcm {}
-
-impl Pcm {
-    fn open(libs: &Arc<Libs>, channels: usize, rate: u32) -> Option<Pcm> {
-        let alsa = libs.alsa.as_ref()?;
-        let dev = std::env::var("RACCOON_AUDIO_DEVICE").unwrap_or_else(|_| "default".into());
-        let dev = std::ffi::CString::new(dev).ok()?;
-        let mut h: *mut c_void = std::ptr::null_mut();
-        // SAFETY: standard ALSA open/configure sequence.
-        unsafe {
-            if (alsa.open)(&mut h, dev.as_ptr(), libs::SND_PCM_STREAM_PLAYBACK, 0) < 0 || h.is_null() {
-                return None;
-            }
-            if (alsa.set_params)(
-                h,
-                libs::SND_PCM_FORMAT_S16_LE,
-                libs::SND_PCM_ACCESS_RW_INTERLEAVED,
-                channels as u32,
-                rate,
-                1,
-                150_000,
-            ) < 0
-            {
-                (alsa.close)(h);
-                return None;
-            }
-        }
-        Some(Pcm {
-            h,
-            libs: libs.clone(),
-            channels,
-            rate,
-        })
-    }
-
-    fn write(&mut self, samples: &[i16]) {
-        let alsa = self.libs.alsa.as_ref().unwrap();
-        let mut off = 0;
-        let frames = samples.len() / self.channels;
-        while off < frames {
-            // SAFETY: the buffer holds `frames - off` interleaved frames.
-            let r = unsafe { (alsa.writei)(self.h, samples[off * self.channels..].as_ptr() as *const c_void, (frames - off) as _) };
-            if r < 0 {
-                // SAFETY: recover from underrun/suspend.
-                if unsafe { (alsa.recover)(self.h, r as c_int, 1) } < 0 {
-                    return;
-                }
-            } else {
-                off += r as usize;
-            }
-        }
-    }
-
-    /// Frames queued in the device.
-    fn delay(&mut self) -> i64 {
-        let alsa = self.libs.alsa.as_ref().unwrap();
-        let mut d: c_long = 0;
-        // SAFETY: plain query.
-        if unsafe { (alsa.delay)(self.h, &mut d) } < 0 {
-            return 0;
-        }
-        d as i64
-    }
-
-    fn flush(&mut self) {
-        let alsa = self.libs.alsa.as_ref().unwrap();
-        // SAFETY: drop pending frames, then make the device writable again.
-        unsafe {
-            (alsa.drop)(self.h);
-            (alsa.prepare)(self.h);
-        }
-    }
-}
-
-impl Drop for Pcm {
-    fn drop(&mut self) {
-        if let Some(alsa) = self.libs.alsa.as_ref() {
-            // SAFETY: opened handle, closed once.
-            unsafe {
-                (alsa.drop)(self.h);
-                (alsa.close)(self.h);
-            }
-        }
-    }
-}
-
-enum AudioDec {
+pub(crate) enum AudioDec {
     Opus(OpusDecoder),
     Av(AvDecoder),
+    /// Plain samples; the `fmt ` chunk of the WAV file.
+    Pcm(Vec<u8>),
 }
 
 impl AudioDec {
     /// Decode a packet to interleaved float at `out_ch` channels (into
     /// `out`, replacing it). Returns (samples per channel, sample rate).
-    fn decode(&mut self, data: &[u8], in_ch: usize, out_ch: usize, out: &mut Vec<f32>) -> (usize, u32) {
+    pub(crate) fn decode(&mut self, data: &[u8], in_ch: usize, out_ch: usize, out: &mut Vec<f32>) -> (usize, u32) {
         match self {
             AudioDec::Opus(d) => (d.decode(data, out), 48000),
+            AudioDec::Pcm(fmt) => {
+                out.clear();
+                let rate = fmt.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                (super::ogg::pcm(fmt, data, out_ch, out), rate)
+            }
             AudioDec::Av(d) => {
                 out.clear();
                 let mut n = 0;
@@ -1327,7 +1251,7 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
         let Some((codec, track_channels, track_rate, track_gen)) = s
             .audio
             .as_ref()
-            .filter(|t| matches!(t.codec, Codec::Opus | Codec::Av(_)))
+            .filter(|t| matches!(t.codec, Codec::Opus | Codec::Av(_) | Codec::Pcm))
             .map(|t| (t.codec, t.channels, t.rate, t.codec_gen))
         else {
             s = shared.cv.wait_timeout(s, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
@@ -1341,7 +1265,7 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
                     let extra = s.audio.as_ref().map(|t| t.extradata.clone()).unwrap_or_default();
                     AvDecoder::new(name, &extra, true, 1).map(AudioDec::Av)
                 }
-                _ => unreachable!(),
+                _ => Ok(AudioDec::Pcm(s.audio.as_ref().map(|t| t.extradata.clone()).unwrap_or_default())),
             };
             match made {
                 Ok(d) => {
@@ -1356,13 +1280,20 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
                 }
             }
         }
-        if pcm.as_ref().map_or(true, |p| p.channels != channels || p.rate != rate) && !pcm_failed {
+        // Into the page's audio graph rather than to the speakers?
+        let tap = s.tap.clone();
+        let open = |rate| match &tap {
+            Some(t) => Some(Pcm::tap(t.clone(), channels, rate)),
+            None => Pcm::open(&libs, channels, rate, 150),
+        };
+        let moved = tap.is_some() && pcm.as_ref().is_none_or(|p| !p.is_tap());
+        if moved || pcm.as_ref().map_or(true, |p| p.channels != channels || p.rate != rate) && !pcm_failed {
             drop(pcm.take());
-            pcm = Pcm::open(&libs, channels, rate);
+            pcm = open(rate);
             pcm_failed = pcm.is_none();
             s.audio_out = pcm.is_some();
             if pcm_failed {
-                eprintln!("raccoon: no audio output (ALSA); playing without sound");
+                eprintln!("raccoon: no audio output; playing without sound");
             }
         }
         if pcm.is_none() {
@@ -1391,7 +1322,7 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
         let restart = last.is_none();
         let pre_skip = track.pre_skip as usize;
         last = Some(ts);
-        let gain = if s.muted { 0.0 } else { s.volume * s.volume };
+        let gain = if s.muted || (s.tap.is_some() && s.foreign) { 0.0 } else { s.volume * s.volume };
         let gen = s.seek_gen;
         drop(s);
 
@@ -1400,7 +1331,7 @@ fn audio_thread(shared: Arc<Shared>, libs: Arc<Libs>) {
             // The real rate (e.g. HE-AAC doubles it): reopen the device.
             rate = out_rate;
             drop(pcm.take());
-            pcm = Pcm::open(&libs, channels, rate);
+            pcm = open(rate);
             if pcm.is_none() {
                 pcm_failed = true;
                 s = shared.lock();

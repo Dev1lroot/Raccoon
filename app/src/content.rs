@@ -227,6 +227,8 @@ pub enum Cmd {
     Find { query: Option<String>, step: i32 },
     /// What the user chose after `Update::PickFiles`.
     Files { nav: u64, node: i64, paths: Vec<std::path::PathBuf> },
+    /// Something happened in an audio context of the page.
+    Audio { nav: u64, ev: crate::audio::Event },
     /// Wake the loop (after unfreezing).
     Wake,
     /// The developer tools attached to (true) or left (false) this tab.
@@ -587,6 +589,7 @@ enum Task {
     Permit { id: u32, yes: bool },
     Clipboard(String),
     Embed(String),
+    Audio(crate::audio::Event),
 }
 
 struct Doc {
@@ -646,6 +649,7 @@ struct Doc {
     /// `blob:` URLs the loader can open.
     blobs: raccoon_net::BlobUrls,
     media: crate::media::MediaHost,
+    audio: Rc<RefCell<crate::audio::AudioHost>>,
     frames: FrameHost,
     /// When the user last pressed a button or key here.
     last_input: Option<Instant>,
@@ -1091,6 +1095,8 @@ struct Content {
     undo_doc: usize,
     last_media_poll: Instant,
     media_playing: bool,
+    /// Web Audio can be heard.
+    audio_playing: bool,
     /// Developer tools: a panel is attached and gets updates.
     dev_attached: bool,
     /// The last console messages and requests of the current document.
@@ -1176,6 +1182,7 @@ impl Content {
             undo_doc: 0,
             last_media_poll: now,
             media_playing: false,
+            audio_playing: false,
             dev_attached: false,
             dev_console: VecDeque::new(),
             dev_net: VecDeque::new(),
@@ -1188,6 +1195,15 @@ impl Content {
         let (sink, tab, nav) = (self.sink.clone(), self.tab, self.nav);
         let frames: crate::media::player::FrameSink = Arc::new(move |key, image| sink(tab, Update::MediaFrame { nav, key, image }));
         crate::media::MediaHost::new(tab, nav, self.settings.render.media_limits(), frames)
+    }
+
+    fn audio_host(&mut self) -> Rc<RefCell<crate::audio::AudioHost>> {
+        self.audio_playing = false;
+        let (inbox, nav) = (std::sync::Mutex::new(self.inbox.clone()), self.nav);
+        let notify: crate::audio::Notify = Arc::new(move |ev| {
+            let _ = inbox.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Audio { nav, ev });
+        });
+        Rc::new(RefCell::new(crate::audio::AudioHost::new(notify)))
     }
 
     /// Let players advance, and tell the page what happened.
@@ -1219,13 +1235,15 @@ impl Content {
                 };
                 let rect = if connected { d.page.element_rect(node) } else { None };
                 let entry = d.media.players.get_mut(&id).unwrap();
-                if !connected {
-                    // Removed from the document: pause (as browsers do).
+                // Taken out of the document: pause (as browsers do). One that
+                // was never in it, `new Audio()`, plays all the same.
+                if !connected && std::mem::take(&mut entry.connected) {
                     if !entry.player.shared.lock().paused {
                         entry.player.pause();
                         entry.player.queue("pause");
                     }
                 }
+                entry.connected |= connected;
                 let (w, h) = rect.map_or((0.0, 0.0), |r| (r.w, r.h));
                 entry.player.set_target((w * 1.5) as u32, (h * 1.5) as u32, visible && w > 0.0);
                 let p = entry.player.poll();
@@ -1251,7 +1269,7 @@ impl Content {
             let playing = ticks.iter().any(|(_, _, p)| !p.paused);
             if playing != self.media_playing {
                 self.media_playing = playing;
-                self.send(Update::Playing(playing));
+                self.send(Update::Playing(playing || self.audio_playing));
             }
         }
         if self.js.is_none() || self.is_frozen() {
@@ -1477,6 +1495,14 @@ impl Content {
                     self.tasks.push_back(Task::Permit { id, yes });
                 }
             }
+            Cmd::Audio { nav, ev } if nav == self.nav => match ev {
+                crate::audio::Event::Audible(on) => {
+                    self.audio_playing = on;
+                    self.send(Update::Playing(on || self.media_playing));
+                }
+                ev => self.tasks.push_back(Task::Audio(ev)),
+            },
+            Cmd::Audio { .. } => {}
             Cmd::Clipboard(t) => match self.frame_clipboard.take() {
                 Some(w) => {
                     frames::send(w, Cmd::Clipboard(t));
@@ -2066,6 +2092,7 @@ impl Content {
             detached_images: HashMap::new(),
             blobs: Default::default(),
             media: self.media_host(),
+            audio: self.audio_host(),
             frames: FrameHost::new(self.settings.clone(), self.place.clone(), self.frozen.clone(), html.contains("<iframe") || html.contains("<IFRAME"), self.shutdown.clone()),
             last_input: None,
         };
@@ -2811,6 +2838,19 @@ impl Content {
                         f.call::<_, ()>((port as f64, json, buffers, ports))
                     });
                 }
+                Task::Audio(ev) => self.call_js(move |ctx| {
+                    use crate::audio::Event;
+                    let f: Function = hook(ctx, "hookAudio")?;
+                    match ev {
+                        Event::Tick(id) => f.call::<_, ()>((id,)),
+                        Event::Decoded { id, result: Ok((id2, length, channels)) } => {
+                            debug_assert_eq!(id, id2);
+                            f.call::<_, ()>((id, "", length as f64, channels as f64))
+                        }
+                        Event::Decoded { id, result: Err(e) } => f.call::<_, ()>((id, e, 0, 0)),
+                        Event::Audible(_) => Ok(()),
+                    }
+                }),
                 Task::HashChange => {
                     self.call_js(|ctx| {
                         let f: Function = hook(&ctx, "hookDispatch")?;
@@ -5385,6 +5425,18 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         b
     });
     crate::crypto::install(ctx, &h)?;
+    crate::audio::install(ctx, &h, doc.borrow().audio.clone())?;
+    // A MediaElementAudioSourceNode, and the player whose sound it gets.
+    def!("audioMedia", |d, ctx: u32| -> u32 {
+        let node = d.audio.borrow_mut().media_node(ctx);
+        node.map_or(0, |n| n.0)
+    });
+    def!("mediaTap", |d, id: u32, ctx: u32, node: u32| -> () {
+        let tap = d.audio.borrow().media_tap(ctx, node);
+        if let Some(p) = d.media.get(id) {
+            p.shared.lock().tap = tap;
+        }
+    });
     def!("timeZone", |_d| -> String { time_zone() });
 
     // --- media (js/media.js) ------------------------------------------
@@ -5397,7 +5449,8 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         mlog!("supports {ty:?} (mse {mse}) -> {r:?}");
         r.to_owned()
     });
-    def!("mediaCreate", |d, node: i64, url: String| -> i64 {
+    // `cors`: 0 any server, 1 only ones that allow it, 2 with cookies.
+    def!("mediaCreate", |d, node: i64, url: String, cors: u32| -> i64 {
         let Some(n) = d.valid(node) else { return 0 };
         if d.media.players.len() >= 16 {
             return 0;
@@ -5412,7 +5465,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             return 0;
         }
         let referrer = Some(d.page.url.clone());
-        d.media.create(n, Some((u, referrer)), visible) as i64
+        d.media.create_cors(n, Some((u, referrer)), visible, cors) as i64
     });
     def!("mediaDestroy", |d, id: u32| -> () {
         mlog!("player {id}: destroyed");

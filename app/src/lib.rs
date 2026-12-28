@@ -18,6 +18,7 @@ pub mod media;
 pub mod idb;
 pub mod site_data;
 pub mod viewer;
+pub mod audio;
 mod crypto;
 mod zip;
 pub mod pug;

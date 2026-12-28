@@ -171,9 +171,6 @@ pub type c_ulong_t = std::ffi::c_ulong;
 
 impl Alsa {
     fn load() -> Option<Alsa> {
-        if std::env::var_os("RACCOON_NO_AUDIO").is_some() {
-            return None;
-        }
         let lib = open(&["libasound.so.2", "libasound.so"])?;
         Some(Alsa {
             open: sym!(lib, "snd_pcm_open"),

@@ -3473,6 +3473,19 @@
     p(status, url, headers, body, error, type);
   };
   const USER_ACTIVATION = { has: false, at: -1e9 };
+  function activated() { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); if (AUDIO) AUDIO.activated(); }
+  // Web Audio (js/audio.js), loaded when a page asks for its interfaces.
+  let AUDIO = null;
+  function loadAudio() {
+    if (AUDIO) return AUDIO;
+    H.used("audio");
+    AUDIO = new Function("H", "P", H.audioScript())(H, {
+      G, Event, EventTarget, DOMException, EVENTS, USER_ACTIVATION, MessageChannel, HTMLMediaElement, reportError, media: loadMedia,
+      fetchText: u => fetch(u, { credentials: "same-origin" }).then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); }),
+    });
+    for (const [n, C] of Object.entries(AUDIO.ALL)) { markNatives(C); markNatives(C.prototype); Object.defineProperty(G, n, { value: C, writable: true, configurable: true, enumerable: false }); }
+    return AUDIO;
+  }
   // Mouse input, as Firefox fires it: pointer events before mouse events,
   // over/out and enter/leave with related targets, coordinates on all.
   let HOVER = null, LAST_X = 0, LAST_Y = 0, BUTTONS = 0;
@@ -3526,7 +3539,7 @@
       if (t !== HOVER && t.nodeType === 1) mouseMove(t, x, y);
       const extra = { button: init.button || 0, ctrlKey: !!init.ctrlKey, shiftKey: !!init.shiftKey, altKey: !!init.altKey, metaKey: !!init.metaKey,
         detail: /^(click|dblclick|auxclick|mousedown|mouseup)$/.test(type) ? (type === "dblclick" ? 2 : 1) : 0 };
-      if (/^(click|mousedown|mouseup|pointerdown|pointerup)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
+      if (/^(click|mousedown|mouseup|pointerdown|pointerup)$/.test(type)) activated();
       if (type === "pointerdown" && OPEN_POPOVERS.length) lightDismiss(t);
       if (type === "mouseup" || type === "dblclick") setTimeout(selAfterInput, 0);
       return uaMouse(/^pointer/.test(type) ? PointerEvent : MouseEvent, t, type, x, y, extra);
@@ -3537,7 +3550,7 @@
     else if (type === "input" || type === "beforeinput") ev = new InputEvent(type, Object.assign({ inputType: "insertText" }, init));
     else ev = new Event(type, init);
     ev.__rc_trusted = true;
-    if (/^(click|mousedown|mouseup|pointerdown|pointerup|keydown|keyup|touchend)$/.test(type)) { USER_ACTIVATION.has = true; USER_ACTIVATION.at = performance.now(); }
+    if (/^(click|mousedown|mouseup|pointerdown|pointerup|keydown|keyup|touchend)$/.test(type)) activated();
     if (type === "keydown" && init.key === "Escape" && (OPEN_POPOVERS.length || MODALS.length)) {
       const r = t.dispatchEvent(ev);
       if (r) escapeTopLayer();
@@ -5406,7 +5419,7 @@
     "SVGAnimatedString", "SVGRectElement", "SVGCircleElement", "MathMLElement", "FileReader", "FileList", "Clipboard", "ClipboardItem",
     "DataTransfer", "Gamepad", "Geolocation", "PushManager", "ServiceWorkerContainer", "Cache", "CacheStorage", "Lock", "LockManager",
     "Permissions", "PermissionStatus", "VisualViewport", "BarProp", "External", "Plugin", "PluginArray", "MimeType", "MimeTypeArray",
-    "TextTrack", "VideoTrack", "AudioTrack", "AudioContext", "OfflineAudioContext", "AnimationTimeline", "DocumentTimeline", "ScrollTimeline", "Highlight", "Sanitizer", "TrustedHTML",
+    "TextTrack", "VideoTrack", "AudioTrack", "AnimationTimeline", "DocumentTimeline", "ScrollTimeline", "Highlight", "Sanitizer", "TrustedHTML",
     "TrustedScript", "TrustedScriptURL", "TrustedTypePolicy", "TrustedTypePolicyFactory", "ReportingObserver", "Report",
     // Further interfaces Firefox exposes on window (stubs unless implemented above).
     "SVGAElement", "SVGAngle", "SVGAnimateElement", "SVGAnimateMotionElement", "SVGAnimateTransformElement", "SVGAnimatedAngle",
@@ -5425,12 +5438,10 @@
     "SVGStopElement", "SVGStringList", "SVGStyleElement", "SVGSwitchElement", "SVGTSpanElement", "SVGTextContentElement",
     "SVGTextPathElement", "SVGTextPositioningElement", "SVGTitleElement", "SVGTransform", "SVGTransformList", "SVGUnitTypes",
     "SVGViewElement", "SpeechSynthesis", "SpeechSynthesisErrorEvent", "SpeechSynthesisEvent", "SpeechSynthesisUtterance",
-    "SpeechSynthesisVoice", "AnalyserNode", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioListener", "AudioNode",
-    "AudioParam", "AudioParamMap", "AudioProcessingEvent", "AudioScheduledSourceNode", "AudioWorklet", "AudioWorkletNode",
-    "BaseAudioContext", "BiquadFilterNode", "ChannelMergerNode", "ChannelSplitterNode", "ConstantSourceNode", "ConvolverNode",
-    "DelayNode", "DynamicsCompressorNode", "GainNode", "IIRFilterNode", "MediaElementAudioSourceNode", "MediaStreamAudioDestinationNode",
-    "MediaStreamAudioSourceNode", "OfflineAudioCompletionEvent", "OscillatorNode", "PannerNode", "PeriodicWave", "ScriptProcessorNode",
-    "StereoPannerNode", "WaveShaperNode", "CSSAnimation", "CSSConditionRule", "CSSContainerRule", "CSSCounterStyleRule",
+    "SpeechSynthesisVoice",
+    "AudioProcessingEvent",
+    "OfflineAudioCompletionEvent",
+    "CSSAnimation", "CSSConditionRule", "CSSContainerRule", "CSSCounterStyleRule",
     "CSSFontFaceRule", "CSSFontFeatureValuesRule", "CSSGroupingRule", "CSSImportRule", "CSSKeyframeRule", "CSSKeyframesRule",
     "CSSLayerBlockRule", "CSSLayerStatementRule", "CSSNamespaceRule", "CSSPageRule", "CSSPropertyRule", "CSSRuleList", "CSSSupportsRule",
     "CSSTransition", "IDBCursor", "IDBCursorWithValue", "IDBIndex", "IDBObjectStore", "IDBOpenDBRequest", "IDBTransaction",
@@ -5592,6 +5603,13 @@
   for (const k of ["MediaSource", "SourceBuffer", "SourceBufferList", "TimeRanges", "MediaError", "TextTrack", "TextTrackList", "TextTrackCue", "TextTrackCueList", "VTTCue"]) {
     Object.defineProperty(G, k, {
       get() { return loadMedia()[k]; },
+      set(v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: false }); },
+      configurable: true, enumerable: false,
+    });
+  }
+  if (!H.isWorker) for (const k of ["AudioBuffer", "AudioParam", "AudioParamMap", "AudioNode", "AudioDestinationNode", "GainNode", "DelayNode", "BiquadFilterNode", "IIRFilterNode", "PeriodicWave", "AudioScheduledSourceNode", "OscillatorNode", "ConstantSourceNode", "AudioBufferSourceNode", "PannerNode", "AudioListener", "StereoPannerNode", "ChannelSplitterNode", "ChannelMergerNode", "ConvolverNode", "DynamicsCompressorNode", "WaveShaperNode", "AnalyserNode", "MediaElementAudioSourceNode", "MediaStreamAudioSourceNode", "MediaStreamAudioDestinationNode", "ScriptProcessorNode", "AudioWorklet", "AudioWorkletNode", "BaseAudioContext", "AudioContext", "OfflineAudioContext"]) {
+    Object.defineProperty(G, k, {
+      get() { return loadAudio().ALL[k]; },
       set(v) { Object.defineProperty(G, k, { value: v, writable: true, configurable: true, enumerable: false }); },
       configurable: true, enumerable: false,
     });

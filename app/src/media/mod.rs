@@ -11,6 +11,8 @@ pub mod demux;
 pub mod libs;
 pub mod mp3;
 pub mod mp4;
+pub mod ogg;
+pub mod output;
 pub mod player;
 pub mod webm;
 
@@ -37,6 +39,8 @@ pub struct MediaHost {
 pub struct Entry {
     pub node: NodeId,
     pub player: Player,
+    /// The element was in the document when last looked at.
+    pub connected: bool,
 }
 
 impl MediaHost {
@@ -60,6 +64,11 @@ impl MediaHost {
 
     /// A player for `node`: MSE when `url` is None, else a download of `url`.
     pub fn create(&mut self, node: NodeId, url: Option<(Url, Option<Url>)>, visible: bool) -> u32 {
+        self.create_cors(node, url, visible, 0)
+    }
+
+    /// `cors`: see `mediaCreate` in content.rs.
+    pub fn create_cors(&mut self, node: NodeId, url: Option<(Url, Option<Url>)>, visible: bool, cors: u32) -> u32 {
         if let Some(old) = self.for_node(node) {
             self.players.remove(&old);
         }
@@ -69,9 +78,9 @@ impl MediaHost {
         let mut player = Player::new(key, self.limits, self.frames.clone(), visible);
         if let Some((url, referrer)) = url {
             player.add_source(Feed::Both);
-            spawn_download(player.shared.clone(), self.limits, url, referrer);
+            spawn_download(player.shared.clone(), self.limits, url, referrer, cors);
         }
-        self.players.insert(id, Entry { node, player });
+        self.players.insert(id, Entry { node, player, connected: false });
         id
     }
 
@@ -90,6 +99,24 @@ pub fn supports(ty: &str, limits: &Limits, mse: bool) -> &'static str {
     let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
     if matches!(mime.as_str(), "audio/mpeg" | "audio/mp3") {
         return if !mse && libs::av_caps().mp3 { "maybe" } else { "" };
+    }
+    if matches!(mime.as_str(), "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" | "audio/ogg" | "application/ogg") {
+        if mse {
+            return "";
+        }
+        let wanted = parts.find_map(|p| p.trim().to_ascii_lowercase().strip_prefix("codecs=").map(|c| c.trim_matches(['"', '\'']).to_owned()));
+        let known = |c: &str| match c.trim() {
+            "vorbis" => libs::av_caps().vorbis,
+            "opus" => libs::available().opus,
+            "flac" => libs::av_caps().flac,
+            _ => false,
+        };
+        return match (mime.contains("ogg"), wanted) {
+            (true, Some(c)) => if c.split(',').all(known) { "probably" } else { "" },
+            (true, None) => if known("vorbis") || known("opus") { "maybe" } else { "" },
+            (false, Some(c)) => if matches!(c.as_str(), "1" | "3") { "probably" } else { "" },
+            (false, None) => "maybe",
+        };
     }
     let (video, audio, mp4) = match mime.as_str() {
         "video/webm" => (true, true, false),
@@ -220,7 +247,7 @@ pub fn supports(ty: &str, limits: &Limits, mse: bool) -> &'static str {
 }
 
 /// Download a file in ranges, pausing while enough is buffered ahead.
-fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Option<Url>) {
+fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Option<Url>, cors: u32) {
     const CHUNK: u64 = 512 << 10;
     let _ = std::thread::Builder::new()
         .name("raccoon-media-dl".into())
@@ -288,8 +315,8 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
                     body: None,
                     dest: raccoon_net::Dest::Media,
                     referrer: referrer.clone(),
-                    mode: raccoon_net::Mode::NoCors,
-                    credentials: raccoon_net::Credentials::Include,
+                    mode: if cors == 0 { raccoon_net::Mode::NoCors } else { raccoon_net::Mode::Cors },
+                    credentials: if cors == 1 { raccoon_net::Credentials::SameOrigin } else { raccoon_net::Credentials::Include },
                 };
                 let resp = match raccoon_net::request(&req) {
                     Ok(r) if r.status == 206 || r.status == 200 => r,
@@ -307,6 +334,9 @@ fn spawn_download(shared: Arc<Shared>, limits: Limits, url: Url, referrer: Optio
                         return;
                     }
                 };
+                if cors == 0 && referrer.as_ref().is_none_or(|r| r.origin() != resp.url.origin()) {
+                    shared.lock().foreign = true;
+                }
                 let whole = resp.status == 200;
                 let range = resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-range")).map(|h| h.1.clone());
                 let body = if whole && offset > 0 {

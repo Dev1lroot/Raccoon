@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Container detection: WebM/Matroska, MP4 or bare MP3, picked from the first bytes.
+//! Container detection: WebM/Matroska, MP4, Ogg, WAV or bare MP3, picked from the first bytes.
 
-use super::{mp3, mp4};
+use super::{mp3, mp4, ogg};
 use super::webm::{self, Event, TrackInfo};
 
 pub enum Demux {
@@ -10,6 +10,8 @@ pub enum Demux {
     Webm(webm::Demuxer),
     Mp4(mp4::Demuxer),
     Mp3(mp3::Demuxer),
+    Ogg(ogg::Demuxer),
+    Wav(ogg::Wav),
 }
 
 impl Default for Demux {
@@ -37,6 +39,10 @@ impl Demux {
                 Demux::Webm(webm::Demuxer::new())
             } else if MP4_BOXES.iter().any(|b| &bytes[4..8] == *b) {
                 Demux::Mp4(mp4::Demuxer::new())
+            } else if bytes.starts_with(b"OggS") {
+                Demux::Ogg(Default::default())
+            } else if bytes.starts_with(b"RIFF") {
+                Demux::Wav(Default::default())
             } else if mp3::probe(&bytes) {
                 Demux::Mp3(mp3::Demuxer::new())
             } else {
@@ -48,6 +54,8 @@ impl Demux {
             Demux::Webm(d) => d.push(data, out),
             Demux::Mp4(d) => d.push(data, out),
             Demux::Mp3(d) => d.push(data, total, out),
+            Demux::Ogg(d) => d.push(data, out),
+            Demux::Wav(d) => d.push(data, total, out),
             Demux::Unknown(_) => unreachable!(),
         }
     }
@@ -57,6 +65,8 @@ impl Demux {
             Demux::Webm(d) => d.reset_parser(),
             Demux::Mp4(d) => d.reset_parser(),
             Demux::Mp3(d) => d.reset_parser(),
+            Demux::Ogg(d) => d.reset_parser(),
+            Demux::Wav(d) => d.reset_parser(),
             Demux::Unknown(h) => h.clear(),
         }
     }
@@ -66,6 +76,8 @@ impl Demux {
             Demux::Webm(d) => d.tracks(),
             Demux::Mp4(d) => d.tracks(),
             Demux::Mp3(d) => d.tracks(),
+            Demux::Ogg(d) => d.tracks(),
+            Demux::Wav(d) => d.tracks(),
             Demux::Unknown(_) => &[],
         }
     }
@@ -76,6 +88,7 @@ impl Demux {
         match self {
             Demux::Mp4(d) => d.seek(t_us),
             Demux::Mp3(d) => d.seek(t_us),
+            Demux::Wav(d) => d.seek(t_us),
             _ => None,
         }
     }

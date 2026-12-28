@@ -522,6 +522,10 @@ impl Player {
         self.shared.cv.notify_all();
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.shared.lock().paused
+    }
+
     pub fn pause(&mut self) {
         let mut s = self.shared.lock();
         let t = s.now();

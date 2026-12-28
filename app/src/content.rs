@@ -5756,11 +5756,15 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     });
     def!("mediaPlay", |d, id: u32| -> () {
         mlog!("player {id}: play");
+        if d.hold_media(id) {
+            return;
+        }
         if let Some(p) = d.media.get(id) {
             p.play();
         }
     });
     def!("mediaPause", |d, id: u32| -> () {
+        d.release_media(id);
         if let Some(p) = d.media.get(id) {
             p.pause();
         }

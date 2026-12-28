@@ -82,6 +82,8 @@ pub(super) struct Ads {
     faked: Vec<Url>,
     /// Covered pictures that were not fetched.
     unfetched: HashMap<NodeId, Url>,
+    /// Players under a cover that the page wants to play.
+    held: HashSet<u32>,
     picker: Option<Picker>,
 }
 
@@ -368,8 +370,11 @@ impl Doc {
                 self.ads.faked.push(u.clone());
                 self.ads.unfetched.insert(n, u);
             } else if !image {
-                if let Some(p) = self.media.for_node(n).and_then(|id| self.media.get(id)) {
-                    p.pause();
+                if let Some(id) = self.media.for_node(n) {
+                    if let Some(p) = self.media.get(id).filter(|p| !p.is_paused()) {
+                        p.pause();
+                        self.ads.held.insert(id);
+                    }
                 }
             }
         }
@@ -395,6 +400,19 @@ impl Doc {
         ad
     }
 
+    /// The page plays a video: not while it is covered.
+    pub(super) fn hold_media(&mut self, id: u32) -> bool {
+        let held = self.page.covers().iter().any(|n| self.media.for_node(*n) == Some(id));
+        if held {
+            self.ads.held.insert(id);
+        }
+        held
+    }
+
+    pub(super) fn release_media(&mut self, id: u32) -> bool {
+        self.ads.held.remove(&id)
+    }
+
     pub(super) fn is_covered(&self, n: NodeId) -> bool {
         self.page.covers().contains(&n)
     }
@@ -413,6 +431,13 @@ impl Doc {
         self.page.cover(n, false, &mut self.fonts);
         if let Some(u) = self.ads.unfetched.remove(&n) {
             self.page.forget_image(&u);
+        }
+        if let Some(id) = self.media.for_node(n) {
+            if self.release_media(id) {
+                if let Some(p) = self.media.get(id) {
+                    p.play();
+                }
+            }
         }
         if self.page.doc.tag_name(n) == Some("iframe") {
             self.frames.frames.remove(&n);

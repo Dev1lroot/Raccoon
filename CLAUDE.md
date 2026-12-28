@@ -46,6 +46,10 @@
   `env -u WAYLAND_DISPLAY DISPLAY=:99 RACCOON_RENDERER=gl LIBGL_ALWAYS_SOFTWARE=1 RACCOON_AUDIO_DEVICE=null ./target/release/raccoon ...`
 - Android: the AVD `Medium_Phone_API_36` can be started with
   `-no-window -read-only` so its saved state is not changed.
+  If adb says "unauthorized", make a fresh AVD under `target/alt-NAME` with
+  `ANDROID_AVD_HOME` (first boot takes about 2.5 minutes).
+- After changing `packaging/android/RaccoonActivity.java`, run
+  `scripts/android-dex.sh` (updates the checked-in `classes.dex`).
 - Stop only processes you started, by PID.
 
 ## Constraints

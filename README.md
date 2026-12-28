@@ -111,8 +111,9 @@ Files a server sends as attachments, or of a kind Raccoon cannot show, go to
 your downloads folder, as do links with `download` and "Save link" / "Save
 image" in the context menu. A download never replaces a file. File fields use
 the desktop's chooser (`zenity` or `kdialog`; on Windows its own) and ask for
-a path when there is none; `RACCOON_FILE_CHOOSER=<program>` replaces it. File
-fields do not work on Android yet.
+a path when there is none; `RACCOON_FILE_CHOOSER=<program>` replaces it. On
+Android they use the system's picker; the chosen files are copied into the
+app's cache until its next start.
 
 ## Connection and permissions
 
@@ -321,7 +322,8 @@ some of them, for example `scripts/build-packages.sh linux/arm android`.
   and ALSA for media; they are loaded only when something plays. Windows plays
   through winmm and Android through AAudio.
 - **Windows:** a single `.exe` that only needs DLLs Windows ships with.
-- **Android:** a NativeActivity `.apk` per ABI (API 26+, GLES 3), signed with
+- **Android:** an `.apk` per ABI (API 26+, GLES 3): native code behind a small
+  Java activity (`packaging/android`), signed with
   `~/.android/debug.keystore` unless `RACCOON_KEYSTORE` /
   `RACCOON_KEYSTORE_PASS` name a release key.
 

@@ -191,7 +191,8 @@ build_android() { # arch-dir rust-target abi
   sed -i 's|android:label="Raccoon"|android:label="Raccoon" android:icon="@mipmap/ic_launcher"|' "$w/AndroidManifest.xml"
   cp "$(icon_png 192)" "$w/res/mipmap-xxxhdpi/ic_launcher.png"
   "$bt/aapt" package -f -M "$w/AndroidManifest.xml" -S "$w/res" -I "$jar" -F "$w/unsigned.apk" >/dev/null
-  (cd "$w" && zip -q -0 unsigned.apk "lib/$abi/libraccoon_app.so")
+  cp packaging/android/classes.dex "$w/"
+  (cd "$w" && zip -q -0 unsigned.apk "lib/$abi/libraccoon_app.so" && zip -q unsigned.apk classes.dex)
   "$bt/zipalign" -f -p 4 "$w/unsigned.apk" "$w/aligned.apk"
   local ks="${RACCOON_KEYSTORE:-$HOME/.android/debug.keystore}" pass="${RACCOON_KEYSTORE_PASS:-android}"
   if [ ! -f "$ks" ]; then

@@ -867,6 +867,10 @@ fn show_folder(dir: PathBuf) {
 
 /// The desktop's file chooser. None: there is none. `RACCOON_FILE_CHOOSER`
 /// names a program to use instead; it prints a path on each line.
+#[cfg(target_os = "android")]
+use crate::android::choose_files;
+
+#[cfg(not(target_os = "android"))]
 fn choose_files(multiple: bool, accept: &str) -> Option<Vec<PathBuf>> {
     let run = |cmd: &mut std::process::Command| -> Option<Vec<PathBuf>> {
         let out = cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;

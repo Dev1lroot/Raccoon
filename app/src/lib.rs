@@ -3,6 +3,8 @@
 
 #[cfg(feature = "browser")]
 pub mod browser;
+#[cfg(all(feature = "browser", target_os = "android"))]
+mod android;
 pub mod canvas;
 pub mod embed;
 pub mod headless;
@@ -51,7 +53,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         .with_android_app(app.clone())
         .build()
         .expect("event loop");
-    let mut browser = Browser::new(event_loop.create_proxy(), Url::parse("about:home").unwrap());
+    let link = android::init(app.clone(), event_loop.create_proxy());
+    let mut browser = Browser::new(event_loop.create_proxy(), link.unwrap_or_else(|| Url::parse("about:home").unwrap()));
     browser.android_app = Some(app);
     let _ = event_loop.run_app(&mut browser);
 }

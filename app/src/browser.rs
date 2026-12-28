@@ -72,6 +72,9 @@ pub enum UserEvent {
     Download(raccoon_net::download::Item),
     /// The file chooser closed; `chosen` None: there is none.
     Files { tab: u64, field: tools::FileField, chosen: Option<Vec<std::path::PathBuf>> },
+    /// Another app opened a link.
+    #[cfg(target_os = "android")]
+    Link(Url),
 }
 
 // Logical-pixel UI metrics.
@@ -3378,10 +3381,19 @@ impl ApplicationHandler<UserEvent> for Browser {
             UserEvent::Content { tab, update } => self.on_content(tab, update),
             UserEvent::Download(i) => self.on_download(i),
             UserEvent::Files { tab, field, chosen } => self.files_chosen(tab, field, chosen),
+            #[cfg(target_os = "android")]
+            UserEvent::Link(url) => {
+                if self.lock.is_some() {
+                    self.start_url = url;
+                } else {
+                    self.open_tab(url, true);
+                    self.request_redraw();
+                }
+            }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.mouse = (position.x as f32, position.y as f32);
         }
@@ -3525,7 +3537,10 @@ impl ApplicationHandler<UserEvent> for Browser {
                             if id == t.id && !moved {
                                 self.mouse = (x, y);
                                 self.update_hover();
-                                self.click(MouseButton::Left, event_loop);
+                                // A tap does what a mouse click does, everywhere.
+                                for state in [ElementState::Pressed, ElementState::Released] {
+                                    self.window_event(event_loop, window, WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state, button: MouseButton::Left });
+                                }
                                 self.hover_link = None;
                             }
                         }

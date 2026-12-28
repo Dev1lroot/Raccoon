@@ -59,6 +59,8 @@ arboard = { version = "3", optional = true, default-features = false, features =
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "android-native-activity"] }
+# Calls into packaging/android/RaccoonActivity.java (MIT/Apache-2.0; winit uses it too).
+jni = "0.22"
 
 # Android packaging (cargo-apk / xbuild read this).
 [package.metadata.android]

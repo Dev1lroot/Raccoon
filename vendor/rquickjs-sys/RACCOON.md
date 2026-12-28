@@ -105,6 +105,13 @@ while cyclic garbage is still held. With a limit set, the threshold is capped
 at 7/8 of the limit (or 1/32 of the limit above the current heap once the
 heap is past that), so collections run before the limit is reached.
 
+## Buffers lent by the host
+
+An `ArrayBuffer` made without a release function (`JS_NewArrayBuffer` with no
+`realloc_func`) shows memory that belongs to the host: a
+`WebAssembly.Memory`. `transfer` and its variants throw a TypeError for it.
+Otherwise the new buffer would point to memory the host can free.
+
 ## Extra bundled bindings
 
 `src/bindings/` also holds bindings generated with bindgen for

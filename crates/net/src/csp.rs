@@ -361,6 +361,19 @@ impl Csp {
         yes
     }
 
+    /// May the page compile WebAssembly?
+    pub fn allows_wasm(&self) -> bool {
+        let mut yes = true;
+        for p in self.policies.iter().filter(|p| forbids_eval(p)) {
+            if p.get("script-src").or_else(|| p.get("default-src")).is_some_and(|l| has(l, "'wasm-unsafe-eval'")) {
+                continue;
+            }
+            yes &= p.report_only;
+            self.tell(p, "script-src", if p.get("script-src").is_some() { "script-src" } else { "default-src" }, "wasm-eval", "");
+        }
+        yes
+    }
+
     pub fn forbids_eval(&self) -> bool {
         self.policies.iter().any(|p| !p.report_only && forbids_eval(p))
     }

@@ -22,6 +22,7 @@ pub mod site_data;
 pub mod viewer;
 pub mod audio;
 mod crypto;
+mod wasm;
 mod zip;
 pub mod pug;
 pub mod devtools;

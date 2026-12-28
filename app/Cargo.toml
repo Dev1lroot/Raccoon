@@ -53,6 +53,9 @@ flate2 = "1"
 zeroize = "1"
 url = "2"
 libloading = "0.8"
+# WebAssembly, interpreted (MIT/Apache-2.0). Not `auto-dispatch`: it overflows the
+# stack wherever the compiler does not turn its tail calls into jumps.
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate", "portable-dispatch", "simd"] }
 # Markdown viewer (MIT).
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 
@@ -82,3 +85,7 @@ config_changes = "orientation|screenSize|screenLayout|keyboardHidden|keyboard|ui
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
+
+[dev-dependencies]
+# Makes the modules of tests/wasm.rs (MIT/Apache-2.0).
+wat = "1"

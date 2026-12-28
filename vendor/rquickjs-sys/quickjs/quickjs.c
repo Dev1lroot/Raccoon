@@ -61367,6 +61367,9 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
     if (abuf->detached)
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+    /* Raccoon: memory lent by the host (WebAssembly.Memory) stays with it. */
+    if (!abuf->realloc_func && abuf->byte_length)
+        return JS_ThrowTypeError(ctx, "this ArrayBuffer cannot be transferred");
     pmax_len = NULL;
     if (magic == JS_ARRAY_BUFFER_TRANSFER) {
         if (array_buffer_is_resizable(abuf)) { // carry over maxByteLength

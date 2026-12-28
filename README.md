@@ -406,7 +406,10 @@ Cloudflare Turnstile work with their public test keys. Whether a real check
 lets you through is up to the service, which also looks at the address and at
 how unusual the browser is.
 
-Not yet: WebAssembly, service workers, HTTP/2, printing, restoring the
+WebAssembly runs in an interpreter (wasmi): safe and small, but much slower
+than a compiler, and without threads or exceptions.
+
+Not yet: service workers, HTTP/2, printing, restoring the
 last session, camera and microphone capture, headsets,
 full CSS Grid, parent/child margin collapsing.
 

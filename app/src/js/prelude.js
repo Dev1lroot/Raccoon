@@ -3520,6 +3520,14 @@
     for (const [n, C] of Object.entries(AUDIO.ALL)) { markNatives(C); markNatives(C.prototype); Object.defineProperty(G, n, { value: C, writable: true, configurable: true, enumerable: false }); }
     return AUDIO;
   }
+  // WebAssembly (js/wasm.js), loaded when a page asks for it.
+  let WASM = null;
+  function loadWasm() {
+    if (WASM) return WASM;
+    WASM = new Function("H", "P", H.wasmScript())(H, { G, Response, markNatives, mayCompile: error => { if (!H.cspWasm()) throw error("call to WebAssembly.Module() blocked by CSP"); } });
+    Object.defineProperty(G, "WebAssembly", { value: WASM, writable: true, configurable: true, enumerable: false });
+    return WASM;
+  }
   // Mouse input, as Firefox fires it: pointer events before mouse events,
   // over/out and enter/leave with related targets, coordinates on all.
   let HOVER = null, LAST_X = 0, LAST_Y = 0, BUTTONS = 0;
@@ -5644,6 +5652,7 @@
   for (const k of ["scrollY", "pageYOffset"]) Object.defineProperty(G, k, { get: () => H.scroll()[1], configurable: true });
   for (const k of ["scrollX", "pageXOffset", "screenX", "screenY", "screenLeft", "screenTop"]) Object.defineProperty(G, k, { get: () => 0, configurable: true });
   Object.defineProperty(G, "indexedDB", { get() { return loadIdb().factory; }, configurable: true, enumerable: true });
+  Object.defineProperty(G, "WebAssembly", { get: loadWasm, set(v) { Object.defineProperty(G, "WebAssembly", { value: v, writable: true, configurable: true, enumerable: false }); }, configurable: true, enumerable: false });
   Object.defineProperty(G, "crossOriginIsolated", { get: () => false, configurable: true, enumerable: true });
   Object.defineProperty(G, "isSecureContext", { get: () => /^https:|^about:|^file:|^wss:|^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(H.url()), configurable: true, enumerable: true });
   // <track> elements get their members with the media layer.

@@ -868,6 +868,7 @@ fn hook<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Function<'js>> {
 impl Drop for Js {
     fn drop(&mut self) {
         // The handle must go before the runtime it points into.
+        crate::wasm::close();
         HOOKS.with(|h| *h.borrow_mut() = None);
     }
 }
@@ -2268,7 +2269,7 @@ impl Content {
             let frozen = self.frozen.clone();
             let shutdown = self.shutdown.clone();
             let place = self.place.clone();
-            rt.set_interrupt_handler(Some(Box::new(move || {
+            let stop = Rc::new(move || {
                 g.work(&place, &shutdown, false);
                 if shutdown.load(Ordering::Relaxed) {
                     return true;
@@ -2290,7 +2291,9 @@ impl Content {
                     return true;
                 }
                 false
-            })));
+            });
+            crate::wasm::watch(self.settings.js_memory_mb as usize * 1024 * 1024, stop.clone());
+            rt.set_interrupt_handler(Some(Box::new(move || stop())));
         }
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         let session = self.session.clone();
@@ -2361,6 +2364,7 @@ impl Content {
         });
         if r.is_err() {
             // No sandbox: drop the handle while its runtime still lives.
+            crate::wasm::close();
             HOOKS.with(|h| *h.borrow_mut() = None);
         }
         r?;
@@ -6208,6 +6212,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
     }
     // --- Content-Security-Policy ---------------------------------------
     def!("cspEval", |d, text: String| -> bool { d.csp.allows_eval(&text) });
+    def!("cspWasm", |d| -> bool { d.csp.allows_wasm() });
     def!("cspHandler", |d, id: i64, text: String| -> bool {
         let el = d.valid(id).map(|n| d.csp_element(n, false)).unwrap_or_default();
         d.csp.allows_inline(csp::Kind::ScriptAttr, &el, &text)
@@ -6417,6 +6422,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         )?;
     }
     crate::zip::install(ctx, &h)?;
+    crate::wasm::install(ctx, &h)?;
     h.set("idbScript", Function::new(ctx.clone(), || -> String { IDB_JS.to_owned() })?)?;
     h.set("idbList", Function::new(ctx.clone(), |o: String| -> String { crate::idb::list(&o) })?)?;
     h.set("idbLoad", Function::new(ctx.clone(), |o: String, name: String| -> NullOr<String> { NullOr(crate::idb::load(&o, &name)) })?)?;

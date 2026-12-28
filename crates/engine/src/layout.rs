@@ -1033,7 +1033,9 @@ impl LayoutBox {
         }
     }
 
-    fn apply_relative(&mut self, cb_w: f32) {
+    /// `cb_h`: the height of the parent, if it does not depend on what is
+    /// in it; without one, percentages count as `auto`.
+    fn apply_relative(&mut self, cb_w: f32, cb_h: Option<f32>) {
         if self.style.position != Position::Relative && self.style.position != Position::Sticky {
             return;
         }
@@ -1046,11 +1048,8 @@ impl LayoutBox {
             (None, Some(r)) => -r.resolve(cb_w),
             _ => 0.0,
         };
-        let dy = match (s.inset[0], s.inset[2]) {
-            (Some(t), _) => t.px,
-            (None, Some(b)) => -b.px,
-            _ => 0.0,
-        };
+        let len = |i: usize| s.inset[i].and_then(|l| l.resolve_opt(cb_h));
+        let dy = len(0).or_else(|| len(2).map(|b| -b)).unwrap_or(0.0);
         self.translate(dx, dy);
     }
 
@@ -1080,6 +1079,7 @@ impl LayoutBox {
                 let fy = if cs.clear { floats.clear_y(y + prev_margin) } else { y + prev_margin.max(0.0) };
                 let (fx, fy) = floats.place(cs.float == Float::Left, mb.w, mb.h, fy, x0, x0 + w);
                 child.translate(fx - mb.x, fy - mb.y);
+                child.apply_relative(w, definite_h);
                 continue;
             }
             if cs.clear {
@@ -1138,7 +1138,7 @@ impl LayoutBox {
                 y = bb.bottom();
                 prev_margin = child.margin.b;
             }
-            child.apply_relative(w);
+            child.apply_relative(w, definite_h);
             first = false;
         }
         if self.collapse_bottom && !first {
@@ -1266,6 +1266,7 @@ impl LayoutBox {
                         let fy = if mb.w <= avail - w || !has_content { fy } else { fy + est_h };
                         let (fx, fy) = floats.place(left, mb.w, mb.h, fy, x0, x0 + width);
                         child.translate(fx - mb.x, fy - mb.y);
+                        child.apply_relative(width, definite_h);
                         let band = floats.band(y, est_h, x0, x0 + width);
                         l = band.0;
                         r = band.1;
@@ -1529,7 +1530,7 @@ impl LayoutBox {
         // Relative positioning for atomic children.
         for a in &ifc.atoms {
             if let Atom::Box(ci) = a {
-                self.children[*ci as usize].apply_relative(width);
+                self.children[*ci as usize].apply_relative(width, definite_h);
             }
         }
         self.lines = lines;
@@ -1776,7 +1777,7 @@ impl LayoutBox {
                     let _ = mb;
                     let item_x = if reverse { x - mr_auto - mb2.w } else { x + ml_auto };
                     ch.translate(x0 + item_x - mb2.x, y + cy - mb2.y);
-                    ch.apply_relative(cw);
+                    ch.apply_relative(cw, definite_h);
                     let adv = ml_auto + mb2.w + mr_auto + col_gap + between;
                     if reverse {
                         x -= adv;
@@ -1948,7 +1949,7 @@ impl LayoutBox {
                 };
                 let iy = if reverse { total_h - (py + start + between * n as f32) - mb.h } else { py + start + between * n as f32 };
                 ch.translate(x0 + cx - mb.x, y0 + iy - mb.y);
-                ch.apply_relative(cw);
+                ch.apply_relative(cw, definite_h);
             }
             content_h = y.max(used);
             if let Some((i, _)) = placed.first() {

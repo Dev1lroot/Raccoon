@@ -858,6 +858,7 @@ impl LayoutBox {
             if dx.abs() > 0.001 || dy.abs() > 0.001 {
                 ch.translate(dx, dy);
             }
+            ch.apply_relative(area_w, Some(area_h));
         }
         let end = row_pos.last().copied().unwrap_or(y0);
         // Absolute children of a positioned grid are placed in their area; a

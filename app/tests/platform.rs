@@ -31,6 +31,15 @@ ok("innerText", document.getElementById("t").innerText === "one\ntwo");
 document.getElementById("t").innerText = "x\ny"; ok("innerText set", document.getElementById("t").innerHTML === "x<br>y");
 const fd = new FormData(v); ok("FormData", [...fd.keys()].join() === "a,b,n,h" && fd.get("b") === "a@b.example");
 ok("confirm", confirm("sure?") === true); ok("prompt", prompt("name", "dflt") === "typed"); ok("cancel", prompt("again") === null); alert("bye");
+{ "use strict";
+  // Frameworks set these; one that throws takes the whole page down.
+  const c = document.createElement("input"); c.type = "checkbox"; c.defaultChecked = true; ok("defaultChecked", c.checked && c.hasAttribute("checked"));
+  const l = document.createElement("a"); l.href = "https://a.example/x?y#z"; l.pathname = "/p"; l.search = ""; l.hash = "h"; l.host = "b.example:81"; ok("link parts " + l.href, l.href === "https://b.example:81/p#h");
+  const u = new URL("http://u:p@a.example:8080/x?a=1&b=2#h"), q = u.searchParams; u.port = ""; u.protocol = "https"; u.password = ""; q.set("a", "3 4"); ok("URL " + u, u.href === "https://u@a.example/x?a=3+4&b=2#h");
+  u.pathname = "é"; u.search = "?z=1"; ok("URL 2 " + u, u.pathname === "/%C3%A9" && q.get("z") === "1" && !q.has("a") && u.host === "a.example"); u.port = "99"; ok("URL port", u.host === "a.example:99" && u.origin === "https://a.example:99");
+  const o = document.createElement("option"); o.text = "hi"; ok("option.text", o.textContent === "hi");
+  const t = document.createElement("textarea"); ok("maxLength", t.maxLength === -1); t.maxLength = 3; t.value = "abc"; t.setSelectionRange(1, 2); t.selectionDirection = "backward"; ok("textarea", t.maxLength === 3 && t.selectionStart === 1);
+  l.accessKey = "k"; ok("accessKey", l.getAttribute("accesskey") === "k"); }
 const late = ms => new Promise((r, j) => setTimeout(() => j(new Error("timeout")), ms));
 (async () => {
   try {

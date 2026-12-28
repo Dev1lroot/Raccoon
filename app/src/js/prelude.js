@@ -1073,7 +1073,7 @@
     get contentEditable() { return this.getAttribute("contenteditable") || "inherit"; } set contentEditable(v) { this.setAttribute("contenteditable", v); }
     get isContentEditable() { return this.hasAttribute("contenteditable"); }
     get draggable() { return this.getAttribute("draggable") === "true"; } set draggable(v) { this.setAttribute("draggable", String(!!v)); }
-    get accessKey() { return ""; }
+    get accessKey() { return this.getAttribute("accesskey") || ""; } set accessKey(v) { this.setAttribute("accesskey", v); }
     get inert() { return this.hasAttribute("inert"); } set inert(v) { if (v) this.setAttribute("inert", ""); else this.removeAttribute("inert"); }
     get popover() { return this.getAttribute("popover"); } set popover(v) { this.setAttribute("popover", v); }
     showPopover(o) { popoverShow(this, o && o.source); }
@@ -1182,13 +1182,13 @@
     get href() { const v = this.getAttribute("href"); if (v === null) return ""; try { return new URL(v, DOC.baseURI).href; } catch (e) { return v; } }
     set href(v) { this.setAttribute("href", v); }
     get __rc_u() { try { return new URL(this.href); } catch (e) { return null; } }
-    get protocol() { const u = this.__rc_u; return u ? u.protocol : ":"; }
-    get host() { const u = this.__rc_u; return u ? u.host : ""; }
-    get hostname() { const u = this.__rc_u; return u ? u.hostname : ""; }
-    get port() { const u = this.__rc_u; return u ? u.port : ""; }
-    get pathname() { const u = this.__rc_u; return u ? u.pathname : ""; }
-    get search() { const u = this.__rc_u; return u ? u.search : ""; }
-    get hash() { const u = this.__rc_u; return u ? u.hash : ""; }
+    get protocol() { const u = this.__rc_u; return u ? u.protocol : ":"; } set protocol(v) { const u = this.__rc_u; if (u) { u.protocol = v; this.href = u.href; } }
+    get host() { const u = this.__rc_u; return u ? u.host : ""; } set host(v) { const u = this.__rc_u; if (u) { u.host = v; this.href = u.href; } }
+    get hostname() { const u = this.__rc_u; return u ? u.hostname : ""; } set hostname(v) { const u = this.__rc_u; if (u) { u.hostname = v; this.href = u.href; } }
+    get port() { const u = this.__rc_u; return u ? u.port : ""; } set port(v) { const u = this.__rc_u; if (u) { u.port = v; this.href = u.href; } }
+    get pathname() { const u = this.__rc_u; return u ? u.pathname : ""; } set pathname(v) { const u = this.__rc_u; if (u) { u.pathname = v; this.href = u.href; } }
+    get search() { const u = this.__rc_u; return u ? u.search : ""; } set search(v) { const u = this.__rc_u; if (u) { u.search = v; this.href = u.href; } }
+    get hash() { const u = this.__rc_u; return u ? u.hash : ""; } set hash(v) { const u = this.__rc_u; if (u) { u.hash = v; this.href = u.href; } }
     get origin() { const u = this.__rc_u; return u ? u.origin : ""; }
     toString() { return this.href; }
   }
@@ -1512,7 +1512,11 @@
       if (v && this.type === "radio") for (const o of radioGroup(this)) if (o !== this && o.checked) H.setFormChecked(o.__rc_id, false);
     }
     get defaultValue() { return this.getAttribute("value") || ""; } set defaultValue(v) { this.setAttribute("value", v); }
-    get defaultChecked() { return this.hasAttribute("checked"); }
+    get maxLength() { const v = parseInt(this.getAttribute("maxlength"), 10); return v >= 0 ? v : -1; }
+    set maxLength(v) { if ((v |= 0) < 0) throw new DOMException("The length must not be negative.", "IndexSizeError"); this.setAttribute("maxlength", v); }
+    get minLength() { const v = parseInt(this.getAttribute("minlength"), 10); return v >= 0 ? v : -1; }
+    set minLength(v) { if ((v |= 0) < 0) throw new DOMException("The length must not be negative.", "IndexSizeError"); this.setAttribute("minlength", v); }
+    get defaultChecked() { return this.hasAttribute("checked"); } set defaultChecked(v) { this.toggleAttribute("checked", !!v); }
     get type() { return (this.getAttribute("type") || "text").toLowerCase(); } set type(v) { this.setAttribute("type", v); }
     get form() { return this.closest("form"); }
     select() { H.setFieldSel(this.__rc_id, 0, this.value.length, false); }
@@ -1521,7 +1525,7 @@
     set selectionStart(v) { const s = H.fieldSel(this.__rc_id); v = v >>> 0; H.setFieldSel(this.__rc_id, v, Math.max(v, s[1]), false); }
     get selectionEnd() { return H.fieldSel(this.__rc_id)[1]; }
     set selectionEnd(v) { const s = H.fieldSel(this.__rc_id); v = v >>> 0; H.setFieldSel(this.__rc_id, Math.min(s[0], v), v, false); }
-    get selectionDirection() { return H.fieldSel(this.__rc_id)[2] ? "backward" : "forward"; }
+    get selectionDirection() { return H.fieldSel(this.__rc_id)[2] ? "backward" : "forward"; } set selectionDirection(v) { this.setSelectionRange(this.selectionStart, this.selectionEnd, v); }
     setRangeText(text, start, end, mode) {
       const s = H.fieldSel(this.__rc_id);
       if (start === undefined) { start = s[0]; end = s[1]; }
@@ -1559,7 +1563,7 @@
   reflectBool(HTMLSelectElement, ["disabled", "multiple", "required"]);
   class HTMLOptionElement extends HTMLElement {
     get value() { const v = this.getAttribute("value"); return v === null ? this.textContent.trim() : v; } set value(v) { this.setAttribute("value", v); }
-    get text() { return this.textContent; }
+    get text() { return this.textContent.trim().replace(/\s+/g, " "); } set text(v) { this.textContent = v; }
     get selected() { return this.hasAttribute("selected"); } set selected(v) { if (v) this.setAttribute("selected", ""); else this.removeAttribute("selected"); }
   }
   class HTMLFormElement extends HTMLElement {
@@ -2347,7 +2351,7 @@
     assign() {}
   }
   class HTMLTimeElement extends HTMLElement { get dateTime() { return this.getAttribute("datetime") || ""; } set dateTime(v) { this.setAttribute("datetime", v); } }
-  class HTMLVideoElement extends HTMLMediaElement {}
+  class HTMLVideoElement extends HTMLMediaElement { get playsInline() { return this.hasAttribute("playsinline"); } set playsInline(v) { this.toggleAttribute("playsinline", !!v); } }
   lazyMembers(HTMLVideoElement, ["videoWidth", "videoHeight", "poster", "disablePictureInPicture"],
     ["getVideoPlaybackQuality", "requestVideoFrameCallback", "cancelVideoFrameCallback", "requestPictureInPicture"]);
   class HTMLAudioElement extends HTMLMediaElement {}
@@ -4019,16 +4023,23 @@
       if (!parts) throw new TypeError("Invalid URL: " + u);
       this.__rc_set(parts);
     }
-    __rc_set(p) { [this.__rc_href, this.protocol, this.username, this.password, this.hostname, this.port, this.pathname, this.__rc_search, this.__rc_hash, this.origin] = p; if (this.__rc_sp) { this.__rc_sp.__rc_l = new URLSearchParams(this.__rc_search).__rc_l; } }
-    __rc_sync() { const q = this.__rc_sp.toString(); this.search = q ? "?" + q : ""; }
-    __rc_rebuild() { const auth = this.username ? this.username + (this.password ? ":" + this.password : "") + "@" : ""; const host = this.hostname + (this.port ? ":" + this.port : ""); const special = /^(https?|ftp|wss?|file):$/.test(this.protocol); const s = this.protocol + (special || host ? "//" + auth + host : "") + this.pathname + this.__rc_search + this.__rc_hash; const p = H.urlParse(s, null); if (p) this.__rc_set(p); }
-    get href() { return this.__rc_href; } set href(v) { const p = H.urlParse(String(v), null); if (!p) throw new TypeError("Invalid URL"); this.__rc_set(p); }
-    get host() { return this.hostname + (this.port ? ":" + this.port : ""); }
-    set host(v) { const [h, p] = String(v).split(":"); this.hostname = h; this.port = p || ""; this.__rc_rebuild(); }
-    get search() { return this.__rc_search; } set search(v) { v = String(v); this.__rc_search = v && v !== "?" ? (v[0] === "?" ? v : "?" + v) : ""; this.__rc_rebuild(); }
-    get hash() { return this.__rc_hash; } set hash(v) { v = String(v); this.__rc_hash = v && v !== "#" ? (v[0] === "#" ? v : "#" + v) : ""; this.__rc_rebuild(); }
-    get searchParams() { if (!this.__rc_sp) { this.__rc_sp = new URLSearchParams(this.__rc_search); this.__rc_sp.__rc_u = this; } return this.__rc_sp; }
-    toString() { return this.__rc_href; } toJSON() { return this.__rc_href; }
+    // [href, protocol, username, password, hostname, port, pathname, search, hash, origin]
+    __rc_set(p) { this.__rc_p = p; if (this.__rc_sp && !this.__rc_busy) this.__rc_sp.__rc_l = new URLSearchParams(p[7]).__rc_l; }
+    __rc_sync() { this.__rc_busy = true; try { this.search = this.__rc_sp.toString(); } finally { this.__rc_busy = false; } }
+    __rc_part(name, v) { this.__rc_set(H.urlSet(this.__rc_p[0], name, String(v))); }
+    get href() { return this.__rc_p[0]; } set href(v) { const p = H.urlParse(String(v), null); if (!p) throw new TypeError("Invalid URL"); this.__rc_set(p); }
+    get protocol() { return this.__rc_p[1]; } set protocol(v) { this.__rc_part("protocol", v); }
+    get username() { return this.__rc_p[2]; } set username(v) { this.__rc_part("username", v); }
+    get password() { return this.__rc_p[3]; } set password(v) { this.__rc_part("password", v); }
+    get hostname() { return this.__rc_p[4]; } set hostname(v) { this.__rc_part("hostname", v); }
+    get port() { return this.__rc_p[5]; } set port(v) { this.__rc_part("port", v); }
+    get pathname() { return this.__rc_p[6]; } set pathname(v) { this.__rc_part("pathname", v); }
+    get origin() { return this.__rc_p[9]; }
+    get host() { return this.__rc_p[4] + (this.__rc_p[5] ? ":" + this.__rc_p[5] : ""); } set host(v) { this.__rc_part("host", v); }
+    get search() { return this.__rc_p[7]; } set search(v) { this.__rc_part("search", v); }
+    get hash() { return this.__rc_p[8]; } set hash(v) { this.__rc_part("hash", v); }
+    get searchParams() { if (!this.__rc_sp) { this.__rc_sp = new URLSearchParams(this.__rc_p[7]); this.__rc_sp.__rc_u = this; } return this.__rc_sp; }
+    toString() { return this.__rc_p[0]; } toJSON() { return this.__rc_p[0]; }
     static canParse(u, b) { return !!H.urlParse(String(u), b === undefined ? null : String(b)); }
     static parse(u, b) { try { return new URL(u, b); } catch (e) { return null; } }
     static createObjectURL(b) { const u = "blob:" + (location.origin === "null" ? "null" : location.origin) + "/" + crypto.randomUUID(); BLOB_URLS.set(u, b);
@@ -4314,6 +4325,10 @@
     get port() { return this.__rc_u.port; }, get pathname() { return this.__rc_u.pathname; }, get search() { return this.__rc_u.search; },
     get hash() { return this.__rc_u.hash; }, set hash(v) { const u = this.__rc_u; u.hash = v; H.navigate(u.href, false); },
     set search(v) { const u = this.__rc_u; u.search = v; H.navigate(u.href, false); },
+    set protocol(v) { const u = this.__rc_u; u.protocol = v; H.navigate(u.href, false); },
+    set host(v) { const u = this.__rc_u; u.host = v; H.navigate(u.href, false); },
+    set hostname(v) { const u = this.__rc_u; u.hostname = v; H.navigate(u.href, false); },
+    set port(v) { const u = this.__rc_u; u.port = v; H.navigate(u.href, false); },
     set pathname(v) { const u = this.__rc_u; u.pathname = v; H.navigate(u.href, false); },
     get origin() { return this.__rc_u.origin; },
     get ancestorOrigins() { return []; },

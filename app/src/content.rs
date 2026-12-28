@@ -4494,6 +4494,22 @@ fn body_bytes(b: Option<rquickjs::TypedArray<'_, u8>>) -> Option<Vec<u8>> {
     b.map(|b| unsafe { b.as_bytes() }.unwrap_or_default().to_vec())
 }
 
+/// A URL as js/prelude.js keeps it.
+fn url_parts(u: Url) -> Vec<String> {
+    vec![
+        u.to_string(),
+        format!("{}:", u.scheme()),
+        u.username().to_owned(),
+        u.password().unwrap_or("").to_owned(),
+        u.host_str().unwrap_or("").to_owned(),
+        u.port().map(|p| p.to_string()).unwrap_or_default(),
+        u.path().to_owned(),
+        u.query().filter(|q| !q.is_empty()).map(|q| format!("?{q}")).unwrap_or_default(),
+        u.fragment().filter(|f| !f.is_empty()).map(|f| format!("#{f}")).unwrap_or_default(),
+        u.origin().ascii_serialization(),
+    ]
+}
+
 fn script_request(d: &Doc, url: Url, method: String, headers: Vec<Vec<String>>, body: Option<Vec<u8>>, mode: &str, credentials: &str) -> raccoon_net::Request {
     raccoon_net::Request {
         url,
@@ -5780,22 +5796,24 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             Some(b) => Url::parse(&b).ok().and_then(|b| b.join(&url).ok()),
             None => Url::parse(&url).ok(),
         };
-        NullOr(parsed.map(|u| {
-            let port = u.port().map(|p| p.to_string()).unwrap_or_default();
-            let origin = u.origin().ascii_serialization();
-            vec![
-                u.to_string(),
-                format!("{}:", u.scheme()),
-                u.username().to_owned(),
-                u.password().unwrap_or("").to_owned(),
-                u.host_str().unwrap_or("").to_owned(),
-                port,
-                u.path().to_owned(),
-                u.query().filter(|q| !q.is_empty()).map(|q| format!("?{q}")).unwrap_or_default(),
-                u.fragment().filter(|f| !f.is_empty()).map(|f| format!("#{f}")).unwrap_or_default(),
-                if origin == "null" { "null".into() } else { origin },
-            ]
-        }))
+        NullOr(parsed.map(url_parts))
+    });
+    def!("urlSet", |_d, href: String, part: String, value: String| -> Vec<String> {
+        use url::quirks as q;
+        let Ok(mut u) = Url::parse(&href) else { return Vec::new() };
+        // What cannot be set stays as it is.
+        let _ = match part.as_str() {
+            "protocol" => q::set_protocol(&mut u, &value),
+            "username" => q::set_username(&mut u, &value),
+            "password" => q::set_password(&mut u, &value),
+            "host" => q::set_host(&mut u, &value),
+            "hostname" => q::set_hostname(&mut u, &value),
+            "port" => q::set_port(&mut u, &value),
+            "pathname" => Ok(q::set_pathname(&mut u, &value)),
+            "search" => Ok(q::set_search(&mut u, &value)),
+            _ => Ok(q::set_hash(&mut u, &value)),
+        };
+        url_parts(u)
     });
 
     // --- timers & frames -------------------------------------------------

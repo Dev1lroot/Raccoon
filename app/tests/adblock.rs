@@ -26,7 +26,7 @@ const PAGE: &str = r##"<!DOCTYPE html><title>start</title><style>body{margin:0}b
 <script>
 const out = [], ok = (n, c) => { if (!c) out.push(n); }, wait = ms => new Promise(r => setTimeout(r, ms));
 let coverLoaded = 0; document.getElementById("cover").addEventListener("load", () => coverLoaded++);
-ok("constant", window.adsAllowed === false); ok("script text", window.ranText === "changed");
+ok("constant", window.adsAllowed === false); ok("script text", window.ranText === "chanmeged");
 try { window.adTrap.x; ok("trap", false); } catch (e) { ok("trap error " + e, e instanceof ReferenceError); }
 (async () => {
   let fired = 0; setTimeout(function () { fired = "checkForAds"; }, 5); await wait(60); ok("timer", fired === 0);
@@ -131,7 +131,7 @@ fn page_cover_and_picker() {
     let port = l.local_addr().unwrap().port();
     let log = Log::default();
     serve(l, log.clone());
-    let own = ["127.0.0.1##.zz-bait", "/listed.", "127.0.0.1##+js(set, adsAllowed, false)", "127.0.0.1##+js(aopr, adTrap)", "127.0.0.1##+js(nostif, checkForAds)", "127.0.0.1##+js(trusted-rpnt, script, keep-me, changed)", "127.0.0.1##+js(no-xhr-if, quiet-xhr)", "127.0.0.1##+js(json-prune, ads)"];
+    let own = ["127.0.0.1##.zz-bait", "/listed.", "127.0.0.1##+js(set, adsAllowed, false)", "127.0.0.1##+js(aopr, adTrap)", "127.0.0.1##+js(nostif, checkForAds)", "127.0.0.1##+js(trusted-rpnt, script, /keep-(me)/, chan$1ged, excludes, adTrap, sedCount, 1)", "127.0.0.1##+js(no-xhr-if, quiet-xhr)", "127.0.0.1##+js(json-prune, ads)"];
     adblock::set_user_rules(own.iter().map(|s| s.to_string()).collect());
 
     let (tx, rx) = channel();

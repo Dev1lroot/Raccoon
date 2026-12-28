@@ -300,7 +300,11 @@
     "trusted-rpfr": (p, by, spec) => { const r = pattern(p); editFetch(wanted(spec), t => p === "*" ? by : typeof r === "string" ? t.split(r).join(by) : t.replace(r, by || "")); },
     "trusted-replace-xhr-response": (p, by, spec) => { const r = pattern(p); xhr({ m: wanted(spec), edit: t => p === "*" ? by : typeof r === "string" ? t.split(r).join(by) : t.replace(r, by || "") }); },
     rmnt: (name, needle) => { const m = matcher(needle); nodeText(name, t => m(t) ? "" : t); },
-    "trusted-rpnt": (name, p, by, ...a) => { const r = pattern(p), m = matcher(named(a, "condition") || named(a, "sedCount") && ""); nodeText(name, t => m(t) ? t.replace(r, () => by) : t); },
+    "trusted-rpnt": (name, p, by, ...a) => {
+      const r = pattern(p), m = matcher(named(a, "condition")), not = named(a, "excludes"), out = not ? matcher(not) : () => false;
+      let left = +named(a, "sedCount") || Infinity;
+      nodeText(name, t => { if (left <= 0 || !m(t) || out(t)) return t; const x = t.replace(r, by || ""); if (x !== t) left--; return x; });
+    },
     noeval: () => { G.eval = mark({ eval() {} }.eval); },
     "noeval-if": needle => { const m = matcher(needle); replace(G, "eval", (f, self, a) => m(S(a[0])) ? undefined : call(f, self, a)); },
     ra: attrs((e, n) => e.removeAttribute(n)), rc: attrs((e, n) => e.classList.remove(n)),

@@ -109,6 +109,7 @@ picks the change up when it is reloaded.
 | Ctrl+J, Ctrl+H | Downloads (`about:downloads`), history |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, open the closed one again (after a start: those of the last session) |
 | Ctrl+Tab, Ctrl+1 … Ctrl+9 | Change tabs |
+| Ctrl+Shift+X | AdBlock: pick something to remove from the page |
 
 Files a server sends as attachments, or of a kind Raccoon cannot show, go to
 your downloads folder, as do links with `download` and "Save link" / "Save
@@ -166,6 +167,47 @@ Typing into page text fields works with or without JavaScript; forms are
 checked (`required`, `type=email`, `pattern` …) and submitted as real `POST`s,
 with files as `multipart/form-data`, and logins are saved (and filled in again) only for
 the same origin. `about:history` lists and searches the history.
+
+## AdBlock
+
+A plugin that comes with Raccoon. It is on from the start and needs no
+profile; Settings → Plugins turns it off.
+
+* **Lists.** EasyList, EasyPrivacy, uBlock Origin's lists and URLhaus (servers
+  that spread malware) are compiled into an SQLite database
+  (`<config>/adblock/filters.db`, about 12 MB) and read from there as needed,
+  which costs a page about 8 MB of memory. Raccoon fetches new lists, and one
+  of phishing sites, from easylist.to, ublockorigin.github.io and
+  malware-filter.gitlab.io when they are older than four days, or with "Update
+  lists". Those servers see your address, but not what you visit.
+* **Not noticed by pages.** A blocked request gets an empty but successful
+  answer, or a harmless stand-in for the script the page expects. Hidden
+  elements keep their computed style and a size; nothing is added to the
+  document. Injected functions look like the browser's own. A site can still
+  find out, for example by asking its server whether an advertisement was shown.
+* **Script injections.** The most used scriptlets of uBlock Origin (`set`,
+  `aopr`, `acs`, `nostif`, `json-prune`, `no-fetch-if`, `trusted-rpnt` …; see
+  `app/src/js/scriptlets.js`). Rules with others are ignored.
+* **Guesses.** Pictures, videos and frames from other sites that no list knows
+  are judged by size, names, link and labels. What looks like an advertisement
+  is not loaded, or paused, under a cover "Blocked by AdBlock (Show)"; a click
+  shows it.
+* **Element picker.** Ctrl+Shift+X, the shield, or "Remove this from the page…"
+  in the context menu. After a click it removes the element, then looks again
+  for a few seconds for what is left there: empty frames around it, other
+  layers, the veil behind a dialog, copies that a script puts back. "Still
+  there", "More" and "Less" correct it by hand.
+* **Dangerous sites** are not opened; a warning offers a way past it.
+
+The shield pauses AdBlock on a site and brings back what you removed there.
+Your own rules name sites, so they are kept encrypted in the profile
+(`adblock.enc`); without one they last until Raccoon is closed.
+
+`scripts/update-filters.sh` renews the lists in `assets/adblock`. Their
+licenses: EasyList and EasyPrivacy GPL-3.0-or-later or CC BY-SA 3.0 (© The
+EasyList authors), uBlock Origin's uAssets GPL-3.0, urlhaus-filter CC0 / MIT
+with data from abuse.ch. `RACCOON_ADBLOCK_LOG=1` prints what is blocked, and
+why.
 
 ## Plugins
 

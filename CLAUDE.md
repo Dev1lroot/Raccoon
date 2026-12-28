@@ -44,6 +44,10 @@
 - GUI tests run on the Xvfb display `:99`; always unset `WAYLAND_DISPLAY` so no
   window opens on the user's desktop:
   `env -u WAYLAND_DISPLAY DISPLAY=:99 RACCOON_RENDERER=gl LIBGL_ALWAYS_SOFTWARE=1 RACCOON_AUDIO_DEVICE=null ./target/release/raccoon ...`
+- AdBlock: `RACCOON_ADBLOCK_LOG=1` prints each blocked request with its rule.
+  The lists exempt `127.0.0.1` and `localhost` from generic hiding, so test
+  pages there need rules of their own. If a site breaks, compare with
+  `adblock = false` in the `settings.conf` of another `RACCOON_CONFIG_DIR`.
 - Android: the AVD `Medium_Phone_API_36` can be started with
   `-no-window -read-only` so its saved state is not changed.
   If adb says "unauthorized", make a fresh AVD under `target/alt-NAME` with

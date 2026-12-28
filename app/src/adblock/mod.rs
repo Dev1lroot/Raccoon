@@ -386,7 +386,7 @@ pub fn judge(url: &Url, page: Option<&Url>, k: u16) -> Judgement {
     Judgement::Blocked { by, redirect }
 }
 
-fn log(url: &Url, by: &str) {
+pub fn log(url: &Url, by: &str) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("RACCOON_ADBLOCK_LOG").is_some()) {
         eprintln!("raccoon[adblock]: {by}  {}", url.as_str().chars().take(160).collect::<String>());

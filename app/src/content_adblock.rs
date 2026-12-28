@@ -359,6 +359,7 @@ impl Doc {
             if !guess::looks_like_ad(&s) {
                 continue;
             }
+            adblock::log(&u, &format!("cover, {} points", guess::score(&s)));
             self.page.cover(n, true, &mut self.fonts);
             if image && s.size.0 >= 2.0 && s.size.1 >= 2.0 && self.page.image_state(n) == raccoon_engine::page::ImageState::None {
                 // Not even fetched; the page is told that it was.
@@ -387,6 +388,9 @@ impl Doc {
         }
         let s = self.signs(n, url, true);
         let ad = guess::looks_like_ad(&s);
+        if ad {
+            adblock::log(url, &format!("cover, {} points", guess::score(&s)));
+        }
         self.page.cover(n, ad, &mut self.fonts);
         ad
     }

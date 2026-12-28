@@ -100,8 +100,16 @@ fn memory_limit_stops_scripts() {
     let page = "<script>var a=[];while(true){a.push(new Array(100000).fill(1.5))}</script><p>ok</p>";
     let s = Settings { js_memory_mb: 32, ..Settings::default() };
     let h = Harness::new(page, s, false);
-    let ups = h.pump(Duration::from_secs(5));
-    let stopped = ups.iter().any(|u| matches!(u, Update::Stats(st) if matches!(st.state, JsState::Stopped(_))));
+    let is_stop = |u: &Update| matches!(u, Update::Stats(st) if matches!(st.state, JsState::Stopped(_)));
+    let mut ups = Vec::new();
+    // How long it takes depends on the machine; that it happens does not.
+    for _ in 0..80 {
+        ups.extend(h.pump(Duration::from_millis(250)));
+        if ups.iter().any(is_stop) && ups.iter().any(|u| matches!(u, Update::Frame { .. })) {
+            break;
+        }
+    }
+    let stopped = ups.iter().any(is_stop);
     assert!(stopped, "page was not stopped at its memory limit");
     let frame = ups.iter().any(|u| matches!(u, Update::Frame { .. }));
     assert!(frame, "page did not render after its scripts were stopped");

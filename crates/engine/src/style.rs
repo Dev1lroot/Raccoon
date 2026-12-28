@@ -527,6 +527,8 @@ pub struct ComputedStyle {
     pub column_gap: Len,
     pub border_spacing: f32,
     pub border_collapse: bool,
+    /// `table-layout: fixed`.
+    pub table_fixed: bool,
     pub content: Option<Vec<ContentItem>>,
     pub cursor_pointer: bool,
     pub custom: CustomProps,
@@ -699,6 +701,7 @@ impl Default for ComputedStyle {
             column_gap: Len::ZERO,
             border_spacing: 0.0,
             border_collapse: false,
+            table_fixed: false,
             content: None,
             cursor_pointer: false,
             custom: Arc::new(HashMap::new()),
@@ -3466,6 +3469,7 @@ impl<'a> Applier<'a> {
                 }
             }
             "border-collapse" => s.border_collapse = id == "collapse",
+            "table-layout" => s.table_fixed = id == "fixed",
             "content" => {
                 if matches!(id, "none" | "normal") {
                     s.content = None;
@@ -3793,6 +3797,7 @@ pub(crate) fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &s
         "text-overflow" => s.text_overflow_ellipsis = src.text_overflow_ellipsis,
         "border-spacing" => s.border_spacing = src.border_spacing,
         "border-collapse" => s.border_collapse = src.border_collapse,
+        "table-layout" => s.table_fixed = src.table_fixed,
         "list-style-position" => s.list_style_inside = src.list_style_inside,
         "list-style-image" => s.list_style_image = src.list_style_image.clone(),
         "cursor" => s.cursor_pointer = src.cursor_pointer,

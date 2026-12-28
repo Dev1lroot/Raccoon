@@ -7,7 +7,9 @@ h4, h5, h6, hgroup, nav, section, dir, dd, dl, dt, menu, ol, ul, fieldset, detai
 optgroup, address, noscript { display: block; }
 
 head, link, meta, script, style, title, base, template, datalist, param, noembed, noframes,
-area, [hidden], dialog:not([open]), input[type=hidden], rp, source, track, colgroup, col { display: none; }
+area, [hidden], dialog:not([open]), input[type=hidden], rp, source, track { display: none; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
 
 slot { display: contents; }
 

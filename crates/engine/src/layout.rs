@@ -323,6 +323,8 @@ pub struct LayoutBox {
     pub ifc: Option<Box<Ifc>>,
     pub lines: Vec<LineBox>,
     pub marker: Option<Marker>,
+    /// Tables: the widths `<col>` elements give the columns.
+    pub cols: Vec<Option<Len>>,
     /// True for atomic inline-level boxes.
     pub inline_level: bool,
     // Geometry.
@@ -393,6 +395,7 @@ impl LayoutBox {
             scroll_applied: (0.0, 0.0),
             sticky_applied: 0.0,
             vsticky: None,
+            cols: Vec::new(),
             fixed: false,
             in_block_flow: false,
             collapse_top: false,
@@ -2004,8 +2007,30 @@ impl LayoutBox {
         let mut cmax = vec![0.0f32; ncols];
         let mut cfixed: Vec<Option<f32>> = vec![None; ncols];
         let mut multi: Vec<(usize, usize, f32, f32)> = Vec::new();
-        for &(ri, ci, _r, c, cs, _) in &cells {
+        for (k, w) in self.cols.iter().take(ncols).enumerate() {
+            if let Some(w) = w {
+                let f = w.resolve(tw).max(0.0);
+                cfixed[k] = Some(f);
+                cmax[k] = f;
+            }
+        }
+        let from_cols: Vec<bool> = cfixed.iter().map(Option::is_some).collect();
+        // `table-layout: fixed`: the first row alone sets the columns, whatever
+        // is in the cells.
+        let by_first_row = s.table_fixed && (s.width.is_some() || s.width_kw != 0);
+        for &(ri, ci, r, c, cs, _) in &cells {
             let cell = &mut children[ri].children[ci];
+            if by_first_row {
+                if let Some(w) = cell.style.width.filter(|_| r == 0) {
+                    cell.compute_edges(tw);
+                    let f = if w.has_pct() { w.resolve(tw) } else { cell.content_size(w, tw, true) + cell.padding.h() + cell.border.h() };
+                    let end = (c + cs as usize).min(ncols);
+                    for k in (c..end).filter(|&k| !from_cols[k]) {
+                        cfixed[k] = Some(((f - spacing * (cs - 1) as f32) / cs as f32).max(0.0));
+                    }
+                }
+                continue;
+            }
             let (mn, mx) = cell.intrinsic(ctx);
             let fixed = cell.style.width.filter(|w| !w.has_pct()).map(|w| {
                 cell.compute_edges(tw);
@@ -2014,6 +2039,8 @@ impl LayoutBox {
             let pct = cell.style.width.filter(|w| w.has_pct()).map(|w| w.resolve(tw));
             let (mn, mx) = match fixed.or(pct) {
                 Some(f) => (mn.max(f.min(mn.max(f))), f.max(mn)),
+                // A column's own width goes before what its cells would like.
+                None if cs == 1 && from_cols.get(c) == Some(&true) => (mn, mn),
                 None => (mn, mx),
             };
             if cs == 1 && c < ncols {
@@ -2054,7 +2081,18 @@ impl LayoutBox {
         let sum_max: f32 = cmax.iter().sum();
         let avail = (tw - spacing_total).max(0.0);
         let mut widths = vec![0.0f32; ncols];
-        if sum_max <= avail {
+        if by_first_row {
+            let set: f32 = cfixed.iter().flatten().sum();
+            let open = cfixed.iter().filter(|f| f.is_none()).count();
+            let rest = (avail - set).max(0.0);
+            for k in 0..ncols {
+                widths[k] = match cfixed[k] {
+                    None => rest / open as f32,
+                    Some(f) if open == 0 && set > 0.0 => f + rest * f / set,
+                    Some(f) => f,
+                };
+            }
+        } else if sum_max <= avail {
             let auto_width = s.width.is_none();
             let extra = if auto_width { 0.0 } else { avail - sum_max };
             // Distribute extra to non-fixed columns first.

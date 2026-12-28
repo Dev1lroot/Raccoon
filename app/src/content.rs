@@ -2579,12 +2579,12 @@ impl Content {
                 });
                 // Debugging aid: RACCOON_DEBUG_EVAL=<js> runs in the page
                 // RACCOON_DEBUG_EVAL_MS (default 3000) after load and logs
-                // the result (with RACCOON_JS_LOG).
+                // the result (with RACCOON_JS_LOG). An expression; the page's
+                // policy may forbid eval().
                 if let Ok(code) = std::env::var("RACCOON_DEBUG_EVAL") {
                     let ms: u32 = std::env::var("RACCOON_DEBUG_EVAL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
                     self.call_js(move |ctx| {
-                        ctx.globals().set("__rcDebugCode", code)?;
-                        eval_classic(&ctx, format!("setTimeout(function(){{var c=globalThis.__rcDebugCode;try{{console.log('DEBUG: '+String((0,eval)(c)))}}catch(e){{console.log('DEBUG error: '+e+'\\n'+e.stack)}}}},{ms})"), "debug")?;
+                        eval_classic(&ctx, format!("setTimeout(function(){{try{{console.log('DEBUG: '+String((\n{code}\n)))}}catch(e){{console.log('DEBUG error: '+e+'\\n'+e.stack)}}}},{ms})"), "debug")?;
                         Ok(())
                     });
                 }

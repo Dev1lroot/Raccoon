@@ -682,11 +682,19 @@ impl<'a> Builder<'a> {
         b.children = out;
     }
 
+    /// A `<col>`, or a `<colgroup>` without any; `width` is its group's.
+    fn column(&self, node: NodeId, width: Option<Len>, cols: &mut Vec<Option<Len>>) {
+        let span = self.doc.element(node).and_then(|e| e.attr("span")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
+        let width = self.styles.get(node).and_then(|s| s.width).or(width);
+        cols.extend(std::iter::repeat_n(width, span));
+    }
+
     fn build_table(&mut self, b: &mut LayoutBox, node: NodeId) {
         let mut header = Vec::new();
         let mut body = Vec::new();
         let mut footer = Vec::new();
         let mut captions = Vec::new();
+        let mut cols = Vec::new();
         let mut stray: Vec<NodeId> = Vec::new();
         let table_style = b.style.clone();
         let children = self.doc.flat_children(node);
@@ -757,11 +765,22 @@ impl<'a> Builder<'a> {
                     }
                     body.last_mut().unwrap().children.push(cell);
                 }
-                Display::TableColumn | Display::TableColumnGroup => {}
+                Display::TableColumn => self.column(c, None, &mut cols),
+                Display::TableColumnGroup => {
+                    let own: Vec<NodeId> = self.doc.node(c).children.iter().copied().filter(|&n| self.styles.get(n).is_some_and(|s| s.display == Display::TableColumn)).collect();
+                    let width = style.width;
+                    if own.is_empty() {
+                        self.column(c, width, &mut cols);
+                    }
+                    for n in own {
+                        self.column(n, width, &mut cols);
+                    }
+                }
                 _ => stray.push(c),
             }
         }
         flush_stray(self, &mut stray, &mut body);
+        b.cols = cols;
         b.children = captions;
         b.children.extend(header);
         b.children.extend(body);

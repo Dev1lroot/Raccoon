@@ -24,6 +24,7 @@ pub mod audio;
 mod crypto;
 mod wasm;
 mod zip;
+pub mod pdf;
 pub mod pug;
 pub mod devtools;
 

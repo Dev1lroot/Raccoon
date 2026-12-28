@@ -4573,7 +4573,7 @@ mod tests {
             sheets.push((Origin::Author, css::parse_stylesheet(&doc.text_content(s))));
         }
         let refs: Vec<(Origin, &Stylesheet)> = sheets.iter().map(|(o, s)| (*o, s)).collect();
-        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
+        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false, print: false };
         let cascade = Cascade::new(&refs, &env);
         let state = ElementState::default();
         let shadow = HashMap::new();

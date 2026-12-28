@@ -189,6 +189,17 @@ impl Content {
         self.send(Update::Report(self.place.report.clone()));
     }
 
+    pub(super) fn print(&mut self) {
+        if let Some(doc) = &self.doc {
+            let u = doc.borrow_mut().on_paper();
+            self.need_frame = true;
+            self.last_layout = None;
+            if let Some(u) = u {
+                self.send(u);
+            }
+        }
+    }
+
     /// Search the page: `step` 0 looks for the text from where the user is,
     /// 1 and -1 go on to the next and the previous place.
     pub(super) fn find(&mut self, query: Option<String>, step: i32) {
@@ -229,6 +240,23 @@ impl Content {
     }
 }
 
+impl Doc {
+    /// Lay the page out for paper, and forget it again.
+    pub(super) fn on_paper(&mut self) -> Option<Update> {
+        let (w, h) = crate::pdf::area();
+        self.page.set_find(None);
+        self.page.print = true;
+        self.page.dom_changed();
+        self.page.layout(&mut self.fonts, w, h);
+        let list = self.page.display_list(&self.fonts).cloned();
+        let (height, title) = (self.page.content_height, self.page.title().unwrap_or_default());
+        self.page.print = false;
+        self.page.dom_changed();
+        let list = Arc::new(self.compose(list?));
+        Some(Update::Print { list, height, title })
+    }
+}
+
 /// The search in the page.
 pub(super) struct FindState {
     query: String,
@@ -250,6 +278,12 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>, doc: &Rc<RefCell<Doc
     }
     {
         // alert, confirm, prompt: the script waits. None: cancelled.
+        let dd = doc.clone();
+        h.set("print", Function::new(ctx.clone(), move || {
+            let mut d = dd.borrow_mut();
+            let u = d.on_paper();
+            d.out.extend(u);
+        })?)?;
         let dd = doc.clone();
         h.set("dialog", Function::new(ctx.clone(), move |kind: i32, text: String, value: String| -> NullOr<String> {
             let (report, stop, refused) = {

@@ -216,6 +216,8 @@ pub enum Cmd {
     ExitFullscreen,
     /// Load the next page and its parts without the cache.
     Bypass,
+    /// Lay the page out for paper; the answer is `Update::Print`.
+    Print,
     /// Same-document navigation to a fragment.
     Fragment(Url),
     /// History traversal to an entry created by pushState.
@@ -315,6 +317,8 @@ pub struct ContextInfo {
 }
 
 pub enum Update {
+    /// The page laid out for paper (see pdf.rs), its height and title.
+    Print { list: Arc<DisplayList>, height: f32, title: String },
     /// Show the browser's context menu at viewport point (x, y).
     ContextMenu { x: f32, y: f32, info: ContextInfo },
     /// Put text on the clipboard (Ctrl+C / Ctrl+X in the page).
@@ -1563,6 +1567,11 @@ impl Content {
                 self.need_frame = true;
             }
             Cmd::Bypass => self.bypass = true,
+            Cmd::Print => {
+                self.call_js(|ctx| hook(ctx, "hookPrint")?.call::<_, ()>((true,)));
+                self.print();
+                self.call_js(|ctx| hook(ctx, "hookPrint")?.call::<_, ()>((false,)));
+            }
             Cmd::Navigate { nav, url, referrer, post } => {
                 // The same page again: ask whether it is still good.
                 let plain = |u: &Url| u.as_str().split('#').next().unwrap_or("").to_owned();
@@ -5808,7 +5817,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         let cv = raccoon_engine::css::parse_component_values(&q);
         let list = raccoon_engine::css::parse_media_query_list(&cv);
         let dark = raccoon_engine::css::prefers_dark_for(&d.page.url);
-        list.matches(&raccoon_engine::css::MediaEnv { width: d.viewport.0, height: d.viewport.1, touch: cfg!(target_os = "android"), dark })
+        list.matches(&raccoon_engine::css::MediaEnv { width: d.viewport.0, height: d.viewport.1, touch: cfg!(target_os = "android"), dark, print: false })
     });
     def!("urlParse", |d, url: String, base: Option<String>| -> NullOr<Vec<String>> {
         let _ = &d;

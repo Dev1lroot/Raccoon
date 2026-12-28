@@ -1506,6 +1506,8 @@ pub struct MediaQuery {
     pub negated: bool,
     /// `None` = all / screen.
     pub matches_type: bool,
+    /// The same on paper: `None` = all / print.
+    pub matches_print: bool,
     /// The condition after the media type (None: no condition).
     pub cond: Option<MediaCond>,
 }
@@ -1536,6 +1538,8 @@ pub struct MediaEnv {
     pub height: f32,
     pub touch: bool,
     pub dark: bool,
+    /// On paper rather than on a screen.
+    pub print: bool,
 }
 
 fn media_len(c: &Cv) -> Option<f32> {
@@ -1715,7 +1719,7 @@ pub fn parse_media_query_list(cvs: &[Cv]) -> MediaQueryList {
         if toks.is_empty() {
             continue;
         }
-        let mut q = MediaQuery { negated: false, matches_type: true, cond: None };
+        let mut q = MediaQuery { negated: false, matches_type: true, matches_print: true, cond: None };
         // [not|only]? type [and condition]?  |  condition
         let mut i = 0;
         let lead = toks[0].ident().map(|s| s.to_ascii_lowercase());
@@ -1731,6 +1735,7 @@ pub fn parse_media_query_list(cvs: &[Cv]) -> MediaQueryList {
             }
             let ty = toks[i].ident().unwrap_or("").to_ascii_lowercase();
             q.matches_type = matches!(ty.as_str(), "all" | "screen");
+            q.matches_print = matches!(ty.as_str(), "all" | "print");
             i += 1;
             if toks.get(i).and_then(|c| c.ident()).map_or(false, |k| k.eq_ignore_ascii_case("and")) {
                 i += 1;
@@ -1743,6 +1748,7 @@ pub fn parse_media_query_list(cvs: &[Cv]) -> MediaQueryList {
                 None => {
                     q.negated = false;
                     q.matches_type = false;
+                    q.matches_print = false;
                 }
             }
         }
@@ -1779,7 +1785,7 @@ impl MediaQueryList {
             return true;
         }
         self.0.iter().any(|q| {
-            let m = q.matches_type && q.cond.as_ref().map_or(true, |c| c.eval(env));
+            let m = if env.print { q.matches_print } else { q.matches_type } && q.cond.as_ref().map_or(true, |c| c.eval(env));
             m != q.negated
         })
     }
@@ -1800,7 +1806,7 @@ mod tests {
 
     #[test]
     fn media_without_space() {
-        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
+        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false, print: false };
         let s = parse_stylesheet("@media(min-width:640px){.a .b{float:right;width:22em}}.c{x:y}");
         assert_eq!(s.rules.len(), 2, "{:?}", s.rules);
         assert!(s.rules[0].media.iter().all(|m| m.matches(&env)));
@@ -1810,7 +1816,7 @@ mod tests {
 
     #[test]
     fn media_conditions() {
-        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false };
+        let env = MediaEnv { width: 1000.0, height: 800.0, touch: false, dark: false, print: false };
         let q = |src: &str| {
             let s = parse_stylesheet(&format!("@media {src} {{ p {{ color: red }} }}"));
             s.rules.first().map_or(false, |r| r.media.iter().all(|m| m.matches(&env)))
@@ -1823,6 +1829,8 @@ mod tests {
         assert!(q("screen and (min-width: 900px)"));
         assert!(!q("print"));
         assert!(q("not print"));
+        let paper = |s: &str| parse_media_query_list(&parse_component_values(s)).matches(&MediaEnv { print: true, ..env });
+        assert!(paper("print") && paper("all") && paper("print and (min-width: 500px)") && !paper("screen") && !paper("not print"));
         assert!(!q("(max-width: 500px) and (min-width: 900px) or (color)"));
     }
 
@@ -1833,7 +1841,7 @@ mod tests {
         assert_eq!(s.rules[0].selectors.len(), 2);
         assert!(s.rules[0].declarations[0].important);
         assert_eq!(s.rules[0].declarations[1].name, "margin");
-        let env = MediaEnv { width: 500.0, height: 800.0, touch: false, dark: false };
+        let env = MediaEnv { width: 500.0, height: 800.0, touch: false, dark: false, print: false };
         assert!(s.rules[1].media[0].matches(&env));
         let env2 = MediaEnv { width: 900.0, ..env };
         assert!(!s.rules[1].media[0].matches(&env2));
@@ -1860,7 +1868,7 @@ mod tests {
     #[test]
     fn range_media() {
         let s = parse_stylesheet("@media (width >= 600px) { p { color: blue } }");
-        let env = MediaEnv { width: 700.0, height: 800.0, touch: false, dark: false };
+        let env = MediaEnv { width: 700.0, height: 800.0, touch: false, dark: false, print: false };
         assert!(s.rules[0].media[0].matches(&env));
         assert!(!s.rules[0].media[0].matches(&MediaEnv { width: 500.0, ..env }));
     }

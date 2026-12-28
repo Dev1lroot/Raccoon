@@ -236,6 +236,11 @@ fn update(id: u64, f: impl FnOnce(&mut Item)) {
     }
 }
 
+/// Put a file made here (a printed page) into the download folder.
+pub fn save_bytes(url: &Url, name: &str, data: Vec<u8>) -> Result<(), String> {
+    save(url, name, Some(data.len() as u64), std::io::Cursor::new(data)).map(drop)
+}
+
 /// Write `body` into the download folder on a thread of its own.
 pub(crate) fn save(url: &Url, name: &str, total: Option<u64>, body: impl Read + Send + 'static) -> Result<u64, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);

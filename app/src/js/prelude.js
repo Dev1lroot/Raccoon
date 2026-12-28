@@ -3520,6 +3520,7 @@
     for (const [n, C] of Object.entries(AUDIO.ALL)) { markNatives(C); markNatives(C.prototype); Object.defineProperty(G, n, { value: C, writable: true, configurable: true, enumerable: false }); }
     return AUDIO;
   }
+  H.hookPrint = before => { G.dispatchEvent(new Event(before ? "beforeprint" : "afterprint")); };
   // WebAssembly (js/wasm.js), loaded when a page asks for it.
   let WASM = null;
   function loadWasm() {
@@ -5632,7 +5633,7 @@
     DOMParser, XMLSerializer, DOMImplementation: Object,
     Animation, AnimationEffect, KeyframeEffect, matchMedia, getComputedStyle, getSelection, Selection, Range, StaticRange, AbstractRange, Worker, SharedWorker, BroadcastChannel, MessageChannel, MessagePort,
     structuredClone: v => structuredClone(v), FileReader,
-    reportError, alert(m) { H.dialog(0, arguments.length ? String(m) : "", ""); }, confirm(m) { return H.dialog(1, arguments.length ? String(m) : "", "") !== null; }, prompt(m, v) { return H.dialog(2, arguments.length ? String(m) : "", v === undefined ? "" : String(v)); }, print() {}, open() { return null; }, close() {}, stop() {}, focus() {}, blur() {},
+    reportError, alert(m) { H.dialog(0, arguments.length ? String(m) : "", ""); }, confirm(m) { return H.dialog(1, arguments.length ? String(m) : "", "") !== null; }, prompt(m, v) { return H.dialog(2, arguments.length ? String(m) : "", v === undefined ? "" : String(v)); }, print() { if (H.dialog(1, "Save this page as a PDF, for printing?", "") === null) return; H.hookPrint(true); H.print(); H.hookPrint(false); }, open() { return null; }, close() {}, stop() {}, focus() {}, blur() {},
     Notification, ClipboardItem,
     postMessage(message, target, transfer) {
       const [o, t] = postArgs(arguments.length, target, transfer);

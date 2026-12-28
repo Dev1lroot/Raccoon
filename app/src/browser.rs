@@ -1482,6 +1482,22 @@ impl Browser {
             Update::Fullscreen(_) => {}
             Update::SelectPopup { .. } | Update::Copy(_) | Update::ContextMenu { .. } => {}
             Update::DevReset | Update::DevConsole(_) | Update::DevNet(_) | Update::DevDom { .. } => {}
+            Update::Print { list, height, title } => {
+                let (images, url) = (tab.images.clone(), tab.url().cloned());
+                let Some(url) = url else { return };
+                // The download list shows how it went.
+                let make = move || {
+                    let mut fonts = raccoon_engine::FontContext::new();
+                    fonts.sync();
+                    let data = crate::pdf::write(&list, height, &title, &mut fonts, &images);
+                    if let Err(e) = raccoon_net::download::save_bytes(&url, &crate::pdf::file_name(&title), data) {
+                        eprintln!("raccoon: cannot save the PDF: {e}");
+                    }
+                };
+                if let Err(e) = std::thread::Builder::new().name("raccoon-pdf".into()).spawn(make) {
+                    eprintln!("raccoon: cannot make a PDF: {e}");
+                }
+            }
             Update::ScrollTo(y) => {
                 let max = (tab.content_height() - vh).max(0.0);
                 tab.scroll_y = y.clamp(0.0, max);
@@ -3117,6 +3133,11 @@ impl Browser {
                         self.reload()
                     }
                     "q" => event_loop.exit(),
+                    "p" if self.page_tab() => {
+                        if let Some(t) = self.tabs.get(self.active) {
+                            t.content.send(Cmd::Print);
+                        }
+                    }
                     "u" => {
                         if let Some(u) = self.tabs.get(self.active).and_then(|t| t.url()).and_then(inspect_url) {
                             self.open_tab(u, true);

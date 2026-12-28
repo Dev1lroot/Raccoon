@@ -154,6 +154,21 @@ fn debug_inputs() -> Vec<(Duration, Vec<Cmd>)> {
 /// Load a page the way a browser tab does: in a content thread with its
 /// script sandbox. Returns the last frame once the page has settled.
 pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, HashMap<String, Arc<RgbaImage>>), String> {
+    live(url, opts, false).map(|(list, height, images, _)| (list, height, images))
+}
+
+/// Save a page as a PDF.
+pub fn pdf(url: &Url, out: &std::path::Path, opts: &Options) -> Result<(), String> {
+    let (list, height, images, title) = live(url, opts, true)?;
+    let mut fonts = FontContext::new();
+    fonts.sync();
+    std::fs::write(out, crate::pdf::write(&list, height, &title, &mut fonts, &images)).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+type Shown = (Arc<DisplayList>, f32, HashMap<String, Arc<RgbaImage>>, String);
+
+/// The page on the screen, or laid out for `paper`; with its title.
+fn live(url: &Url, opts: &Options, paper: bool) -> Result<Shown, String> {
     enum Ev {
         Load(LoadEvent),
         Up(Update),
@@ -259,6 +274,19 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
             Err(_) => {}
         }
     }
+    let mut title = String::new();
+    if paper {
+        content.send(Cmd::Print);
+        frame = None;
+        let end = Instant::now() + Duration::from_secs(20);
+        while let Some(left) = end.checked_duration_since(Instant::now()).filter(|_| frame.is_none()) {
+            match rx.recv_timeout(left) {
+                Ok(Ev::Up(Update::Print { list, height, title: t })) => (frame, title) = (Some((list, height)), t),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
     drop(content);
     if std::env::var_os("RACCOON_DEBUG_IMAGES").is_some() {
         for (k, v) in &images {
@@ -266,7 +294,7 @@ pub fn load_live(url: &Url, opts: &Options) -> Result<(Arc<DisplayList>, f32, Ha
         }
     }
     let (list, height) = frame.ok_or("page did not render")?;
-    Ok((list, height, images))
+    Ok((list, height, images, title))
 }
 
 pub fn screenshot(url: &Url, out: &std::path::Path, opts: &Options) -> Result<(), String> {

@@ -1154,6 +1154,23 @@ impl FontContext {
         out
     }
 
+    /// A character for each glyph of a face that has one.
+    pub fn characters(&mut self, face: FaceId) -> HashMap<u16, char> {
+        let mut out = HashMap::new();
+        let Some(blob) = self.blob(face) else { return out };
+        let Some(f) = Face::raw(&blob, &[]) else { return out };
+        for t in f.tables().cmap.iter().flat_map(|c| c.subtables).filter(|t| t.is_unicode()) {
+            t.codepoints(|c| {
+                if let (Some(g), Some(c)) = (t.glyph_index(c), char::from_u32(c)) {
+                    // The plain space rather than a no-break one, and so on.
+                    let e = out.entry(g.0).or_insert(c);
+                    *e = (*e).min(c);
+                }
+            });
+        }
+        out
+    }
+
     fn blob(&mut self, face: FaceId) -> Option<Arc<Vec<u8>>> {
         if let Some(b) = self.blobs.get(&face) {
             return b.clone();

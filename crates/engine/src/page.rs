@@ -53,6 +53,8 @@ pub struct Page {
     pub scroll_regions: Vec<crate::scroll::ScrollRegion>,
     pub url: Url,
     pub base: Url,
+    /// Laid out for paper (`@media print`); a layout has to follow a change.
+    pub print: bool,
     pub doc: Document,
     slots: Vec<SheetSlot>,
     /// Loaded external sheets by URL (`None` = failed).
@@ -454,6 +456,7 @@ impl Page {
             svg_urls: HashMap::new(),
             captions: HashMap::new(),
             scripting: false,
+            print: false,
             geometry: None,
             scroll_offsets: HashMap::new(),
             in_fixed: HashSet::new(),
@@ -816,10 +819,11 @@ impl Page {
         }
         let vp_changed = self.viewport != vp;
         self.viewport = vp;
-        let dark = css::prefers_dark_for(&self.url);
-        let env = MediaEnv { width: vp.0, height: vp.1, touch: cfg!(target_os = "android"), dark };
+        // Paper is white.
+        let dark = !self.print && css::prefers_dark_for(&self.url);
+        let env = MediaEnv { width: vp.0, height: vp.1, touch: cfg!(target_os = "android"), dark, print: self.print };
         // The scheme is part of the key: media queries depend on it.
-        let key = (vp.0 as u32, vp.1 as u32 | if dark { 1 << 31 } else { 0 });
+        let key = (vp.0 as u32, vp.1 as u32 | if dark { 1 << 31 } else { 0 } | if self.print { 1 << 30 } else { 0 });
         let regen = match &self.cascade {
             Some((_, k, g)) => *k != key || *g != self.sheet_generation,
             None => true,

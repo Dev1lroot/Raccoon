@@ -31,6 +31,7 @@ cargo run --release -p raccoon                 # unlock/create a profile, then t
 cargo run --release -p raccoon -- --private    # no profile: nothing is written to disk
 cargo run --release -p raccoon -- --profile work https://en.wikipedia.org/wiki/Raccoon
 cargo run --release -p raccoon -- --screenshot out.png --width 1280 --height 800 about:test
+cargo run --release -p raccoon -- --pdf out.pdf about:test
 ```
 
 Environment variables:
@@ -103,6 +104,7 @@ picks the change up when it is reloaded.
 | Ctrl+F, F3, Shift+F3 | Find in the page (the page itself, not its frames) |
 | Ctrl + / - / 0, Ctrl+wheel | Zoom, kept for each site until Raccoon closes |
 | Ctrl+D, Ctrl+Shift+O | Bookmark the page (or click the ribbon in the address field), show bookmarks |
+| Ctrl+P | Save the page as a PDF, for printing |
 | Ctrl+J, Ctrl+H | Downloads (`about:downloads`), history |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, open the closed one again (after a start: those of the last session) |
 | Ctrl+Tab, Ctrl+1 … Ctrl+9 | Change tabs |
@@ -412,7 +414,7 @@ how unusual the browser is.
 WebAssembly runs in an interpreter (wasmi): safe and small, but much slower
 than a compiler, and without threads or exceptions.
 
-Not yet: service workers, HTTP/2, printing, camera and microphone capture, headsets,
+Not yet: service workers, HTTP/2, camera and microphone capture, headsets,
 full CSS Grid, parent/child margin collapsing.
 
 ## Shaders

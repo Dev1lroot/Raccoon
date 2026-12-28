@@ -92,6 +92,7 @@ struct Tab {
     reds: Vec<u8>,
     pick: Option<PickState>,
     rules: Vec<String>,
+    go: Option<Url>,
 }
 
 impl Tab {
@@ -103,6 +104,7 @@ impl Tab {
             match e {
                 Ev::Load(e) => self.content.send(Cmd::Load(e)),
                 Ev::Up(Update::Title(t)) => self.title = t,
+                Ev::Up(Update::Navigate { url, .. }) => self.go = Some(url),
                 Ev::Up(Update::Picker(p)) => self.pick = p,
                 Ev::Up(Update::PickerRules(r)) => self.rules = r,
                 Ev::Up(Update::Frame { list, .. }) => {
@@ -139,7 +141,7 @@ fn page_cover_and_picker() {
     let loader = Arc::new(Loader::new(4, Arc::new(move |e| drop(tx.send(Ev::Load(e))))));
     let content = ContentHandle::spawn(1, loader.clone(), Settings::default(), Arc::new(move |_, u| drop(t2.send(Ev::Up(u)))), true, false);
     content.send(Cmd::Viewport { w: 800.0, h: 700.0 });
-    let mut t = Tab { rx, content, title: String::new(), reds: Vec::new(), pick: None, rules: Vec::new() };
+    let mut t = Tab { rx, content, title: String::new(), reds: Vec::new(), pick: None, rules: Vec::new(), go: None };
     let url = Url::parse(&format!("http://127.0.0.1:{port}/page")).unwrap();
     let open = |t: &mut Tab, nav| {
         t.title.clear();
@@ -173,9 +175,20 @@ fn page_cover_and_picker() {
     open(&mut t, 2);
     t.until("stays away", |t| t.reds == [4]);
 
+    // A site that is not to be opened, and the way past the warning.
+    adblock::add_user_rule(&format!("||127.0.0.1:{port}^$document"));
+    t.content.send(Cmd::Navigate { nav: 3, url: url.clone(), referrer: None, post: None });
+    t.until("warning", |t| t.title == "Dangerous site");
+    t.until("warning shown", |t| t.reds.is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    t.click(376.0, 243.0);
+    t.until("way past it", |t| t.go.is_some());
+    assert_eq!(t.go.take().unwrap(), url);
+    open(&mut t, 4);
+
     adblock::pause(&url, true);
     t.title.clear();
-    t.content.send(Cmd::Navigate { nav: 3, url: url.clone(), referrer: None, post: None });
+    t.content.send(Cmd::Navigate { nav: 5, url: url.clone(), referrer: None, post: None });
     t.until("paused", |t| [1, 2, 3, 4, 5].iter().all(|r| t.reds.contains(r)));
     let _ = std::fs::remove_dir_all(&dir);
 }

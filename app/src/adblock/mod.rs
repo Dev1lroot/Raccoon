@@ -310,7 +310,7 @@ pub fn picked(url: &Url) -> usize {
     user(|u| u.lines.iter().filter(|l| l.split_once("##").is_some_and(|(d, _)| rule::within(d, site))).count()).unwrap_or(0)
 }
 
-/// Open a server of the malware list all the same, until Raccoon is closed.
+/// Open a dangerous site all the same, until Raccoon is closed.
 pub fn risk(host: &str) {
     with_user(|u| u.risked.insert(host.to_owned()));
 }
@@ -351,8 +351,12 @@ pub fn judge(url: &Url, page: Option<&Url>, k: u16) -> Judgement {
     let mut guard = store();
     let Some(s) = guard.as_mut() else { return Judgement::Pass };
     let known = s.host(host);
-    if known & store::MALWARE != 0 && !user(|u| u.risked.contains(host)).unwrap_or(false) {
+    let risked = user(|u| u.risked.contains(host)).unwrap_or(false);
+    if known & store::MALWARE != 0 && !risked {
         return Judgement::Malware;
+    }
+    if risked && k == kind::DOCUMENT {
+        return Judgement::Pass;
     }
     if page.is_some_and(paused) {
         return Judgement::Pass;
@@ -572,6 +576,8 @@ mod tests {
         assert!(judge(&u("https://ads.com/"), None, DOCUMENT) == Judgement::Pass && judge(&u("https://bad.com/"), None, DOCUMENT) != Judgement::Pass);
         risk("www.evil.example");
         assert_eq!(judge(&u("http://www.evil.example/"), None, DOCUMENT), Judgement::Pass);
+        risk("bad.com");
+        assert_eq!(judge(&u("https://bad.com/"), None, DOCUMENT), Judgement::Pass);
 
         let p = |s: &str| page_filter(&u(s), &[]).unwrap();
         let keys = || vec![".ad-box".to_owned(), ".not-d".into(), "#none".into()];

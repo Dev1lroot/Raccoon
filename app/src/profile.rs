@@ -815,10 +815,15 @@ mod tests {
             p.save_permissions("https://example.com", &["webgl"], Some(false)).unwrap();
             p.save_permissions("https://b.example", &["camera"], Some(true)).unwrap();
             p.save_permissions("https://b.example", &["camera"], None).unwrap();
+            assert!(p.adblock_rules().is_empty());
+            p.save_adblock_rules(&["secret.example###ad".to_owned()]).unwrap();
+            let raw = std::fs::read(profiles_dir().unwrap().join("work/adblock.enc")).unwrap();
+            assert!(!raw.windows(6).any(|w| w == b"secret"));
             drop(p);
 
             assert!(Profile::unlock("work", "wrong password").is_err());
             let mut p = Profile::unlock("work", "correct horse").unwrap();
+            assert_eq!(p.adblock_rules(), ["secret.example###ad"]);
             let r = p.recent(10, 0).unwrap();
             assert_eq!(r.len(), 2);
             assert_eq!(r[0].url, "https://example.com/");

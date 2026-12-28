@@ -2087,7 +2087,7 @@ impl Content {
                 r.text().replace('&', "&amp;").replace('<', "&lt;")
             ),
             Ok(r) => raccoon_net::error_page(r.url.as_str(), &format!("Raccoon can't display files of type \"{}\" yet.", r.mime())),
-            Err(e) if e.starts_with(crate::adblock::DANGER) => danger_page(&requested),
+            Err(e) if e.starts_with(crate::adblock::DANGER) => danger_page(&requested, self.place.parent.is_none()),
             Err(e) => raccoon_net::error_page(requested.as_str(), e),
         };
         self.danger = result.as_ref().is_err_and(|e| e.starts_with(crate::adblock::DANGER)).then(|| requested.clone());
@@ -3512,7 +3512,7 @@ impl Content {
                             }
                             if let Some(url) = d.page.base.join(h.trim()).ok() {
                                 let target = link_target(&d, e);
-                                if let Some(u) = self.danger.clone().filter(|_| url.as_str() == OPEN_ANYWAY) {
+                                if let Some(u) = self.danger.clone().filter(|_| url.as_str() == OPEN_ANYWAY && d.frames.place.parent.is_none()) {
                                     drop(d);
                                     crate::adblock::risk(u.host_str().unwrap_or(""));
                                     self.send(Update::Navigate { url: u, replace: true, new_tab: false, referrer: None, post: None });
@@ -4590,7 +4590,10 @@ fn body_bytes(b: Option<rquickjs::TypedArray<'_, u8>>) -> Option<Vec<u8>> {
 /// page that warns of it.
 const OPEN_ANYWAY: &str = "about:open-anyway";
 
-fn danger_page(url: &Url) -> String {
+/// `choice`: with the way past it. Not in a frame, whose page could trick
+/// the user into clicking there.
+fn danger_page(url: &Url, choice: bool) -> String {
+    let anyway = if choice { format!(" <a href=\"{OPEN_ANYWAY}\">Open it anyway</a>") } else { String::new() };
     let host = url.host_str().unwrap_or("").replace('&', "&amp;").replace('<', "&lt;");
     format!(
         "<!DOCTYPE html><html><head><title>Dangerous site</title><style>\
@@ -4598,7 +4601,7 @@ fn danger_page(url: &Url) -> String {
          h1{{font-size:28px}}p{{line-height:1.5}}code{{background:#0004;padding:2px 6px;border-radius:4px;word-break:break-all}}\
          a{{color:#fff}}.b{{display:inline-block;background:#fff;color:#8c1d18;text-decoration:none;border-radius:8px;padding:10px 18px;margin:10px 18px 0 0;font-weight:bold}}\
          </style></head><body><main><h1>This site is dangerous</h1><p><code>{host}</code> is on a list of sites that spread malware, steal passwords or cheat. AdBlock did not open it.</p>\
-         <p><a class=b href=\"about:home\">Go to the start page</a> <a href=\"{OPEN_ANYWAY}\">Open it anyway</a></p></main></body></html>"
+         <p><a class=b href=\"about:home\">Go to the start page</a>{anyway}</p></main></body></html>"
     )
 }
 

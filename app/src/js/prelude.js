@@ -716,45 +716,141 @@
   const camelToKebab = s => s.replace(/[A-Z]/g, m => "-" + m.toLowerCase());
   const kebabToCamel = s => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
+  // A property's CSS name by the name scripts use; null if there is none.
+  const PROP_NAMES = new Map();
+  let LONGHANDS = null, SHORTHANDS, ALIASES;
+  function propOf(k) {
+    if (!LONGHANDS) {
+      const [l, s, p, a] = H.cssNames().map(x => x.split(" "));
+      LONGHANDS = l; SHORTHANDS = new Set(s); ALIASES = new Set(a);
+      for (const n of [...l, ...s, ...p]) { PROP_NAMES.set(n, n); PROP_NAMES.set(kebabToCamel(n), n); if (n[0] === "-") PROP_NAMES.set(kebabToCamel(n.slice(1)), n); }
+      for (const n of a) { const w = "-webkit-" + n; for (const x of [w, kebabToCamel(w), kebabToCamel(w.slice(1))]) PROP_NAMES.set(x, n); }
+      for (const n of ["appearance", "user-select", "box-sizing"]) for (const x of ["-moz-" + n, kebabToCamel("-moz-" + n)]) PROP_NAMES.set(x, n);
+      PROP_NAMES.set("cssFloat", "float");
+    }
+    const n = PROP_NAMES.get(k);
+    return n === undefined ? null : n;
+  }
+  // As setProperty() takes them: in any case, and not as scripts write them.
+  const cssNameOf = p => { p = String(p); if (p.startsWith("--")) return p; p = p.toLowerCase(); return propOf(p); };
+  // Split at the semicolons that are not in brackets, quotes or comments.
+  function declarationsOf(text) {
+    if (!/["'(\\{\[]|\/\*/.test(text)) return text.split(";");
+    const out = []; let depth = 0, from = 0, cur = "";
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === "\\") i++;
+      else if (c === '"' || c === "'") { for (i++; i < text.length && text[i] !== c; i++) if (text[i] === "\\") i++; }
+      else if (c === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); cur += text.slice(from, i); i = e < 0 ? text.length : e + 1; from = i + 1; }
+      else if (c === "(" || c === "[" || c === "{") {
+        // An address without quotes may hold anything.
+        const u = c === "(" && /url$/i.test(text.slice(Math.max(0, i - 3), i)) && /^\s*[^"'\s]/.test(text.slice(i + 1, i + 40));
+        if (u) { for (; i < text.length && text[i] !== ")"; i++) if (text[i] === "\\") i++; } else depth++;
+      }
+      else if (c === ")" || c === "]" || c === "}") depth = Math.max(0, depth - 1);
+      else if (c === ";" && !depth) { out.push(cur + text.slice(from, i)); cur = ""; from = i + 1; }
+    }
+    out.push(cur + text.slice(from));
+    return out;
+  }
+  // Name → [value, important]
   function parseStyle(text) {
     const out = new Map();
-    for (const part of String(text || "").split(";")) {
+    for (const part of declarationsOf(String(text || ""))) {
       const i = part.indexOf(":");
       if (i < 0) continue;
-      const k = part.slice(0, i).trim().toLowerCase();
-      const v = part.slice(i + 1).trim();
-      if (k) out.set(k, v);
+      const k = cssNameOf(part.slice(0, i).trim());
+      if (!k) continue;
+      let v = part.slice(i + 1).trim();
+      const imp = /\s*!\s*important$/i.test(v);
+      if (imp) v = v.replace(/\s*!\s*important$/i, "");
+      if (v || k.startsWith("--")) { out.delete(k); out.set(k, [v, imp]); }
     }
     return out;
   }
+  const expandDecl = (p, v) => { const l = SHORTHANDS && SHORTHANDS.has(p) ? H.cssExpand(p, v) : [], o = []; for (let i = 0; i < l.length; i += 2) o.push([l[i], l[i + 1]]); return o; };
+  const FOUR = /^(margin|padding|inset|border-(width|style|color)|scroll-(margin|padding))$/;
+  const sidesOf = p => ["top", "right", "bottom", "left"].map(s => p === "inset" ? s : p.startsWith("border-") ? "border-" + s + p.slice(6) : p + "-" + s);
   class CSSStyleDeclaration {
     constructor(el) { this.__rc_el = el; }
-    __rc_map() { return parseStyle(this.__rc_el && H.styleOwned(this.__rc_el.__rc_id) ? this.__rc_el.getAttribute("style") : ""); }
-    __rc_save(m) { if (!this.__rc_el) return; const s = [...m].map(([k, v]) => k + ": " + v).join("; "); if (s) { this.__rc_el.setAttribute("style", s); H.styleOwn(this.__rc_el.__rc_id); } else this.__rc_el.removeAttribute("style"); }
-    getPropertyValue(p) { const v = this.__rc_map().get(String(p).toLowerCase()); return v === undefined ? "" : v.replace(/\s*!important$/, ""); }
-    getPropertyPriority(p) { const v = this.__rc_map().get(String(p).toLowerCase()); return v && /!important$/.test(v) ? "important" : ""; }
-    setProperty(p, v, prio) {
-      p = String(p); if (!p.startsWith("--")) p = p.toLowerCase();
-      const m = this.__rc_map();
-      if (v === null || v === undefined || v === "") m.delete(p); else m.set(p, String(v) + (prio === "important" ? " !important" : ""));
+    // What the style attribute says; read again when it is another text.
+    __rc_map() {
+      const el = this.__rc_el, t = el && H.styleOwned(el.__rc_id) ? el.getAttribute("style") || "" : "";
+      if (t !== this.__rc_text) { this.__rc_text = t; this.__rc_decl = parseStyle(t); }
+      return this.__rc_decl;
+    }
+    __rc_save(m) { const el = this.__rc_el; if (!el) return; const s = [...m].map(([k, [v, i]]) => k + ": " + v + (i ? " !important" : "") + ";").join(" "); if (s || el.hasAttribute("style")) el.setAttribute("style", s); if (s) H.styleOwn(el.__rc_id); }
+    __rc_find(p) {
+      const m = this.__rc_map(), v = m.get(p);
+      if (v || !m.size) return v;
+      // The latest shorthand that says something about it.
+      let found, longs = 0;
+      for (const [k, [sv, i]] of m) if (SHORTHANDS.has(k)) { const e = expandDecl(k, sv).find(e => e[0] === p); if (e) found = [e[1], i]; } else longs++;
+      if (found || longs < 2) return found;
+      if (FOUR.test(p)) {
+        const s = sidesOf(p).map(x => this.__rc_find(x));
+        if (s.some(x => !x || x[1] !== s[0][1])) return undefined;
+        const [a, b, c, d] = s.map(x => x[0]);
+        return [b !== d ? [a, b, c, d].join(" ") : a !== c ? [a, b, c].join(" ") : a !== b ? a + " " + b : a, s[0][1]];
+      }
+      if (p === "overflow") { const x = m.get("overflow-x"), y = m.get("overflow-y"); if (x && y) return [x[0] === y[0] ? x[0] : x[0] + " " + y[0], x[1]]; }
+    }
+    getPropertyValue(p) { p = cssNameOf(p); const v = p && this.__rc_find(p); return v ? v[0] : ""; }
+    getPropertyPriority(p) { p = cssNameOf(p); const v = p && this.__rc_find(p); return v && v[1] ? "important" : ""; }
+    setProperty(p, v, prio) { p = cssNameOf(p); if (p) this.__rc_put(p, v, prio); }
+    __rc_put(p, v, prio) {
+      v = v === null || v === undefined ? "" : String(v).trim();
+      if (!v) { this.removeProperty(p); return; }
+      const imp = prio !== undefined && prio !== null && prio !== "";
+      if (imp && String(prio).toLowerCase() !== "important") return;
+      if (!H.cssValid(p, v)) return;
+      const m = this.__rc_map(), old = m.get(p);
+      if (old && old[0] === v && old[1] === imp && [...m.keys()].pop() === p) return;
+      // A shorthand replaces its parts, and what is set last counts.
+      if (SHORTHANDS.has(p)) { m.delete(p); for (const [k] of expandDecl(p, v)) m.delete(k); }
+      else if (old && [...m.keys()].some(k => SHORTHANDS.has(k))) m.delete(p);
+      m.set(p, [v, imp]);
       this.__rc_save(m);
     }
-    removeProperty(p) { const m = this.__rc_map(); const old = m.get(p) || ""; m.delete(p); this.__rc_save(m); return old; }
-    get cssText() { return this.__rc_el ? this.__rc_el.getAttribute("style") || "" : ""; }
-    set cssText(v) { if (this.__rc_el) { if (v) { this.__rc_el.setAttribute("style", String(v)); H.styleOwn(this.__rc_el.__rc_id); } else this.__rc_el.removeAttribute("style"); } }
-    get length() { return this.__rc_map().size; }
-    item(i) { return [...this.__rc_map().keys()][i] || ""; }
+    removeProperty(p) {
+      p = cssNameOf(p); if (!p) return "";
+      const m = this.__rc_map(), old = this.__rc_find(p);
+      if (!old) return "";
+      const gone = new Set([p, ...expandDecl(p, SHORTHANDS.has(p) ? old[0] : "").map(e => e[0])]);
+      if (FOUR.test(p)) sidesOf(p).forEach(s => gone.add(s));
+      // Of a shorthand the other parts stay.
+      const next = new Map();
+      for (const [k, d] of m) {
+        if (gone.has(k)) continue;
+        const parts = SHORTHANDS.has(k) ? expandDecl(k, d[0]) : [];
+        if (parts.some(e => gone.has(e[0]))) { for (const [n, v] of parts) if (!gone.has(n)) next.set(n, [v, d[1]]); } else next.set(k, d);
+      }
+      this.__rc_text = null;
+      this.__rc_save(next);
+      return old[0];
+    }
+    get cssText() { const t = this.__rc_el ? this.__rc_el.getAttribute("style") || "" : ""; return t; }
+    set cssText(v) { if (this.__rc_el) { this.__rc_el.setAttribute("style", v === null ? "" : String(v)); H.styleOwn(this.__rc_el.__rc_id); } }
+    __rc_names() { propOf("all"); const o = []; for (const [k, [v]] of this.__rc_map()) { const e = expandDecl(k, v); if (e.length) o.push(...e.map(x => x[0])); else o.push(k); } return [...new Set(o)]; }
+    get length() { return this.__rc_names().length; }
+    item(i) { return this.__rc_names()[i] || ""; }
+    [Symbol.iterator]() { return Array.from({ length: this.length }, (_, i) => this.item(i))[Symbol.iterator](); }
   }
+  const isIndex = k => /^(0|[1-9]\d*)$/.test(k);
   const styleProxy = el => new Proxy(new CSSStyleDeclaration(el), {
     get(t, k) {
-      if (typeof k !== "string" || k in t) { const v = t[k]; return typeof v === "function" ? v.bind(t) : v; }
-      return t.getPropertyValue(k.startsWith("--") ? k : camelToKebab(k.replace(/^css(?=[A-Z])/, "")));
+      if (typeof k !== "string") return t[k];
+      const p = propOf(k);
+      if (p) { const v = t.__rc_find(p); return v ? v[0] : ""; }
+      if (isIndex(k)) return t.item(+k) || undefined;
+      const v = t[k]; return typeof v === "function" && k !== "constructor" ? v.bind(t) : v;
     },
     set(t, k, v) {
-      if (typeof k !== "string" || k in t) { t[k] = v; return true; }
-      t.setProperty(k.startsWith("--") ? k : camelToKebab(k.replace(/^css(?=[A-Z])/, "")), v);
+      const p = typeof k === "string" ? propOf(k) : null;
+      if (p) t.__rc_put(p, v); else t[k] = v;
       return true;
     },
+    has(t, k) { return k in t || typeof k === "string" && (propOf(k) !== null || isIndex(k) && +k < t.length); },
   });
   const datasetProxy = el => new Proxy({}, {
     get(_, k) { if (typeof k !== "string") return undefined; const v = el.getAttribute("data-" + camelToKebab(k)); return v === null ? undefined : v; },
@@ -4571,14 +4667,22 @@
   }
   function getComputedStyle(el, pseudo) {
     const id = idOf(el);
-    return new Proxy({}, {
-      get(_, k) {
-        if (k === "getPropertyValue") return p => H.computed(id, String(p));
-        if (k === "getPropertyPriority") return () => "";
-        if (k === "length") return 0;
-        if (typeof k !== "string") return undefined;
-        return H.computed(id, k.startsWith("--") ? k : camelToKebab(k));
+    const ask = p => { p = String(p); const n = p.startsWith("--") ? p : propOf(p.toLowerCase()); return n ? H.computed(id, n) : ""; };
+    const readOnly = () => { throw new DOMException("The style is computed and cannot be changed", "NoModificationAllowedError"); };
+    propOf("all");
+    const own = { getPropertyValue: ask, getPropertyPriority: () => "", item: i => LONGHANDS[i] || "", setProperty: readOnly, removeProperty: readOnly };
+    return new Proxy(new CSSStyleDeclaration(null), {
+      get(t, k) {
+        if (typeof k !== "string") return t[k];
+        if (Object.hasOwn(own, k)) return own[k];
+        const p = propOf(k);
+        if (p) return H.computed(id, p);
+        if (k === "length") return LONGHANDS.length;
+        if (k === "cssText") return "";
+        return isIndex(k) ? LONGHANDS[k] : t[k];
       },
+      set(t, k) { if (typeof k === "string" && propOf(k)) readOnly(); return true; },
+      has(t, k) { return k in t || typeof k === "string" && (propOf(k) !== null || isIndex(k) && +k < LONGHANDS.length); },
     });
   }
   // crypto.subtle; the work is done by js/crypto.js, loaded on first use.

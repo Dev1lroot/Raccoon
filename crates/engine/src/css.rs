@@ -834,7 +834,7 @@ fn at_rule(name: &str, prelude: &[Cv], block: Option<&[Cv]>, at: &Scope, sheet: 
     }
 }
 
-fn eval_supports(prelude: &[Cv]) -> bool {
+pub(crate) fn eval_supports(prelude: &[Cv]) -> bool {
     let toks: Vec<&Cv> = prelude.iter().filter(|c| !c.is_ws()).collect();
     supports_cond(&toks)
 }
@@ -909,15 +909,12 @@ fn supports_decl(name: &str, value: &[Cv]) -> bool {
     if NO_PROPS.contains(&name) {
         return false;
     }
-    if name.starts_with("-webkit-") || name.starts_with("-moz-") {
-        let ok = name.contains("mask") || name.contains("appearance") || name.contains("box-") || name.contains("user-select") || name.contains("line-clamp");
-        if !ok {
-            return false;
-        }
+    if !crate::cssom::is_property(name) {
+        return false;
     }
     let text: String = value.iter().map(|c| c.to_string()).collect::<String>().to_ascii_lowercase();
     const NO_VALUES: &[&str] = &[
-        "anchor(", "anchor-size(", "(from ", "subgrid", "masonry", "if(", "attr(", "round(", "mod(", "rem(",
+        "anchor(", "anchor-size(", "(from ", "masonry", "if(", "attr(", "round(", "mod(", "rem(",
         "sibling-", "progress(", "calc-size(", "contrast-color(",
     ];
     if NO_VALUES.iter().any(|v| text.contains(v)) {
@@ -926,7 +923,7 @@ fn supports_decl(name: &str, value: &[Cv]) -> bool {
     if name == "text-wrap" || name == "text-wrap-style" {
         return matches!(text.trim(), "wrap" | "nowrap" | "balance");
     }
-    true
+    crate::cssom::is_valid(name.strip_prefix("-webkit-").unwrap_or(name), &text)
 }
 
 /// Parse the body of a style rule or a `style` attribute.

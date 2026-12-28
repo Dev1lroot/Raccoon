@@ -40,6 +40,18 @@ ok("confirm", confirm("sure?") === true); ok("prompt", prompt("name", "dflt") ==
   const o = document.createElement("option"); o.text = "hi"; ok("option.text", o.textContent === "hi");
   const t = document.createElement("textarea"); ok("maxLength", t.maxLength === -1); t.maxLength = 3; t.value = "abc"; t.setSelectionRange(1, 2); t.selectionDirection = "backward"; ok("textarea", t.maxLength === 3 && t.selectionStart === 1);
   l.accessKey = "k"; ok("accessKey", l.getAttribute("accesskey") === "k"); }
+{ const d = document.createElement("div"), s = d.style, is = (n, a, b) => ok(n + " " + a, a === b);
+  ok("in style", "transform" in s && "WebkitTransform" in s && "webkitTransform" in s && "margin-top" in s && "cssText" in s && !("fooBar" in s) && !("MozTransform" in s) && !("backdropFilter" in s));
+  ok("unknown", s.fooBar === undefined && s.color === ""); s.fooBar = 1; ok("expando", s.fooBar === 1 && !d.hasAttribute("style"));
+  s.cssText = "background: url(data:image/png;base64,AA;BB) red; color: blue /* ; */; --My: 'a;b'"; s.width = "5px";
+  is("data url", s.background, "url(data:image/png;base64,AA;BB) red"); is("after a comment", s.color, "blue"); is("custom", s.getPropertyValue("--My"), "'a;b'"); is("kept", d.getAttribute("style").includes("base64,AA;BB"), true);
+  s.width = "NaNpx"; s.width = 7; s.width = "undefined"; is("bad values", s.width, "5px"); s.width = 0; is("zero", s.width, "0");
+  s.cssText = "margin: 1px 2px"; is("longhand", s.marginLeft, "2px"); s.marginTop = "9px"; is("then longhand", s.marginTop, "9px"); is("order", d.getAttribute("style"), "margin: 1px 2px; margin-top: 9px;");
+  s.margin = "3px"; is("then shorthand", d.getAttribute("style"), "margin: 3px;"); s.marginTop = ""; is("part removed", s.margin + "|" + s.marginLeft, "|3px"); s.marginTop = "4px"; is("put together", s.margin, "4px 3px 3px"); s.margin = ""; is("all removed", d.getAttribute("style"), "");
+  s.WebkitTransform = "none"; is("alias", d.getAttribute("style"), "transform: none;"); s.setProperty("color", "red", "important"); is("priority", s.getPropertyPriority("color") + s.color, "importantred"); is("length", s.length + s[1], "2color"); is("removeProperty", s.removeProperty("color"), "red");
+  s.cssText = "padding:1px 2px;border:3px solid red"; document.body.append(d); const c = getComputedStyle(d); is("computed", [c.padding, c.borderWidth, c.borderTopWidth, c.getPropertyValue("padding-left")].join(), "1px 2px,3px,3px,2px");
+  ok("computed names", "transform" in c && c.fooBar === undefined && c.length > 300 && [...c].includes("color") && c instanceof CSSStyleDeclaration); let no = 0; try { c.color = "red"; } catch (e) { no = e.name; } is("read only", no, "NoModificationAllowedError"); d.remove();
+  ok("supports", CSS.supports("display", "grid") && CSS.supports("(display: grid) and (not (foo: bar))") && !CSS.supports("foo", "bar") && !CSS.supports("width", "blue") && CSS.supports("selector(a:hover)")); }
 // Analytics scripts listen again for each load they see before the page is done.
 { const seen = []; addEventListener("load", e => seen.push("window"), true); document.addEventListener("load", e => seen.push("document"), true);
   const i = document.createElement("img"); i.dispatchEvent(new Event("load")); document.body.append(i); i.dispatchEvent(new Event("load")); i.dispatchEvent(new Event("error", { bubbles: true })); i.remove();

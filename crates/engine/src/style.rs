@@ -1752,7 +1752,7 @@ fn grid_line_default_end(start: &[Cv]) -> Vec<Cv> {
     }
 }
 
-fn contains_var(v: &[Cv]) -> bool {
+pub(crate) fn contains_var(v: &[Cv]) -> bool {
     v.iter().any(|c| match c {
         Cv::Func(n, args) => n == "var" || contains_var(args),
         Cv::Block(_, inner) => contains_var(inner),
@@ -1761,7 +1761,7 @@ fn contains_var(v: &[Cv]) -> bool {
 }
 
 /// Expand shorthands into longhand (name, value) pairs.
-fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
+pub(crate) fn expand(name: &str, v: &[Cv], out: &mut Vec<(String, Vec<Cv>)>) {
     let w = words(v);
     let four = |w: &[&Cv]| -> Option<[Cv; 4]> {
         let w: Vec<Cv> = w.iter().map(|c| (*c).clone()).collect();

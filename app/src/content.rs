@@ -4896,7 +4896,7 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
         "flex-grow" => s.flex_grow.to_string(),
         "flex-shrink" => s.flex_shrink.to_string(),
         "text-align" => kebab(&format!("{:?}", s.text_align)),
-        p if p.starts_with("border-") => {
+        p if p.starts_with("border-") && !matches!(p, "border-width" | "border-style" | "border-color") => {
             let mut parts = p.splitn(3, '-').skip(1);
             let Some(i) = parts.next().and_then(|side| ["top", "right", "bottom", "left"].iter().position(|x| *x == side)) else { return String::new() };
             match parts.next() {
@@ -4904,6 +4904,21 @@ fn computed_value(d: &mut Doc, node: NodeId, prop: &str) -> String {
                 Some("style") => kebab(&format!("{:?}", s.border_style[i])),
                 Some("color") => css_color(s.border_color[i].unwrap_or(s.color)),
                 _ => String::new(),
+            }
+        }
+        "flex-direction" => kebab(&format!("{:?}", s.flex_direction)),
+        "order" => s.order.to_string(),
+        "row-gap" => css_len(s.row_gap),
+        "column-gap" => css_len(s.column_gap),
+        // The sides, as few as say it.
+        "margin" | "padding" | "border-width" | "border-style" | "border-color" => {
+            let part = prop.strip_prefix("border-");
+            let v = ["top", "right", "bottom", "left"].map(|side| computed_value(d, node, &part.map_or(format!("{prop}-{side}"), |p| format!("border-{side}-{p}"))));
+            match &v {
+                [a, b, c, e] if b == e && a == c && a == b => a.clone(),
+                [a, b, c, e] if b == e && a == c => format!("{a} {b}"),
+                [a, b, c, e] if b == e => format!("{a} {b} {c}"),
+                _ => v.join(" "),
             }
         }
         _ => String::new(),
@@ -5819,7 +5834,18 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             eprintln!("raccoon[js tab {}]: {tag}: {msg}", d.tab);
         }
     });
-    def!("cssSupports", |_d, _cond: String| -> bool { true });
+    def!("cssSupports", |_d, cond: String| -> bool { raccoon_engine::cssom::supports(&cond) });
+    // The names there are: longhands, shorthands, those with a prefix, and
+    // those that may have one.
+    def!("cssNames", |_d| -> Vec<String> {
+        use raccoon_engine::cssom::*;
+        fn all(l: impl Iterator<Item = &'static str>) -> String {
+            l.collect::<Vec<_>>().join(" ")
+        }
+        vec![all(longhands()), all(shorthands()), all(prefixed()), all(aliases())]
+    });
+    def!("cssValid", |_d, name: String, value: String| -> bool { raccoon_engine::cssom::is_valid(&name, &value) });
+    def!("cssExpand", |_d, name: String, value: String| -> Vec<String> { raccoon_engine::cssom::expand(&name, &value).into_iter().flat_map(|(n, v)| [n, v]).collect() });
     def!("mediaMatches", |d, q: String| -> bool {
         let cv = raccoon_engine::css::parse_component_values(&q);
         let list = raccoon_engine::css::parse_media_query_list(&cv);

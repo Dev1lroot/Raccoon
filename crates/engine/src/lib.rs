@@ -14,6 +14,7 @@
 pub mod anim;
 pub mod build;
 pub mod css;
+pub mod cssom;
 pub mod dom;
 pub mod font;
 pub mod grid;

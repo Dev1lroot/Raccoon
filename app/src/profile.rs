@@ -43,6 +43,8 @@ const WRAP_AAD: &[u8] = b"raccoon-profile-v1/master-key";
 /// still making password guessing expensive.
 const KDF_MEMORY_KIB: u32 = 32 * 1024;
 const KDF_PASSES: u32 = 3;
+/// The most the HTTP cache of a profile takes on the disk.
+const CACHE_BYTES: u64 = 128 << 20;
 /// Rows scanned at most when searching history.
 const SEARCH_SCAN_LIMIT: usize = 20_000;
 
@@ -115,23 +117,29 @@ impl Keys {
     }
 
     fn seal(&self, aad: &[u8], fields: &[&str]) -> Result<Vec<u8>, String> {
-        let plain = Zeroizing::new(encode_fields(fields));
+        self.seal_bytes(aad, &Zeroizing::new(encode_fields(fields)))
+    }
+
+    fn seal_bytes(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
         let cipher = XChaCha20Poly1305::new((&self.record).into());
         let mut nonce = [0u8; 24];
         getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
-        let ct = cipher.encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain, aad }).map_err(|_| "encryption failed".to_string())?;
+        let ct = cipher.encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad }).map_err(|_| "encryption failed".to_string())?;
         let mut out = nonce.to_vec();
         out.extend_from_slice(&ct);
         Ok(out)
     }
 
     fn open(&self, aad: &[u8], data: &[u8]) -> Option<Vec<String>> {
+        decode_fields(&Zeroizing::new(self.open_bytes(aad, data)?))
+    }
+
+    fn open_bytes(&self, aad: &[u8], data: &[u8]) -> Option<Vec<u8>> {
         if data.len() < 24 + 16 {
             return None;
         }
         let cipher = XChaCha20Poly1305::new((&self.record).into());
-        let plain = Zeroizing::new(cipher.decrypt(XNonce::from_slice(&data[..24]), Payload { msg: &data[24..], aad }).ok()?);
-        decode_fields(&plain)
+        cipher.decrypt(XNonce::from_slice(&data[..24]), Payload { msg: &data[24..], aad }).ok()
     }
 }
 
@@ -415,6 +423,24 @@ impl Profile {
             "CREATE TABLE IF NOT EXISTS sites(tag BLOB PRIMARY KEY, origin BLOB NOT NULL, data BLOB NOT NULL) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS sites_origin ON sites(origin);",
         )?;
         Ok(SiteRows { db, keys: Keys { record: self.keys.record, index: self.keys.index } })
+    }
+
+    /// The folder of the HTTP cache; its files are encrypted like the rest,
+    /// and their names say nothing.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.dir.join("cache")
+    }
+
+    pub fn cache_disk(&self) -> raccoon_net::cache::Disk {
+        let keys = std::sync::Arc::new(Keys { record: self.keys.record, index: self.keys.index });
+        let (k1, k2) = (keys.clone(), keys.clone());
+        raccoon_net::cache::Disk {
+            dir: self.cache_dir(),
+            limit: CACHE_BYTES,
+            name: Box::new(move |key| hex(&keys.tag("cache", key)[..20])),
+            seal: Box::new(move |name, data| k1.seal_bytes(&aad("cache", name.as_bytes()), data).ok()),
+            open: Box::new(move |name, data| k2.open_bytes(&aad("cache", name.as_bytes()), data)),
+        }
     }
 
     // -- bookmarks ------------------------------------------------------
@@ -788,6 +814,12 @@ mod tests {
             let mut p = Profile::unlock("work", "battery staple").unwrap();
             assert_eq!(p.history_count().unwrap(), 2);
             p.clear_history().unwrap();
+            let d = p.cache_disk();
+            let (name, other) = ((d.name)("https://a.example/ 1"), (d.name)("https://a.example/ 2"));
+            let sealed = (d.seal)(&name, b"secret page").unwrap();
+            assert!(name != other && !name.contains("example") && !sealed.windows(6).any(|w| w == b"secret"));
+            assert_eq!((d.open)(&name, &sealed).as_deref(), Some(&b"secret page"[..]));
+            assert!((d.open)(&other, &sealed).is_none(), "files cannot be swapped");
             assert_eq!(p.history_count().unwrap(), 0);
             assert_eq!(list_profiles(), vec!["work".to_string()]);
         });

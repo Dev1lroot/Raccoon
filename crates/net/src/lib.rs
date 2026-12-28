@@ -11,10 +11,11 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub use isolation::{embedding, is_loopback, set_embedding, third_party, Credentials, Mode};
-use isolation::{Context, Gate};
+use isolation::{Context, Gate, Head};
 pub use url::Url;
 
 pub mod app_files;
+pub mod cache;
 pub mod csp;
 pub mod download;
 mod isolation;
@@ -459,6 +460,21 @@ pub fn request(r: &Request) -> Result<Response, String> {
     }
 }
 
+/// Where the body of an answer comes from.
+enum Answer {
+    Kept(std::sync::Arc<cache::Entry>),
+    New(ureq::Response),
+}
+
+impl Answer {
+    fn reader(self) -> Box<dyn Read + Send + Sync> {
+        match self {
+            Answer::Kept(e) => Box::new(std::io::Cursor::new(e.body.to_vec())),
+            Answer::New(r) => r.into_reader(),
+        }
+    }
+}
+
 fn http_request(r: &Request) -> Result<Response, String> {
     let dest = r.dest;
     let top_level = dest == Dest::Document;
@@ -508,7 +524,6 @@ fn http_request(r: &Request) -> Result<Response, String> {
             saw(&url, Seen::Blocked);
             return Err(format!("blocked tracker {}", url.host_str().unwrap_or("")));
         }
-        saw(&url, if url.scheme() == "http" { Seen::Plain } else { Seen::Secure });
         let origin = gate.origin().unwrap_or_else(|| page.map_or("null".into(), |p| p.origin().ascii_serialization()));
         if gate.asks() {
             isolation::preflight(agent(), &url, &method, &headers, &origin, gate.credentials())?;
@@ -564,40 +579,73 @@ fn http_request(r: &Request) -> Result<Response, String> {
                 req = req.set("Referer", &value);
             }
         }
-        let result = match &body {
-            Some(b) => req.send_bytes(b),
-            // Browsers send "Content-Length: 0" on a bodiless POST/PUT;
-            // Google's servers answer 411 Length Required without it.
-            None if method != "GET" && method != "HEAD" => req.send_bytes(&[]),
-            None => req.call(),
-        };
-        let resp = match result {
-            Ok(x) => x,
-            Err(ureq::Error::Status(_, x)) => x,
-            Err(e) => {
-                // Our own explanation of a bad certificate stands by itself.
-                let e = e.to_string();
-                return Err(e.find("The connection to ").map(|i| e[i..].to_owned()).unwrap_or(e));
+        let sent: Vec<(String, String)> = req.header_names().into_iter().map(|n| (req.header(&n).unwrap_or("").to_owned(), n)).map(|(v, n)| (n, v)).collect();
+        let said = |k: &str| sent.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map_or(String::new(), |(_, v)| v.clone());
+        let slot = cache::slot(&url, page, dest, &method, body.is_some(), &headers, gate.asks(), gate.credentials());
+        let how = slot.as_ref().map(|s| s.how);
+        let kept = slot.as_ref().and_then(|s| s.find(said));
+        let good = kept.as_ref().filter(|e| matches!(how, Some(cache::Use::Force | cache::Use::Only)) || (how == Some(cache::Use::Default) && e.fresh())).cloned();
+        if good.is_none() && how == Some(cache::Use::Only) {
+            return Err("not in the cache".into());
+        }
+        let (resp, answer) = match good {
+            Some(e) => (Head { url: url.clone(), status: e.status, headers: e.headers.clone() }, Answer::Kept(e)),
+            None => {
+                saw(&url, if url.scheme() == "http" { Seen::Plain } else { Seen::Secure });
+                for (k, v) in kept.iter().flat_map(|e| e.validators()) {
+                    req = req.set(k, &v);
+                }
+                let result = match &body {
+                    Some(b) => req.send_bytes(b),
+                    // Browsers send "Content-Length: 0" on a bodiless POST/PUT;
+                    // Google's servers answer 411 Length Required without it.
+                    None if method != "GET" && method != "HEAD" => req.send_bytes(&[]),
+                    None => req.call(),
+                };
+                let new = match result {
+                    Ok(x) => x,
+                    Err(ureq::Error::Status(_, x)) => x,
+                    Err(e) => {
+                        // Our own explanation of a bad certificate stands by itself.
+                        let e = e.to_string();
+                        return Err(e.find("The connection to ").map(|i| e[i..].to_owned()).unwrap_or(e));
+                    }
+                };
+                let head = Head::of(&new, &url);
+                // Keep cookies from every hop, including redirects.
+                if cookies_ok {
+                    // A link's answer comes from the site itself.
+                    let ctx = if top_level { Context::SameSite } else { ctx };
+                    let mut jar = isolation::jar();
+                    for h in head.all("set-cookie") {
+                        isolation::store_cookie(&mut jar, h, &url, ctx, false);
+                    }
+                }
+                if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") && head.status < 400 {
+                    cache::outdate(&url, page);
+                }
+                match (&slot, kept) {
+                    // What is here is still good.
+                    (Some(s), Some(e)) if head.status == 304 => {
+                        let e = s.put(e.renewed(&head));
+                        (Head { url: url.clone(), status: e.status, headers: e.headers.clone() }, Answer::Kept(e))
+                    }
+                    _ => (head, Answer::New(new)),
+                }
             }
         };
         shared &= cookies.is_empty() && resp.header("access-control-allow-origin").map_or(false, |v| v.trim() == "*");
-        // Keep cookies from every hop, including redirects.
-        if cookies_ok {
-            // A link's answer comes from the site itself.
-            let ctx = if top_level { Context::SameSite } else { ctx };
-            let mut jar = isolation::jar();
-            for h in resp.all("set-cookie") {
-                isolation::store_cookie(&mut jar, h, &url, ctx, false);
-            }
-        }
         if gate.asks() {
             isolation::allows_origin(&resp, &origin, gate.credentials())?;
         }
-        let status = resp.status();
+        let status = resp.status;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(next) = resp.header("location").and_then(|l| url.join(l).ok()) {
                 if !matches!(next.scheme(), "http" | "https") {
                     return Err(format!("blocked redirect to a {}: address", next.scheme()));
+                }
+                if let (Some(s), Answer::New(_)) = (&slot, &answer) {
+                    s.keep(&resp, said, &[]);
                 }
                 if (matches!(status, 301 | 302) && method == "POST") || (status == 303 && method != "GET" && method != "HEAD") {
                     method = "GET".into();
@@ -623,7 +671,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
             if let Some(name) = download::name_if_wanted(&url, &ct, resp.header("content-disposition")) {
                 // The length of a compressed body is not that of the file.
                 let total = resp.header("content-length").filter(|_| resp.header("content-encoding").is_none()).and_then(|n| n.trim().parse().ok());
-                let id = download::save(&url, &name, total, resp.into_reader())?;
+                let id = download::save(&url, &name, total, answer.reader())?;
                 return Ok(Response { url, status, content_type: ct, download: Some(id), ..Response::default() });
             }
             // Played from its address, in parts: not loaded here as a whole.
@@ -632,8 +680,17 @@ fn http_request(r: &Request) -> Result<Response, String> {
             }
         }
         let headers = if gate.opaque() { Vec::new() } else { isolation::visible_headers(&resp, gate.crossed, gate.credentials()) };
-        let mut data = Vec::new();
-        resp.into_reader().take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        let data = match answer {
+            Answer::Kept(e) => e.body.to_vec(),
+            Answer::New(new) => {
+                let mut data = Vec::new();
+                new.into_reader().take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
+                if let Some(s) = &slot {
+                    s.keep(&resp, said, &data);
+                }
+                data
+            }
+        };
         return Ok(Response { url, status, content_type: ct, body: data, shared, opaque: gate.opaque(), headers, inert: false, download: None });
     }
     Err("too many redirects".into())

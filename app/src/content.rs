@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use raccoon_net::cache;
 use raccoon_net::csp::{self, Csp, Violation};
 
 use raccoon_engine::dom::{NodeData, NodeId};
@@ -213,6 +214,8 @@ pub enum Cmd {
     ScrollBox { node: i64, dx: f32, dy: f32 },
     /// The user left fullscreen (Escape, tab switch).
     ExitFullscreen,
+    /// Load the next page and its parts without the cache.
+    Bypass,
     /// Same-document navigation to a fragment.
     Fragment(Url),
     /// History traversal to an entry created by pushState.
@@ -1035,6 +1038,7 @@ fn describe_error(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 
 struct Content {
     place: Place,
+    bypass: bool,
     /// The next document comes from the page around it (srcdoc).
     srcdoc: bool,
     /// `Reporting-Endpoints`, and how many reports went out.
@@ -1150,6 +1154,7 @@ impl Content {
             frame_popup: None,
             frame_clipboard: None,
             srcdoc: false,
+            bypass: false,
             report_groups: Vec::new(),
             reports_sent: 0,
             inbox,
@@ -1556,7 +1561,13 @@ impl Content {
                 self.set_page_focus(None);
                 self.need_frame = true;
             }
+            Cmd::Bypass => self.bypass = true,
             Cmd::Navigate { nav, url, referrer, post } => {
+                // The same page again: ask whether it is still good.
+                let plain = |u: &Url| u.as_str().split('#').next().unwrap_or("").to_owned();
+                let again = post.is_none() && self.doc.as_ref().is_some_and(|d| plain(&d.borrow().page.url) == plain(&url));
+                let bypass = std::mem::take(&mut self.bypass);
+                cache::enter(if bypass { cache::Use::Reload } else if again { cache::Use::NoCache } else { cache::Use::Default });
                 self.nav = nav;
                 self.load_started = Instant::now();
                 self.loading = true;
@@ -1565,6 +1576,10 @@ impl Content {
                 self.send(Update::Loading(true));
                 self.new_report();
                 self.loader.navigate(NavId { tab: self.tab, nav }, url, referrer.as_ref(), post, self.settings.javascript && self.place.sandbox.scripts);
+                // Its parts load as usual, or all anew.
+                if !bypass {
+                    cache::enter(cache::Use::Default);
+                }
             }
             Cmd::LoadHtml { nav, url, html } => {
                 self.nav = nav;
@@ -2546,6 +2561,7 @@ impl Content {
             && (self.load_started.elapsed() > content_frames::LOAD_WAIT || !doc.borrow().frames.busy());
         if done && !self.load_fired {
             self.load_fired = true;
+            cache::enter(cache::Use::Default);
             let doc = doc.clone();
             self.autoplay_media();
             doc.borrow_mut().ready_state = "complete";
@@ -6129,7 +6145,7 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             h.send(raccoon_net::ws::WsCommand::Close(code, reason));
         }
     });
-    def!("fetchStart", |d, url: String, method: String, headers: Vec<Vec<String>>, body: Option<rquickjs::TypedArray<'js, u8>>, mode: String, credentials: String| -> i64 {
+    def!("fetchStart", |d, url: String, method: String, headers: Vec<Vec<String>>, body: Option<rquickjs::TypedArray<'js, u8>>, mode: String, credentials: String, cached: String| -> i64 {
         let body = body_bytes(body);
         let Ok(u) = d.page.base.join(&url) else { return -1 };
         if !matches!(u.scheme(), "http" | "https" | "data") {
@@ -6151,7 +6167,17 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{id:05}-{name}.bin")), body);
         }
         d.pending_fetches.insert(id);
+        let how = match cached.as_str() {
+            "no-store" => cache::Use::NoStore,
+            "reload" => cache::Use::Reload,
+            "no-cache" => cache::Use::NoCache,
+            "force-cache" => cache::Use::Force,
+            "only-if-cached" => cache::Use::Only,
+            _ => cache::current(),
+        };
+        let before = cache::enter(how);
         d.loader.fetch(d.nav_id(), id, req);
+        cache::enter(before);
         id as i64
     });
     {

@@ -71,6 +71,7 @@ pub fn resident_mb() -> Option<u64> {
 
 /// Return free heap pages to the operating system.
 pub fn trim() {
+    raccoon_net::cache::trim();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {

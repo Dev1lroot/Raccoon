@@ -56,6 +56,7 @@ struct Job {
     watch: raccoon_net::Watcher,
     /// The policies it is made under.
     pass: Option<Pass>,
+    cache: raccoon_net::cache::Use,
 }
 
 pub type Sink = Arc<dyn Fn(LoadEvent) + Send + Sync>;
@@ -89,7 +90,7 @@ impl Loader {
                 Kind::Document(..) => frames::parent(id.tab).and_then(frames::csp).map(|csp| Pass { csp, el: Default::default(), kind: None }),
                 _ => csp::current(),
             };
-            let _ = tx.send(Job { pass, id, url, referrer: referrer.cloned(), kind, watch: raccoon_net::watcher() });
+            let _ = tx.send(Job { cache: raccoon_net::cache::current(), pass, id, url, referrer: referrer.cloned(), kind, watch: raccoon_net::watcher() });
         }
     }
 
@@ -167,9 +168,10 @@ fn worker(rx: Arc<Mutex<Receiver<Job>>>, sink: Sink) {
                 Err(_) => return,
             }
         };
-        let Job { id, url, referrer, kind, watch, pass } = job;
+        let Job { id, url, referrer, kind, watch, pass, cache } = job;
         raccoon_net::watch(watch);
         csp::enter(pass);
+        raccoon_net::cache::enter(cache);
         let r = referrer.as_ref();
         // Results for a frame go straight to its thread.
         let framed = frames::is_frame(id.tab);

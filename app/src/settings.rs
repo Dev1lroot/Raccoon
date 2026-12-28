@@ -338,6 +338,7 @@ impl Settings {
     /// network and graphics layers.
     pub fn apply_global(&self) {
         raccoon_net::privacy::set_level(self.privacy);
+        raccoon_net::cache::set_memory(if total_memory_mb().is_some_and(|m| m <= SMALL_MACHINE_MB) { 6 << 20 } else { 32 << 20 });
         raccoon_net::privacy::set_custom_user_agent(&self.custom_user_agent);
         raccoon_net::privacy::set_identity(self.identity);
         WEBGL.store(self.webgl, std::sync::atomic::Ordering::Relaxed);

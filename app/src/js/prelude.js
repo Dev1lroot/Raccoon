@@ -3834,6 +3834,9 @@
       this.credentials = init.credentials || (src && src.credentials) || "same-origin";
       this.mode = init.mode || (src && src.mode) || "cors";
       if (this.mode === "navigate") throw new TypeError("Request: mode 'navigate' is not allowed");
+      this.cache = String(init.cache || (src && src.cache) || "default");
+      if (!/^(default|no-store|reload|no-cache|force-cache|only-if-cached)$/.test(this.cache)) throw new TypeError("Request: '" + this.cache + "' is not a valid cache mode");
+      if (this.cache === "only-if-cached" && this.mode !== "same-origin") throw new TypeError("Request: cache 'only-if-cached' needs mode 'same-origin'");
       if (this.mode === "no-cors" && !/^(GET|HEAD|POST)$/.test(this.method)) throw new TypeError("Request: method " + this.method + " needs CORS");
       this.__rc_body = bodyText(init.body !== undefined ? init.body : src ? src.__rc_body : undefined, this.headers);
     }
@@ -3862,7 +3865,7 @@
       }
       const hdrs = []; req.headers.forEach((v, k) => hdrs.push([k, v]));
       const body = req.method === "GET" || req.method === "HEAD" || req.__rc_body === undefined ? undefined : toBytes(req.__rc_body);
-      const id = H.fetchStart(req.url, req.method, hdrs, body, String(req.mode), String(req.credentials));
+      const id = H.fetchStart(req.url, req.method, hdrs, body, String(req.mode), String(req.credentials), req.cache);
       if (id < 0) return reject(new TypeError("Failed to fetch"));
       if (req.signal) req.signal.addEventListener("abort", () => { if (FETCHES.delete(id)) reject(req.signal.reason); });
       FETCHES.set(id, (status, url, headers, body, error, type) => {
@@ -4390,7 +4393,7 @@
       const headers = new Headers();
       const body = bodyText(data === undefined ? null : data, headers);
       const hdrs = []; headers.forEach((v, k) => hdrs.push([k, v]));
-      const id = H.fetchStart(abs.href, "POST", hdrs, body === undefined ? undefined : toBytes(body), "no-cors", "include");
+      const id = H.fetchStart(abs.href, "POST", hdrs, body === undefined ? undefined : toBytes(body), "no-cors", "include", "");
       if (id >= 0) FETCHES.set(id, () => {});
       return id >= 0;
     },

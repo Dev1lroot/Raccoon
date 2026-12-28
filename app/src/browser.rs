@@ -876,6 +876,7 @@ impl Browser {
 
     fn set_profile(&mut self, p: Option<Profile>) {
         crate::site_data::close();
+        raccoon_net::cache::set_disk(None);
         crate::site_data::forget();
         self.profile = p;
         self.open_site_data();
@@ -886,6 +887,7 @@ impl Browser {
 
     fn open_site_data(&mut self) {
         let Some(p) = self.profile.as_ref().filter(|_| self.settings.keep_site_data) else { return };
+        raccoon_net::cache::set_disk(Some(p.cache_disk()));
         match p.site_rows() {
             Ok(r) => crate::site_data::open(r),
             Err(e) => eprintln!("raccoon: cannot open site data: {e}"),
@@ -1112,6 +1114,7 @@ impl Browser {
         // Only the history page itself may clear the history.
         if url.as_str().starts_with(HISTORY_URL) && url.query() == Some("clear=1") {
             if referrer.as_ref().map_or(false, |r| r.as_str().starts_with(HISTORY_URL)) {
+                raccoon_net::cache::clear();
                 if let Some(p) = self.profile.as_mut() {
                     if let Err(e) = p.clear_history() {
                         eprintln!("raccoon: cannot clear history: {e}");
@@ -1567,12 +1570,15 @@ impl Browser {
                 } else {
                     // What was kept so far goes; the session goes on.
                     crate::site_data::close();
+                    raccoon_net::cache::clear();
+                    raccoon_net::cache::set_disk(None);
                     if let Some(Err(e)) = self.profile.as_ref().map(|p| p.site_rows().and_then(|r| r.clear())) {
                         eprintln!("raccoon: cannot clear site data: {e}");
                     }
                 }
             }
             SettingsAction::ClearSiteData => {
+                raccoon_net::cache::clear();
                 if let Err(e) = crate::site_data::delete() {
                     eprintln!("raccoon: cannot clear site data: {e}");
                 }
@@ -1585,6 +1591,7 @@ impl Browser {
             }
             SettingsAction::ToggleMemorySaver => s.memory_saver = !s.memory_saver,
             SettingsAction::ClearHistory => {
+                raccoon_net::cache::clear();
                 if let Some(p) = self.profile.as_mut() {
                     if let Err(e) = p.clear_history() {
                         eprintln!("raccoon: cannot clear history: {e}");
@@ -3046,7 +3053,15 @@ impl Browser {
                         let a = self.active;
                         self.close_tab(a, event_loop);
                     }
-                    "r" => self.reload(),
+                    // With Shift: nothing from the cache.
+                    "r" => {
+                        if self.modifiers.shift_key() {
+                            if let Some(t) = self.tabs.get(self.active) {
+                                t.content.send(Cmd::Bypass);
+                            }
+                        }
+                        self.reload()
+                    }
                     "q" => event_loop.exit(),
                     "u" => {
                         if let Some(u) = self.tabs.get(self.active).and_then(|t| t.url()).and_then(inspect_url) {
@@ -3605,6 +3620,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         // Wipes the swap directory and its key.
         self.swap = None;
         crate::site_data::close();
+        raccoon_net::cache::flush();
         self.profile = None;
         let _ = &self.proxy;
     }

@@ -257,6 +257,11 @@ html
   as `co.uk`.
 - HTTPS pages do not load scripts, styles, fonts or data over plain HTTP.
 - Storage belongs to one origin.
+- The HTTP cache is kept apart by the site in the address bar, so a file one
+  site made you load says nothing to another. It holds up to 32 MB in memory
+  (6 MB on machines with 1 GB or less) and, with a profile that keeps site
+  data, 128 MB on the disk, encrypted. Deleting site data or the history
+  empties it. Audio and video are not cached.
 - `Content-Security-Policy` is enforced, from headers and `<meta>`: sources
   (also after redirects), nonces, hashes, `'strict-dynamic'`, `eval`, inline
   handlers and `style=`, workers, frames, forms, `<base>`, `sandbox` and
@@ -302,7 +307,7 @@ reloads the page behind it. Under critical pressure the glyph atlas and
 background tabs' images are dropped as well.
 
 Shortcuts: `Ctrl+L` address bar, `Ctrl+T` / `Ctrl+W` open/close tab,
-`Ctrl+Tab` next tab, `Ctrl+R` / `F5` reload, `Alt+←/→` back/forward,
+`Ctrl+Tab` next tab, `Ctrl+R` / `F5` reload (`Ctrl+Shift+R`: without the cache), `Alt+←/→` back/forward,
 middle-click or `Ctrl+click` opens a link in a new tab, and
 `Space` / `PgUp` / `PgDn` / `Home` / `End` scroll.
 
@@ -391,7 +396,7 @@ Cloudflare Turnstile work with their public test keys. Whether a real check
 lets you through is up to the service, which also looks at the address and at
 how unusual the browser is.
 
-Not yet: WebAssembly, service workers, an HTTP cache, HTTP/2, printing, restoring the
+Not yet: WebAssembly, service workers, HTTP/2, printing, restoring the
 last session, camera and microphone capture, headsets,
 full CSS Grid, parent/child margin collapsing.
 

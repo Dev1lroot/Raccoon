@@ -321,18 +321,48 @@ pub(crate) fn is_simple(name: &str, value: &str) -> bool {
     simple_header(name, value)
 }
 
+/// The status and headers of an answer, new or from the cache. Names are in
+/// lower case; one that came several times is listed as often.
+#[derive(Debug, Clone)]
+pub(crate) struct Head {
+    pub url: Url,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Head {
+    pub fn of(r: &ureq::Response, url: &Url) -> Head {
+        let mut headers: Vec<(String, String)> = Vec::new();
+        for n in r.headers_names() {
+            let n = n.to_ascii_lowercase();
+            if !headers.iter().any(|(k, _)| *k == n) {
+                headers.extend(r.all(&n).into_iter().map(|v| (n.clone(), v.to_owned())));
+            }
+        }
+        Head { url: url.clone(), status: r.status(), headers }
+    }
+
+    pub fn all(&self, name: &str) -> Vec<&str> {
+        self.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
 /// Does the server let `origin` read this response?
-pub(crate) fn allows_origin(resp: &ureq::Response, origin: &str, credentials: bool) -> Result<(), String> {
+pub(crate) fn allows_origin(resp: &Head, origin: &str, credentials: bool) -> Result<(), String> {
     let v = resp.all("access-control-allow-origin");
     let ok = match v.as_slice() {
         [o] if o.trim() == "*" => !credentials,
         [o] => o.trim() == origin && (!credentials || resp.header("access-control-allow-credentials").map(str::trim) == Some("true")),
         _ => false,
     };
-    if ok { Ok(()) } else { Err(format!("blocked by CORS: {} does not allow {origin}", resp.get_url())) }
+    if ok { Ok(()) } else { Err(format!("blocked by CORS: {} does not allow {origin}", resp.url)) }
 }
 
-fn names(resp: &ureq::Response, header: &str) -> Vec<String> {
+fn names(resp: &Head, header: &str) -> Vec<String> {
     resp.all(header).iter().flat_map(|v| v.split(',')).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()).collect()
 }
 
@@ -364,12 +394,12 @@ pub(crate) fn preflight(agent: &ureq::Agent, url: &Url, method: &str, headers: &
         req = req.set("Access-Control-Request-Headers", &unusual.join(","));
     }
     let resp = match req.call() {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Ok(r) | Err(ureq::Error::Status(_, r)) => Head::of(&r, url),
         Err(e) => return Err(e.to_string()),
     };
     allows_origin(&resp, origin, credentials)?;
-    if !(200..300).contains(&resp.status()) {
-        return Err(format!("blocked by CORS: the preflight request got status {}", resp.status()));
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("blocked by CORS: the preflight request got status {}", resp.status));
     }
     let methods = resp.all("access-control-allow-methods").iter().flat_map(|v| v.split(',')).map(|v| v.trim().to_owned()).collect::<Vec<_>>();
     let any = |l: &[String]| !credentials && l.iter().any(|v| v == "*");
@@ -393,17 +423,16 @@ pub(crate) fn preflight(agent: &ureq::Agent, url: &Url, method: &str, headers: &
 }
 
 /// The response headers scripts may read.
-pub(crate) fn visible_headers(resp: &ureq::Response, cors: bool, credentials: bool) -> Vec<(String, String)> {
+pub(crate) fn visible_headers(resp: &Head, cors: bool, credentials: bool) -> Vec<(String, String)> {
     let exposed = names(resp, "access-control-expose-headers");
     let all = !credentials && exposed.iter().any(|v| v == "*");
     let mut out: Vec<(String, String)> = Vec::new();
-    for n in resp.headers_names() {
-        let n = n.to_ascii_lowercase();
+    for (n, _) in &resp.headers {
         let safe = matches!(n.as_str(), "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma");
-        if n == "set-cookie" || n == "set-cookie2" || (cors && !safe && !all && !exposed.contains(&n)) || out.iter().any(|(k, _)| *k == n) {
+        if n == "set-cookie" || n == "set-cookie2" || (cors && !safe && !all && !exposed.contains(n)) || out.iter().any(|(k, _)| k == n) {
             continue;
         }
-        out.push((n.clone(), resp.all(&n).join(", ")));
+        out.push((n.clone(), resp.all(n).join(", ")));
     }
     out
 }
@@ -473,12 +502,13 @@ impl Gate {
     }
 
     /// After the last hop: may the response be used for what it was wanted?
-    pub fn check(&self, resp: &ureq::Response) -> Result<(), String> {
+    pub fn check(&self, resp: &Head) -> Result<(), String> {
         let head = |n: &str| resp.header(n).unwrap_or("").trim().to_ascii_lowercase();
-        if let (true, Some(page), Ok(url)) = (self.opaque(), &self.page, Url::parse(resp.get_url())) {
+        if let (true, Some(page)) = (self.opaque(), &self.page) {
+            let url = &resp.url;
             let refused = match head("cross-origin-resource-policy").as_str() {
                 "same-origin" => true,
-                "same-site" => !same_site(page, &url),
+                "same-site" => !same_site(page, url),
                 _ => false,
             };
             if refused {
@@ -494,7 +524,7 @@ impl Gate {
             Dest::Style => strict && ty != "text/css",
             _ => false,
         };
-        if wrong && resp.status() < 400 {
+        if wrong && resp.status < 400 {
             return Err(format!("blocked: \"{ty}\" is not the right type for a {}", self.dest.name()));
         }
         Ok(())

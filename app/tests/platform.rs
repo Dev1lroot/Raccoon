@@ -40,6 +40,10 @@ ok("confirm", confirm("sure?") === true); ok("prompt", prompt("name", "dflt") ==
   const o = document.createElement("option"); o.text = "hi"; ok("option.text", o.textContent === "hi");
   const t = document.createElement("textarea"); ok("maxLength", t.maxLength === -1); t.maxLength = 3; t.value = "abc"; t.setSelectionRange(1, 2); t.selectionDirection = "backward"; ok("textarea", t.maxLength === 3 && t.selectionStart === 1);
   l.accessKey = "k"; ok("accessKey", l.getAttribute("accesskey") === "k"); }
+// Analytics scripts listen again for each load they see before the page is done.
+{ const seen = []; addEventListener("load", e => seen.push("window"), true); document.addEventListener("load", e => seen.push("document"), true);
+  const i = document.createElement("img"); i.dispatchEvent(new Event("load")); document.body.append(i); i.dispatchEvent(new Event("load")); i.dispatchEvent(new Event("error", { bubbles: true })); i.remove();
+  ok("load of an image " + seen, seen.join() === "document"); let err = 0; addEventListener("error", () => err++, { capture: true, once: true }); document.body.dispatchEvent(new Event("error")); ok("error reaches the window", err === 1); }
 const late = ms => new Promise((r, j) => setTimeout(() => j(new Error("timeout")), ms));
 (async () => {
   try {

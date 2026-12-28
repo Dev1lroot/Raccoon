@@ -280,7 +280,8 @@
           if (sl >= 0) return wrap(sl);
           if (x instanceof ShadowRoot) return composed ? x.host : null;
         }
-        return x.parentNode || (x === DOC ? G : EVENT_PARENT.get(x) || null);
+        // The load of an image or script is not that of the window (DOM §4.5).
+        return x.parentNode || (x === DOC ? (ev.type === "load" ? null : G) : EVENT_PARENT.get(x) || null);
       };
       const targets = [];
       let t = this;

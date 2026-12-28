@@ -221,6 +221,47 @@ pub struct LineBox {
     pub rect: Rect,
     pub baseline: f32,
     pub frags: Vec<Frag>,
+    pub ellipsis: Option<Box<Ellipsis>>,
+}
+
+/// The end of a line that does not fit (`text-overflow: ellipsis`) or is
+/// the last one shown (`-webkit-line-clamp`). Only painting differs: the
+/// text is all there for selecting, searching and scripts.
+#[derive(Debug, Clone)]
+pub struct Ellipsis {
+    /// What of the line is shown.
+    pub from: f32,
+    pub to: f32,
+    /// Where the "…" goes.
+    pub x: f32,
+    pub glyphs: Arc<[ShapedGlyph]>,
+    /// Text style (in the box's `ifc`).
+    pub ts: u32,
+}
+
+impl Ellipsis {
+    /// The visible part of a text: its glyphs, and where they start and
+    /// end from `x`.
+    pub fn cut(&self, x: f32, w: f32, glyphs: &[ShapedGlyph]) -> (Vec<ShapedGlyph>, f32, f32) {
+        let mut out = Vec::new();
+        let (mut a, mut b) = (w, 0.0f32);
+        for (g, start, end) in extents(glyphs, w) {
+            if x + start >= self.from - 0.01 && x + end <= self.to + 0.01 {
+                out.push(*g);
+                a = a.min(start);
+                b = b.max(end);
+            }
+        }
+        (out, a.min(b), b)
+    }
+}
+
+/// Each glyph of a text `w` wide with where it starts and ends.
+fn extents(glyphs: &[ShapedGlyph], w: f32) -> impl Iterator<Item = (&ShapedGlyph, f32, f32)> {
+    glyphs.iter().enumerate().map(move |(i, g)| {
+        let next = glyphs[i + 1..].iter().map(|n| n.x).find(|n| *n > g.x + 0.01).unwrap_or(w);
+        (g, g.x, next)
+    })
 }
 
 /// Small native icons of form controls.
@@ -346,6 +387,8 @@ pub struct LayoutBox {
     /// position: sticky against the viewport: the renderer, hit testing
     /// and geometry shift the box by the page scroll.
     pub vsticky: Option<Sticky>,
+    /// Behind the "…" of the line it is in: not painted.
+    pub elided: bool,
     /// A cover is painted in its place (see `Page::cover`).
     pub covered: Option<crate::font::FaceId>,
     /// Scroll overflow extent, for `content_height`.
@@ -400,6 +443,7 @@ impl LayoutBox {
             scroll_applied: (0.0, 0.0),
             sticky_applied: 0.0,
             vsticky: None,
+            elided: false,
             covered: None,
             cols: Vec::new(),
             fixed: false,
@@ -438,6 +482,11 @@ impl LayoutBox {
             l.rect.x += dx;
             l.rect.y += dy;
             l.baseline += dy;
+            if let Some(e) = &mut l.ellipsis {
+                e.x += dx;
+                e.from += dx;
+                e.to += dx;
+            }
             for f in &mut l.frags {
                 match f {
                     Frag::Text { x, baseline, .. } => {
@@ -842,6 +891,11 @@ impl LayoutBox {
                     }
                 }
             }
+        };
+
+        let content_h = match s.line_clamp as usize {
+            n if s.clamps_lines() && self.count_lines() > n => self.clamp_lines(ctx, n).map_or(content_h, |b| b - self.content.y),
+            _ => content_h,
         };
 
         // Shape a text marker now: painting cannot load fallback fonts.
@@ -1481,7 +1535,13 @@ impl LayoutBox {
                 let bot_y = baseline + tsd.metrics.descent + st.padding[2].px + st.border_px(2);
                 frags.push(Frag::Span { rect: Rect::new(*sx, top_y, (ex - sx).max(0.0), bot_y - top_y), span: *sid, first: *first, last: *last });
             }
-            for p in &placed {
+            // Where a box out of the flow would have been: after what comes
+            // before it, or for a block on the next line.
+            let own_line = |this: &LayoutBox, ci: usize, x: f32, after: bool| match this.children[ci].style.static_block && !s.rtl {
+                true => (x0, if after { y + line_h } else { y }),
+                false => (x, y),
+            };
+            for (pi, p) in placed.iter().enumerate() {
                 match p.kind {
                     0 => {
                         if let Atom::Word { glyphs, ts, node, width, text, .. } = &ifc.atoms[p.idx] {
@@ -1499,14 +1559,15 @@ impl LayoutBox {
                         child.translate(p.x - mb.x, ty - mb.y);
                     }
                     _ => {
-                        let child = &mut self.children[p.idx];
-                        child.layout_abs(ctx, p.x, y, abs);
+                        let (x, y) = own_line(self, p.idx, p.x, placed[..pi].iter().any(|q| q.kind != 2));
+                        self.children[p.idx].layout_abs(ctx, x, y, abs);
                     }
                 }
             }
             // Absolutely positioned atoms past the content end.
             for k in content_end..end {
                 if let Atom::Abs(ci) = ifc.atoms[k] {
+                    let (x, y) = own_line(self, ci as usize, x, !only_ws);
                     self.children[ci as usize].layout_abs(ctx, x, y, abs);
                 }
             }
@@ -1517,7 +1578,7 @@ impl LayoutBox {
                 if !only_ws {
                     self.last_baseline = Some(baseline);
                 }
-                lines.push(LineBox { rect: Rect::new(l, y, r - l, line_h), baseline, frags });
+                lines.push(LineBox { rect: Rect::new(l, y, r - l, line_h), baseline, frags, ellipsis: None });
                 y += line_h;
             }
             first_line = false;
@@ -1535,6 +1596,15 @@ impl LayoutBox {
         }
         self.lines = lines;
         self.ifc = Some(ifc);
+        for ch in &mut self.children {
+            ch.elided = false;
+        }
+        let shortens = s.text_overflow_ellipsis && (s.overflow != Overflow::Visible || self.kind == BoxKind::Anonymous);
+        if shortens && !matches!(self.widget, Some(Widget::Edit { .. })) {
+            for i in 0..self.lines.len() {
+                self.end_line(ctx, i, false);
+            }
+        }
         if self.first_baseline.is_none() && self.lines.is_empty() {
             // Abs/float-only content.
         }
@@ -1544,6 +1614,99 @@ impl LayoutBox {
     // -----------------------------------------------------------------
     // Flexbox
     // -----------------------------------------------------------------
+
+    /// Ends line `i` with "…" if it does not fit, or in any case (`always`).
+    fn end_line(&mut self, ctx: &mut LayoutCtx, i: usize, always: bool) {
+        let Some(ifc) = self.ifc.as_deref() else { return };
+        let (from, to) = (self.content.x, self.content.right());
+        let line = &self.lines[i];
+        // Atomic inlines of this line.
+        let boxes: Vec<(usize, Rect)> = ifc
+            .atoms
+            .iter()
+            .filter_map(|a| if let Atom::Box(c) = a { Some((*c as usize, self.children[*c as usize].margin_box())) } else { None })
+            .filter(|(_, m)| m.y < line.rect.bottom() && m.bottom() > line.rect.y)
+            .collect();
+        let texts = || line.frags.iter().filter_map(|f| if let Frag::Text { x, w, glyphs, .. } = f { Some((*x, *w, glyphs)) } else { None });
+        let ends = texts().map(|t| (t.0, t.0 + t.1)).chain(boxes.iter().map(|b| (b.1.x, b.1.right())));
+        let (first, last) = ends.fold((f32::MAX, f32::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        if first > last {
+            return;
+        }
+        let rtl = self.style.rtl;
+        let fits = if rtl { first >= from - 0.5 } else { last <= to + 0.5 };
+        if fits && !always {
+            return;
+        }
+        let t = &ifc.text_styles[0];
+        let mut glyphs = Vec::new();
+        let w = ctx.fonts.shape(t.face, t.style.font_size, "…", &mut glyphs);
+        let (lo, hi) = if rtl { ((from + w).min(to), f32::MAX) } else { (f32::MIN, (to - w).max(from)) };
+        // The first thing that does not fit hides what comes after it.
+        let pieces: Vec<(f32, f32)> = texts()
+            .flat_map(|(x, w, g)| extents(g, w).map(move |(_, a, b)| (x + a, x + b)))
+            .chain(boxes.iter().map(|b| (b.1.x, b.1.right())))
+            .collect();
+        let mut edge = if rtl { last.min(to) } else { first.max(from) };
+        let mut stop = if rtl { f32::MIN } else { f32::MAX };
+        for &(a, b) in &pieces {
+            if rtl && a < lo - 0.01 {
+                stop = stop.max(b);
+            } else if !rtl && b > hi + 0.01 {
+                stop = stop.min(a);
+            }
+        }
+        for (a, b) in pieces {
+            if rtl && a >= stop - 0.01 {
+                edge = edge.min(a);
+            } else if !rtl && b <= stop + 0.01 {
+                edge = edge.max(b);
+            }
+        }
+        let e = if rtl {
+            Ellipsis { from: edge, to: f32::MAX, x: edge - w, glyphs: glyphs.into(), ts: 0 }
+        } else {
+            Ellipsis { from: f32::MIN, to: edge, x: edge, glyphs: glyphs.into(), ts: 0 }
+        };
+        for (c, m) in boxes {
+            self.children[c].elided = m.x < e.from - 0.01 || m.right() > e.to + 0.01;
+        }
+        self.lines[i].ellipsis = Some(Box::new(e));
+    }
+
+    /// How many lines the blocks in here have.
+    fn count_lines(&self) -> usize {
+        self.lines.len() + self.flow_blocks().map(|c| c.count_lines()).sum::<usize>()
+    }
+
+    fn flow_blocks(&self) -> impl Iterator<Item = &LayoutBox> {
+        let none = self.ifc.is_some();
+        self.children.iter().filter(move |c| !none && c.holds_lines())
+    }
+
+    fn holds_lines(&self) -> bool {
+        matches!(self.kind, BoxKind::Block | BoxKind::Anonymous) && !self.style.is_out_of_flow() && self.style.float == Float::None
+    }
+
+    /// `-webkit-line-clamp`: ends the text at line `n` (from 1), if there
+    /// are more. Returns the bottom of that line.
+    fn clamp_lines(&mut self, ctx: &mut LayoutCtx, mut n: usize) -> Option<f32> {
+        if self.ifc.is_some() {
+            let l = self.lines.get(n - 1)?;
+            let (bottom, baseline) = (l.rect.bottom(), l.baseline);
+            self.last_baseline = Some(baseline);
+            self.end_line(ctx, n - 1, true);
+            return Some(bottom);
+        }
+        for c in self.children.iter_mut().filter(|c| c.holds_lines()) {
+            let has = c.count_lines();
+            if n <= has {
+                return c.clamp_lines(ctx, n);
+            }
+            n -= has;
+        }
+        None
+    }
 
     /// A fieldset's rendered legend straddles the top border; the content
     /// starts below whichever is taller (HTML §15.3.13).

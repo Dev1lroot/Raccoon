@@ -533,6 +533,15 @@ pub struct ComputedStyle {
     pub cursor_pointer: bool,
     pub custom: CustomProps,
     pub text_overflow_ellipsis: bool,
+    /// `display: -webkit-box` (or its inline form), `-webkit-box-orient:
+    /// vertical` and `-webkit-line-clamp` (0: none): together they show
+    /// the first lines of a text only.
+    pub webkit_box: bool,
+    /// Out of flow, and a block by itself: without insets it starts on a
+    /// line of its own.
+    pub static_block: bool,
+    pub box_vertical: bool,
+    pub line_clamp: u32,
     pub object_fit_cover: bool,
     pub object_fit_contain: bool,
     pub object_position: (Len, Len),
@@ -706,6 +715,10 @@ impl Default for ComputedStyle {
             cursor_pointer: false,
             custom: Arc::new(HashMap::new()),
             text_overflow_ellipsis: false,
+            webkit_box: false,
+            static_block: false,
+            box_vertical: false,
+            line_clamp: 0,
             object_fit_cover: false,
             object_fit_contain: false,
             object_position: (Len { px: 0.0, pct: 50.0 }, Len { px: 0.0, pct: 50.0 }),
@@ -868,6 +881,11 @@ impl ComputedStyle {
 
     /// Combine the individual transform properties, which apply outside
     /// `transform`, with it into `translate`.
+    /// Only the first `line_clamp` lines of this box are shown.
+    pub fn clamps_lines(&self) -> bool {
+        self.line_clamp > 0 && self.webkit_box && self.box_vertical
+    }
+
     pub fn finish_transform(&mut self) {
         self.translate = match (self.translate_prop, self.transform_translate) {
             (None, None) => None,
@@ -2817,6 +2835,7 @@ impl<'a> Applier<'a> {
                     _ => return,
                 };
                 s.display = d;
+                s.webkit_box = matches!(id, "-webkit-box" | "-webkit-inline-box");
             }
             "position" => {
                 s.position = match id {
@@ -3412,7 +3431,15 @@ impl<'a> Applier<'a> {
                     _ => return,
                 }
             }
+            "-webkit-line-clamp" => {
+                s.line_clamp = match first {
+                    Cv::T(Token::Number(n)) if *n >= 1.0 => *n as u32,
+                    _ if id == "none" => 0,
+                    _ => return,
+                }
+            }
             "-webkit-box-orient" => {
+                s.box_vertical = matches!(id, "vertical" | "block-axis");
                 s.flex_direction = if id == "vertical" { FlexDirection::Column } else { FlexDirection::Row }
             }
             "flex-wrap" => s.flex_wrap = matches!(id, "wrap" | "wrap-reverse"),
@@ -3684,7 +3711,10 @@ pub(crate) fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &s
         }
         "justify-items" => s.justify_items = src.justify_items,
         "justify-self" => s.justify_self = src.justify_self,
-        "display" => s.display = src.display,
+        "display" => {
+            s.display = src.display;
+            s.webkit_box = src.webkit_box;
+        }
         "position" => s.position = src.position,
         "float" => s.float = src.float,
         "top" | "right" | "bottom" | "left" => s.inset[side(name)] = src.inset[side(name)],
@@ -3801,6 +3831,7 @@ pub(crate) fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &s
         "letter-spacing" => s.letter_spacing = src.letter_spacing,
         "word-spacing" => s.word_spacing = src.word_spacing,
         "text-overflow" => s.text_overflow_ellipsis = src.text_overflow_ellipsis,
+        "-webkit-line-clamp" => s.line_clamp = src.line_clamp,
         "border-spacing" => s.border_spacing = src.border_spacing,
         "border-collapse" => s.border_collapse = src.border_collapse,
         "table-layout" => s.table_fixed = src.table_fixed,
@@ -4480,12 +4511,21 @@ impl<'a> StyleEngine<'a> {
 
         // Fix-ups.
         s.finish_transform();
+        if s.clamps_lines() {
+            // Its text is laid out as in a block (CSS Overflow 4).
+            s.display = match s.display {
+                Display::Flex => Display::Block,
+                Display::InlineFlex => Display::InlineBlock,
+                d => d,
+            };
+        }
         s.mask_ring = s.mask_exclude && s.masked && s.mask_clip.len() >= 2 && s.mask_clip[0] != s.mask_clip[1];
         for i in 0..4 {
             if s.border_color[i].is_none() {
                 s.border_color[i] = Some(s.color);
             }
         }
+        s.static_block = s.is_out_of_flow() && !s.display.is_inline_level();
         if s.float != Float::None || s.is_out_of_flow() || is_root {
             s.display = s.display.blockify();
         }

@@ -597,12 +597,15 @@ impl Page {
         self.font_wanted = out;
     }
 
-    /// Faces that have arrived, for the font context.
+    /// Faces for the font context: those that have arrived, and those on
+    /// their way or failed, so that no other weight takes their place.
+    /// Files over the page's budget are left out: there it should.
     fn loaded_web_fonts(&self) -> Vec<crate::font::WebFont> {
         self.font_wanted
             .iter()
             .filter_map(|(w, u)| match self.font_state.get(u) {
                 Some(Some(face)) => Some(crate::font::WebFont { face: *face, ..w.clone() }),
+                _ if self.requested_fonts.contains(u) => Some(crate::font::WebFont { face: crate::font::NO_FACE, ..w.clone() }),
                 _ => None,
             })
             .collect()
@@ -628,7 +631,8 @@ impl Page {
     pub fn add_font(&mut self, url: &Url, face: Option<crate::font::FaceId>) {
         self.font_state.insert(url.to_string(), face);
         if face.is_some() {
-            self.dirty = true;
+            // The styles stay the same, but every text is measured anew.
+            self.layout_changed();
         }
     }
 

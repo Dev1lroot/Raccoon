@@ -2009,7 +2009,11 @@ impl Content {
                 }
                 let Some(doc) = &self.doc else { return };
                 let mut d = doc.borrow_mut();
+                let arrived = data.is_some();
                 let face = data.and_then(|bytes| d.fonts.load_web_font(url.as_str(), bytes));
+                if face.is_none() && js_log_enabled() {
+                    eprintln!("raccoon[js tab {}]: font {} {}", self.tab, if arrived { "cannot be used:" } else { "did not load:" }, url);
+                }
                 d.page.add_font(&url, face);
                 self.need_frame = true;
             }

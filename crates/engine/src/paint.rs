@@ -709,7 +709,14 @@ impl<'a> Painter<'a> {
         }
         let last = s.background_clip.last().copied().unwrap_or(BgBox::Border);
         if !s.background_color.is_transparent() && last != BgBox::Text {
-            let r = area.pick(last);
+            let mut r = area.pick(last);
+            let hides = |i: usize| s.border_style[i] == BorderStyle::Solid && s.border_px(i) >= 1.0 && s.border_color[i].unwrap_or(s.color).a == 255;
+            if last == BgBox::Border && radii.iter().any(|r| *r != 0.0) && (0..4).all(hides) {
+                // Under an opaque border the colour would shine through the
+                // soft edge of the round corners.
+                let w: [f32; 4] = std::array::from_fn(|i| s.border_px(i) / 2.0);
+                r = Rect::new(r.x + w[3], r.y + w[0], (r.w - w[1] - w[3]).max(0.0), (r.h - w[0] - w[2]).max(0.0));
+            }
             self.out.push(DisplayItem::Rect { rect: r, color: s.background_color.with_alpha_mul(opacity), radii: area.radii_for(&r), blur: 0.0 });
         }
         for layer in s.background_layers() {
@@ -1233,10 +1240,31 @@ impl<'a> Painter<'a> {
             }
         }
         for line in &b.lines {
+            if let Some(e) = &line.ellipsis {
+                let tsd = &ifc.text_styles[e.ts as usize];
+                let s = &tsd.style;
+                let color = s.text_fill.unwrap_or(s.color).with_alpha_mul(opacity);
+                if !s.visibility_hidden && !color.is_transparent() {
+                    let face = self.fonts.face(tsd.face);
+                    self.out.push(DisplayItem::Glyphs {
+                        x: e.x,
+                        y: line.baseline,
+                        size: s.font_size,
+                        color,
+                        glyphs: e.glyphs.clone(),
+                        synthetic_bold: face.synthetic_bold,
+                        synthetic_italic: face.synthetic_italic,
+                        blur: 0.0,
+                        fill: None,
+                    });
+                }
+            }
             for (fi, f) in line.frags.iter().enumerate() {
                 if let Frag::Text { x, baseline, w, glyphs, ts, .. } = f {
                     let tsd = &ifc.text_styles[*ts as usize];
                     let s = &tsd.style;
+                    let cut = line.ellipsis.as_ref().map(|e| e.cut(*x, *w, glyphs));
+                    let (glyphs, end) = cut.as_ref().map_or((glyphs, *w), |c| (&c.0, c.2));
                     if s.visibility_hidden || glyphs.is_empty() {
                         continue;
                     }
@@ -1244,6 +1272,10 @@ impl<'a> Painter<'a> {
                     for &(x0, x1, bg, fg) in self.sel.get(&(f as *const Frag as usize)).into_iter().flatten() {
                         let m = tsd.metrics;
                         let top = baseline - m.ascent;
+                        let (x0, x1) = line.ellipsis.as_ref().map_or((x0, x1), |e| (x0.max(e.from), x1.min(e.to)));
+                        if x1 <= x0 {
+                            continue;
+                        }
                         self.out.push(DisplayItem::Rect { rect: Rect::new(x0, top, x1 - x0, m.ascent + m.descent), color: bg.with_alpha_mul(opacity), radii: [0.0; 4], blur: 0.0 });
                         if let Some(fg) = fg {
                             color = fg.with_alpha_mul(opacity);
@@ -1292,9 +1324,9 @@ impl<'a> Painter<'a> {
                     if d.underline || d.overline || d.line_through {
                         // Decorations run on across the space to the next
                         // word with the same decoration on this line.
-                        let mut w = *w;
+                        let mut w = end;
                         let next = line.frags[fi + 1..].iter().find_map(|g| if let Frag::Text { x: nx, ts: nts, .. } = g { Some((*nx, *nts)) } else { None });
-                        if let Some((nx, nts)) = next {
+                        if let Some((nx, nts)) = next.filter(|n| line.ellipsis.as_ref().is_none_or(|e| n.0 < e.to - 0.01)) {
                             let ns = &ifc.text_styles[nts as usize].style;
                             let gap = nx - (x + w);
                             if gap > 0.0 && gap < s.font_size && ns.text_decoration == d && ns.text_decoration_color == s.text_decoration_color && ns.color == s.color {
@@ -1383,12 +1415,25 @@ impl<'a> Painter<'a> {
                 let area = BgArea::of(b);
                 let radii = area.radii_for(&cr);
                 let url: Arc<str> = Arc::from(u.as_str());
-                let (contain, cover) = (b.style.object_fit_contain, b.style.object_fit_cover);
+                let (mut contain, mut cover) = (b.style.object_fit_contain, b.style.object_fit_cover);
+                let mut position = b.style.object_position;
+                if u.starts_with(crate::page::INLINE_SVG) {
+                    // A drawing with a viewBox keeps its proportions.
+                    let at = |s: &str| crate::values::Len { px: 0.0, pct: if s.contains("Min") { 0.0 } else if s.contains("Max") { 100.0 } else { 50.0 } };
+                    let root = &u[..u.find('>').unwrap_or(u.len())];
+                    let keep = root.split("preserveAspectRatio=%22").nth(1).and_then(|s| s.split("%22").next()).unwrap_or("xMidYMid");
+                    (contain, cover) = match root.contains("viewBox=") && !keep.starts_with("none") {
+                        true => (!keep.contains("slice"), keep.contains("slice")),
+                        false => (false, false),
+                    };
+                    let (x, y) = keep.split_at(keep.find('Y').unwrap_or(keep.len()));
+                    position = (at(x), at(y));
+                }
                 if (contain || cover) && iw > 0.0 && ih > 0.0 {
                     let (kx, ky) = (cr.w / iw, cr.h / ih);
                     let k = if contain { kx.min(ky) } else { kx.max(ky) };
                     let (w, h) = (iw * k, ih * k);
-                    let (px, py) = b.style.object_position;
+                    let (px, py) = position;
                     let r = Rect::new(cr.x + px.resolve(cr.w - w), cr.y + py.resolve(cr.h - h), w, h);
                     let clip = cover || radii.iter().any(|r| *r != 0.0);
                     if clip {
@@ -1435,6 +1480,9 @@ impl<'a> Painter<'a> {
             None => Vec::new(),
         };
         for (i, c) in b.children.iter().enumerate() {
+            if c.elided {
+                continue;
+            }
             if paints_deferred(c) {
                 self.defer_positioned(c, opacity, deferred, clips);
                 continue;
@@ -1465,7 +1513,7 @@ impl<'a> Painter<'a> {
         }
         for &i in &inline_children {
             let c = &b.children[i];
-            if paints_deferred(c) {
+            if c.elided || paints_deferred(c) {
                 continue;
             }
             self.paint_flow(c, opacity, deferred, clips, false);

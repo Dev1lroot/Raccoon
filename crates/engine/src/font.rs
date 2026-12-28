@@ -519,7 +519,8 @@ fn web_face_of(data: &Arc<Vec<u8>>, path: &PathBuf, style: FaceStyle, real_bold:
         return Some(Face { glyphs, path: path.clone(), synthetic_bold: style.bold, synthetic_italic: style.italic, features, opsz: None, ligatures });
     }
     if axes.is_empty() {
-        let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: false };
+        // Ligatures ("fi") have no character either.
+        let settings = fontdue::FontSettings { collection_index: 0, scale: 40.0, load_substitutions: ligatures };
         let font = fontdue::Font::from_bytes(&data[..], settings).ok()?;
         return Some(Face { glyphs: Glyphs::Static(font), path: path.clone(), synthetic_bold: style.bold, synthetic_italic: style.italic, features, opsz: None, ligatures });
     }
@@ -550,7 +551,10 @@ fn web_face_of(data: &Arc<Vec<u8>>, path: &PathBuf, style: FaceStyle, real_bold:
     Some(Face { glyphs: Glyphs::Raw { data: data.clone(), vars, color: false }, path: path.clone(), synthetic_bold: bold, synthetic_italic: italic, features, opsz, ligatures })
 }
 
-/// One `@font-face` the page has loaded, for [`FontContext::set_web_fonts`].
+/// The `face` of a [`WebFont`] that is still loading or failed to.
+pub const NO_FACE: FaceId = FaceId::MAX;
+
+/// One `@font-face` the page uses, for [`FontContext::set_web_fonts`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebFont {
     /// Lower-case family name.
@@ -835,11 +839,15 @@ impl FontContext {
         let best = self.web.iter().filter(|w| w.family == family).map(|w| dist(w)).min()?;
         let faces: Vec<WebFont> = self.web.iter().filter(|w| w.family == family && dist(w) == best).cloned().collect();
         let mut out: Vec<(Arc<[(u32, u32)]>, FaceId)> = Vec::new();
-        for w in faces {
+        // Not here (yet): the next family in the list, not another weight.
+        for w in faces.into_iter().filter(|w| w.face != NO_FACE) {
             // Missing bold or italic is synthesized, as browsers do.
             let wanted = FaceStyle { bold: style.bold, italic: style.italic && !w.italic, ..style };
             let id = self.web_variant(w.face, wanted, w.weight.1 >= 600).unwrap_or(w.face);
             out.push((w.ranges, id));
+        }
+        if out.is_empty() {
+            return None;
         }
         // The part with basic Latin gives the metrics.
         let main = out.iter().position(|(r, _)| in_ranges(r, 'a')).unwrap_or(0);

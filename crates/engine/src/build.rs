@@ -616,6 +616,10 @@ impl<'a> Builder<'a> {
                     run.push(Item::End);
                 }
                 let mut anon = LayoutBox::new(BoxKind::Anonymous, None, anon_style(parent, Display::Block));
+                if parent.text_overflow_ellipsis && parent.overflow != crate::style::Overflow::Visible {
+                    // The parent's lines are in here.
+                    Arc::make_mut(&mut anon.style).text_overflow_ellipsis = true;
+                }
                 let items = std::mem::take(run);
                 let ifc = this.build_ifc(&anon.style, items, &mut anon.children);
                 anon.ifc = Some(Box::new(ifc));

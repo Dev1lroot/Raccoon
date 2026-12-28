@@ -75,6 +75,32 @@ pub(crate) fn config() -> Arc<rustls::ClientConfig> {
     .clone()
 }
 
+/// The same, but it offers HTTP/2.
+fn config_h2() -> Arc<rustls::ClientConfig> {
+    static C: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    C.get_or_init(|| {
+        let mut cfg = (*config()).clone();
+        cfg.alpn_protocols.insert(0, b"h2".to_vec());
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
+/// Start a connection that may speak HTTP/2.
+pub(crate) fn handshake(host: &str, io: &mut TcpStream) -> io::Result<rustls::ClientConnection> {
+    let host = host.trim_matches(['[', ']']);
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut conn = rustls::ClientConnection::new(config_h2(), name).map_err(io::Error::other)?;
+    conn.complete_io(io).map_err(|e| explain(host, e))?;
+    note(host, &conn);
+    Ok(conn)
+}
+
+/// Is this [`explain`]'s?
+pub(crate) fn is_untrusted(e: &io::Error) -> bool {
+    e.to_string().starts_with("The connection to ")
+}
+
 /// Remember what the finished handshake of `conn` agreed on.
 pub(crate) fn note(host: &str, conn: &rustls::ClientConnection) {
     let Some(certs) = conn.peer_certificates() else { return };

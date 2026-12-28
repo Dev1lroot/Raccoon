@@ -72,6 +72,7 @@ pub fn set(dns: &str, proxy: &str) -> Result<(), String> {
     if last.0 != dns || last.1 != proxy {
         *last = (dns.to_owned(), proxy.to_owned());
         *route().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(build(dns, proxy));
+        crate::h2::forget();
     }
     now().as_ref().as_ref().map(drop).map_err(Clone::clone)
 }
@@ -94,6 +95,12 @@ pub(crate) fn agent(url: &Url) -> Result<ureq::Agent, String> {
         Some((_, a)) if beyond(url.host_str()) => a.clone(),
         _ => r.direct.clone(),
     })
+}
+
+/// How long to wait for an answer from `host`; Tor takes its time.
+pub(crate) fn patience(host: &str) -> Duration {
+    let proxy = now().as_ref().as_ref().is_ok_and(|r| r.proxy.is_some());
+    Duration::from_secs(if proxy && beyond(Some(host)) { 60 } else { 30 })
 }
 
 /// A plain connection to `host`, for what does not speak HTTP.

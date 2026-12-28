@@ -17,6 +17,8 @@ pub mod cache;
 pub mod csp;
 pub mod dns;
 pub mod download;
+mod h2;
+mod hpack;
 mod isolation;
 pub use isolation::{clear_cookies, load_cookies, on_cookies_changed, save_cookies};
 pub mod privacy;
@@ -451,14 +453,14 @@ pub fn request(r: &Request) -> Result<Response, String> {
 /// Where the body of an answer comes from.
 enum Answer {
     Kept(std::sync::Arc<cache::Entry>),
-    New(ureq::Response),
+    New(h2::Body),
 }
 
 impl Answer {
     fn reader(self) -> Box<dyn Read + Send + Sync> {
         match self {
             Answer::Kept(e) => Box::new(std::io::Cursor::new(e.body.to_vec())),
-            Answer::New(r) => r.into_reader(),
+            Answer::New(r) => r,
         }
     }
 }
@@ -513,45 +515,48 @@ fn http_request(r: &Request) -> Result<Response, String> {
             return Err(format!("blocked tracker {}", url.host_str().unwrap_or("")));
         }
         let origin = gate.origin().unwrap_or_else(|| page.map_or("null".into(), |p| p.origin().ascii_serialization()));
-        let agent = route::agent(&url)?;
         if gate.asks() {
-            isolation::preflight(&agent, &url, &method, &headers, &origin, gate.credentials())?;
+            isolation::preflight(&url, &method, &headers, &origin, gate.credentials())?;
         }
-        let mut req = agent
-            .request(&method, url.as_str())
-            .set("User-Agent", privacy::user_agent())
-            .set("Accept", dest.accept())
-            .set("Accept-Language", privacy::accept_language())
-            .set("DNT", "1")
-            .set("Sec-GPC", "1")
-            .set("Sec-Fetch-Dest", dest.name())
-            .set("Sec-Fetch-Mode", match (dest.navigates(), r.mode) {
+        let mut sent: Vec<(String, String)> = Vec::with_capacity(20);
+        // A header of the page replaces ours.
+        let mut set = |k: &str, v: &str| {
+            sent.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+            sent.push((k.to_owned(), v.to_owned()));
+        };
+        set("User-Agent", privacy::user_agent());
+        set("Accept", dest.accept());
+        set("Accept-Language", privacy::accept_language());
+        set("DNT", "1");
+        set("Sec-GPC", "1");
+        set("Sec-Fetch-Dest", dest.name());
+        set("Sec-Fetch-Mode", match (dest.navigates(), r.mode) {
                 (true, _) => "navigate",
                 (_, Mode::NoCors) => "no-cors",
                 (_, Mode::Cors) => "cors",
                 (_, Mode::SameOrigin) => "same-origin",
-            })
-            .set("Sec-Fetch-Site", site);
+            });
+        set("Sec-Fetch-Site", site);
         if top_level {
-            req = req.set("Sec-Fetch-User", "?1");
+            set("Sec-Fetch-User", "?1");
         }
         if dest.navigates() {
-            req = req.set("Upgrade-Insecure-Requests", "1");
+            set("Upgrade-Insecure-Requests", "1");
         }
         for (k, v) in privacy::client_hints(&url) {
-            req = req.set(k, &v);
+            set(k, &v);
         }
         for (k, v) in &headers {
-            req = req.set(k, v);
+            set(k, v);
         }
         if page.is_some() && (gate.asks() || (method != "GET" && method != "HEAD")) {
-            req = req.set("Origin", &origin);
+            set("Origin", &origin);
         }
         let ctx = Context::of(page, &url, top_level, &method);
         let cookies_ok = gate.credentials() && privacy::allow_cookies(&url, page, top_level);
         let cookies = if cookies_ok { isolation::cookie_header(&isolation::jar(), &url, true, ctx) } else { String::new() };
         if !cookies.is_empty() {
-            req = req.set("Cookie", &cookies);
+            set("Cookie", &cookies);
         }
         if let Some(p) = page.filter(|p| matches!(p.scheme(), "http" | "https")) {
             // strict-origin-when-cross-origin
@@ -565,10 +570,9 @@ fn http_request(r: &Request) -> Result<Response, String> {
                 format!("{}/", p.origin().ascii_serialization())
             };
             if !(p.scheme() == "https" && url.scheme() == "http") && privacy::allow_referrer(p, &url) {
-                req = req.set("Referer", &value);
+                set("Referer", &value);
             }
         }
-        let sent: Vec<(String, String)> = req.header_names().into_iter().map(|n| (req.header(&n).unwrap_or("").to_owned(), n)).map(|(v, n)| (n, v)).collect();
         let said = |k: &str| sent.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map_or(String::new(), |(_, v)| v.clone());
         let slot = cache::slot(&url, page, dest, &method, body.is_some(), &headers, gate.asks(), gate.credentials());
         let how = slot.as_ref().map(|s| s.how);
@@ -581,26 +585,9 @@ fn http_request(r: &Request) -> Result<Response, String> {
             Some(e) => (Head { url: url.clone(), status: e.status, headers: e.headers.clone() }, Answer::Kept(e)),
             None => {
                 saw(&url, if url.scheme() == "http" { Seen::Plain } else { Seen::Secure });
-                for (k, v) in kept.iter().flat_map(|e| e.validators()) {
-                    req = req.set(k, &v);
-                }
-                let result = match &body {
-                    Some(b) => req.send_bytes(b),
-                    // Browsers send "Content-Length: 0" on a bodiless POST/PUT;
-                    // Google's servers answer 411 Length Required without it.
-                    None if method != "GET" && method != "HEAD" => req.send_bytes(&[]),
-                    None => req.call(),
-                };
-                let new = match result {
-                    Ok(x) => x,
-                    Err(ureq::Error::Status(_, x)) => x,
-                    Err(e) => {
-                        // Our own explanation of a bad certificate stands by itself.
-                        let e = e.to_string();
-                        return Err(e.find("The connection to ").map(|i| e[i..].to_owned()).unwrap_or(e));
-                    }
-                };
-                let head = Head::of(&new, &url);
+                let mut asked = sent.clone();
+                asked.extend(kept.iter().flat_map(|e| e.validators()).map(|(k, v)| (k.to_owned(), v)));
+                let (head, new) = h2::send(&url, &method, &asked, body.as_deref())?;
                 // Keep cookies from every hop, including redirects.
                 if cookies_ok {
                     // A link's answer comes from the site itself.
@@ -673,7 +660,7 @@ fn http_request(r: &Request) -> Result<Response, String> {
             Answer::Kept(e) => e.body.to_vec(),
             Answer::New(new) => {
                 let mut data = Vec::new();
-                new.into_reader().take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
+                new.take(MAX_BODY).read_to_end(&mut data).map_err(|e| e.to_string())?;
                 if let Some(s) = &slot {
                     s.keep(&resp, said, &data);
                 }

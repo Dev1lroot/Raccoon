@@ -368,7 +368,7 @@ fn names(resp: &Head, header: &str) -> Vec<String> {
 
 /// Ask the server whether the real request may be sent, if any page could
 /// not have sent it anyway.
-pub(crate) fn preflight(agent: &ureq::Agent, url: &Url, method: &str, headers: &[(String, String)], origin: &str, credentials: bool) -> Result<(), String> {
+pub(crate) fn preflight(url: &Url, method: &str, headers: &[(String, String)], origin: &str, credentials: bool) -> Result<(), String> {
     static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let mut unusual: Vec<String> = headers.iter().filter(|(k, v)| !simple_header(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
     unusual.sort();
@@ -381,22 +381,21 @@ pub(crate) fn preflight(agent: &ureq::Agent, url: &Url, method: &str, headers: &
     if cache().get(&key).is_some_and(|t| *t > Instant::now()) {
         return Ok(());
     }
-    let mut req = agent
-        .request("OPTIONS", url.as_str())
-        .set("User-Agent", privacy::user_agent())
-        .set("Accept", "*/*")
-        .set("Accept-Language", privacy::accept_language())
-        .set("Origin", origin)
-        .set("Sec-Fetch-Dest", "empty")
-        .set("Sec-Fetch-Mode", "cors")
-        .set("Access-Control-Request-Method", method);
+    let mut ask: Vec<(String, String)> = [
+        ("User-Agent", privacy::user_agent()),
+        ("Accept", "*/*"),
+        ("Accept-Language", privacy::accept_language()),
+        ("Origin", origin),
+        ("Sec-Fetch-Dest", "empty"),
+        ("Sec-Fetch-Mode", "cors"),
+        ("Access-Control-Request-Method", method),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .to_vec();
     if !unusual.is_empty() {
-        req = req.set("Access-Control-Request-Headers", &unusual.join(","));
+        ask.push(("Access-Control-Request-Headers".into(), unusual.join(",")));
     }
-    let resp = match req.call() {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => Head::of(&r, url),
-        Err(e) => return Err(e.to_string()),
-    };
+    let resp = crate::h2::send(url, "OPTIONS", &ask, None)?.0;
     allows_origin(&resp, origin, credentials)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("blocked by CORS: the preflight request got status {}", resp.status));

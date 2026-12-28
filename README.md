@@ -43,6 +43,7 @@ Environment variables:
 * `RACCOON_DUMP=1` / `RACCOON_DUMP_DL=1` dump the layout tree / display list when taking a screenshot.
 * `RACCOON_CONFIG_DIR=<dir>` / `RACCOON_CACHE_DIR=<dir>` override where settings, profiles, plugins and the swap directory live.
 * `RACCOON_JS_LOG=1` prints page console output, fetches (with response status) and script errors.
+* `RACCOON_HTTP2=0` uses HTTP/1.1 only.
 * `RACCOON_MEDIA_LOG=1` traces media: codec queries, source buffers, appends and player events.
 * `RACCOON_DUMP_SCRIPTS=<dir>` saves every script a page runs (to find the source of an error).
 * `RACCOON_AUDIO_DEVICE=<alsa name>` picks the sound output (default `default`); `RACCOON_NO_AUDIO=1` plays without sound.
@@ -414,7 +415,7 @@ how unusual the browser is.
 WebAssembly runs in an interpreter (wasmi): safe and small, but much slower
 than a compiler, and without threads or exceptions.
 
-Not yet: service workers, HTTP/2, camera and microphone capture, headsets.
+Not yet: service workers, HTTP/3, camera and microphone capture, headsets.
 
 ## Shaders
 

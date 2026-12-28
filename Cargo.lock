@@ -2720,8 +2720,10 @@ name = "raccoon-net"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "brotli-decompressor 4.0.3",
  "cookie_store",
  "encoding_rs",
+ "flate2",
  "psl",
  "rustls",
  "sha2",

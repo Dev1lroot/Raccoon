@@ -91,7 +91,19 @@ const fails = (p, name) => p.then(() => false, e => e.name === name);
     const e = { name: "ECDH", namedCurve }, a = await S.generateKey(e, false, ["deriveBits"]), b = await S.generateKey(e, false, ["deriveBits"]);
     ok("ecdh " + namedCurve, hex(await S.deriveBits({ name: "ECDH", public: b.publicKey }, a.privateKey, 256)) === hex(await S.deriveBits({ name: "ECDH", public: a.publicKey }, b.privateKey, 256)));
   }
-  ok("rsa refused", await fails(S.generateKey({ name: "RSA-OAEP" }, true, ["encrypt"]), "NotSupportedError"));
+  const rsa = (name, hash, uses) => S.generateKey({ name, hash, modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) }, true, uses);
+  for (const [name, extra] of [["RSASSA-PKCS1-v1_5", {}], ["RSA-PSS", { saltLength: 20 }]]) {
+    const s = await rsa(name, "SHA-256", ["sign", "verify"]), a = { name, ...extra }, sig = await S.sign(a, s.privateKey, text);
+    ok("rsa key " + name, s.publicKey.algorithm.modulusLength === 1024 && s.publicKey.algorithm.publicExponent.join() === "1,0,1" && s.privateKey.usages.join() === "sign");
+    const how = { name, hash: "SHA-256" }, spki = await S.importKey("spki", await S.exportKey("spki", s.publicKey), how, true, ["verify"]);
+    ok("rsa " + name, sig.byteLength === 128 && await S.verify(a, spki, sig, text) && !(await S.verify(a, spki, sig, enc("x"))));
+    const j = await S.exportKey("jwk", s.privateKey), k = await S.importKey("jwk", j, how, true, ["sign"]);
+    ok("rsa jwk " + name, j.alg === (name === "RSA-PSS" ? "PS256" : "RS256") && j.e === "AQAB" && hex(await S.exportKey("pkcs8", k)) === hex(await S.exportKey("pkcs8", s.privateKey)));
+  }
+  { const s = await rsa("RSA-OAEP", "SHA-256", ["encrypt", "decrypt", "wrapKey", "unwrapKey"]), a = { name: "RSA-OAEP" };
+    ok("oaep", dec(await S.decrypt(a, s.privateKey, await S.encrypt(a, s.publicKey, enc("héllo")))) === "héllo");
+    const w = await S.wrapKey("raw", k, s.publicKey, a), u = await S.unwrapKey("raw", w, s.privateKey, a, "AES-GCM", true, ["decrypt"]); ok("oaep wrap", hex(await S.exportKey("raw", u)) === hex(await S.exportKey("raw", k)));
+    ok("oaep too long", await fails(S.encrypt(a, s.publicKey, new Uint8Array(100)), "OperationError")); ok("rsa damaged", await fails(S.importKey("spki", new Uint8Array(9), { ...a, hash: "SHA-1" }, true, []), "DataError")); }
 })().catch(e => out.push("threw " + e)).then(() => document.title = out.length ? "failed: " + out.join("; ") : "ready");
 </script>"##;
 

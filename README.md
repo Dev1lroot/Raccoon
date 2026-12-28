@@ -362,8 +362,8 @@ animate.
 JavaScript runs in a per-page QuickJS sandbox with a DOM, events, timers,
 `fetch`/XHR (binary-safe), `Intl` (English), `TextEncoder`/`TextDecoder`,
 `Blob`/`FileReader`, `BroadcastChannel`, custom elements and observers.
-`crypto.subtle` has SHA, HMAC, AES-GCM/CBC/CTR, PBKDF2, HKDF, and ECDSA and ECDH
-on P-256 and P-384 (no RSA). `integrity` on scripts and style sheets is checked.
+`crypto.subtle` has SHA, HMAC, AES-GCM/CBC/CTR, PBKDF2, HKDF, RSA
+(PKCS #1 v1.5, PSS, OAEP), and ECDSA and ECDH on P-256 and P-384. `integrity` on scripts and style sheets is checked.
 
 Media: `<video>`/`<audio>` and Media Source Extensions with WebM (VP8, VP9,
 Opus); see *Video and audio*. Ogg (Vorbis, Opus, FLAC) and WAV files play too.
@@ -385,7 +385,7 @@ how unusual the browser is.
 
 Not yet: WebAssembly, service workers, Content-Security-Policy (other than
 `frame-ancestors`), an HTTP cache, HTTP/2, printing, restoring the
-last session, camera and microphone capture, headsets, RSA in `crypto.subtle`,
+last session, camera and microphone capture, headsets,
 full CSS Grid, parent/child margin collapsing.
 
 ## Shaders

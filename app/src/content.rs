@@ -229,6 +229,8 @@ pub enum Cmd {
     Files { nav: u64, node: i64, paths: Vec<std::path::PathBuf> },
     /// Something happened in an audio context of the page.
     Audio { nav: u64, ev: crate::audio::Event },
+    /// A slow crypto.subtle operation is done.
+    Crypto { nav: u64, id: u32, result: Option<Vec<u8>> },
     /// Wake the loop (after unfreezing).
     Wake,
     /// The developer tools attached to (true) or left (false) this tab.
@@ -590,6 +592,7 @@ enum Task {
     Clipboard(String),
     Embed(String),
     Audio(crate::audio::Event),
+    Crypto(u32, Option<Vec<u8>>),
 }
 
 struct Doc {
@@ -1503,6 +1506,11 @@ impl Content {
                 ev => self.tasks.push_back(Task::Audio(ev)),
             },
             Cmd::Audio { .. } => {}
+            Cmd::Crypto { nav, id, result } => {
+                if nav == self.nav {
+                    self.tasks.push_back(Task::Crypto(id, result));
+                }
+            }
             Cmd::Clipboard(t) => match self.frame_clipboard.take() {
                 Some(w) => {
                     frames::send(w, Cmd::Clipboard(t));
@@ -2838,6 +2846,10 @@ impl Content {
                         f.call::<_, ()>((port as f64, json, buffers, ports))
                     });
                 }
+                Task::Crypto(id, result) => self.call_js(move |ctx| {
+                    let b = result.map(|r| rquickjs::ArrayBuffer::new(ctx.clone(), r)).transpose()?;
+                    hook(ctx, "hookCrypto")?.call::<_, ()>((id, b))
+                }),
                 Task::Audio(ev) => self.call_js(move |ctx| {
                     use crate::audio::Event;
                     let f: Function = hook(ctx, "hookAudio")?;
@@ -5424,7 +5436,13 @@ fn install_host<'js>(ctx: &Ctx<'js>, doc: Rc<RefCell<Doc>>, session: Rc<RefCell<
         let _ = getrandom::getrandom(&mut b);
         b
     });
-    crate::crypto::install(ctx, &h)?;
+    {
+        let d = doc.borrow();
+        let (inbox, nav) = (std::sync::Mutex::new(d.inbox.clone()), d.nav);
+        crate::crypto::install(ctx, &h, Arc::new(move |id, result| {
+            let _ = inbox.lock().unwrap_or_else(|e| e.into_inner()).send(Cmd::Crypto { nav, id, result });
+        }))?;
+    }
     crate::audio::install(ctx, &h, doc.borrow().audio.clone())?;
     // A MediaElementAudioSourceNode, and the player whose sound it gets.
     def!("audioMedia", |d, ctx: u32| -> u32 {

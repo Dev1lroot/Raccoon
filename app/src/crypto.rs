@@ -128,6 +128,79 @@ macro_rules! curve {
     }};
 }
 
+/// Longest RSA key made or used, in bits: more would block the page.
+const MAX_RSA: usize = 8192;
+
+/// RSA. Private keys travel as PKCS#8, public ones as SubjectPublicKeyInfo.
+fn rsa(what: &str, hash: &str, a: &[&[u8]]) -> Option<Vec<u8>> {
+    use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+    use rsa::{BigUint, Oaep, Pkcs1v15Sign, Pss, RsaPrivateKey, RsaPublicKey};
+    let rng = &mut aes_gcm::aead::OsRng;
+    let fits = |n: &BigUint| n.bits() <= MAX_RSA;
+    let private = |d: &[u8]| RsaPrivateKey::from_pkcs8_der(d).ok().filter(|k| fits(k.n()));
+    let public = |d: &[u8]| RsaPublicKey::from_public_key_der(d).ok().filter(|k| fits(k.n()));
+    let out_private = |k: RsaPrivateKey| Some(k.to_pkcs8_der().ok()?.as_bytes().to_vec());
+    let out_public = |k: RsaPublicKey| Some(k.to_public_key_der().ok()?.as_bytes().to_vec());
+    let int = |b: &[u8]| BigUint::from_bytes_be(b);
+    match (what, a) {
+        ("new", [bits, e]) => {
+            let bits = number(bits)? as usize;
+            if !(512..=MAX_RSA).contains(&bits) {
+                return None;
+            }
+            out_private(RsaPrivateKey::new_with_exp(rng, bits, &int(e)).ok()?)
+        }
+        ("public", [k]) => out_public(private(k)?.to_public_key()),
+        ("check-private", [k]) => out_private(private(k)?),
+        ("check-public", [k]) => out_public(public(k)?),
+        ("from-public", [n, e]) => out_public(RsaPublicKey::new_with_max_size(int(n), int(e), MAX_RSA).ok()?),
+        ("from-private", [n, e, d, p, q]) => {
+            let k = RsaPrivateKey::from_components(int(n), int(e), int(d), vec![int(p), int(q)]).ok()?;
+            k.validate().ok()?;
+            out_private(Some(k).filter(|k| fits(k.n()))?)
+        }
+        // n e, or n e d p q dp dq qi; each after its length.
+        ("parts", [k]) => {
+            let mut v = Vec::new();
+            if let Some(k) = private(k) {
+                let (p, q) = (k.primes().first()?.clone(), k.primes().get(1)?.clone());
+                let one = BigUint::from(1u8);
+                v.extend([k.n().clone(), k.e().clone(), k.d().clone(), p.clone(), q.clone(), k.d() % (&p - &one), k.d() % (&q - &one), k.crt_coefficient()?]);
+            } else {
+                let k = public(k)?;
+                v.extend([k.n().clone(), k.e().clone()]);
+            }
+            let mut out = Vec::new();
+            for n in v {
+                let b = n.to_bytes_be();
+                out.extend((b.len() as u32).to_be_bytes());
+                out.extend(b);
+            }
+            Some(out)
+        }
+        ("sign", [k, data]) => with_hash!(hash, H => private(k)?.sign_with_rng(rng, Pkcs1v15Sign::new::<H>(), &H::digest(data)).ok()),
+        ("verify", [k, sig, data]) => with_hash!(hash, H => Some(vec![public(k)?.verify(Pkcs1v15Sign::new::<H>(), &H::digest(data), sig).is_ok() as u8])),
+        ("pss-sign", [k, salt, data]) => {
+            let salt = number(salt)? as usize;
+            with_hash!(hash, H => private(k)?.sign_with_rng(rng, Pss::new_with_salt::<H>(salt), &H::digest(data)).ok())
+        }
+        ("pss-verify", [k, salt, sig, data]) => {
+            let salt = number(salt)? as usize;
+            with_hash!(hash, H => Some(vec![public(k)?.verify(Pss::new_with_salt::<H>(salt), &H::digest(data), sig).is_ok() as u8]))
+        }
+        ("oaep-seal" | "oaep-open", [k, label, data]) => {
+            // The library takes text for labels.
+            let label = String::from_utf8(label.to_vec()).ok()?;
+            with_hash!(hash, H => {
+                let how = Oaep::new_with_label::<H, _>(label);
+                if what == "oaep-seal" { public(k)?.encrypt(rng, how, data).ok() } else { private(k)?.decrypt_blinded(rng, how, data).ok() }
+            })
+        }
+        _ => None,
+    }
+}
+
 /// One operation ("name/parameter/…"). None: the data or key does not fit it.
 pub fn run(op: &str, a: &[&[u8]]) -> Option<Vec<u8>> {
     let mut parts = op.split('/');
@@ -158,6 +231,7 @@ pub fn run(op: &str, a: &[&[u8]]) -> Option<Vec<u8>> {
             let mut out = vec![0u8; (number(len)? as usize).min(1 << 16)];
             with_hash!(x, H => { hkdf::Hkdf::<H>::new(Some(salt), ikm).expand(info, &mut out).ok()?; Some(out) })
         }
+        ("rsa", _) => rsa(x, y, a),
         ("P-256", _) => curve!(p256, x, y, a),
         ("P-384", _) => curve!(p384, x, y, a),
         _ => None,
@@ -179,7 +253,27 @@ pub fn integrity(listed: &str, data: &[u8]) -> bool {
     hashes.iter().any(|(a, h)| *a == best && h.replace('-', "+").replace('_', "/").trim_end_matches('=') == have.trim_end_matches('='))
 }
 
-pub fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>) -> rquickjs::Result<()> {
+/// The result of `cryptoLater` number `id`.
+pub type Done = std::sync::Arc<dyn Fn(u32, Option<Vec<u8>>) + Send + Sync>;
+
+pub fn install<'js>(ctx: &Ctx<'js>, h: &Object<'js>, done: Done) -> rquickjs::Result<()> {
+    // Slow operations (making an RSA key) leave the page's thread alone.
+    let next = std::cell::Cell::new(0u32);
+    h.set(
+        "cryptoLater",
+        Function::new(ctx.clone(), move |op: String, args: Vec<TypedArray<'js, u8>>| -> u32 {
+            next.set(next.get() + 1);
+            let id = next.get();
+            // SAFETY: copied before any script runs.
+            let a: Vec<Vec<u8>> = args.iter().map(|b| unsafe { b.as_bytes() }.unwrap_or_default().to_vec()).collect();
+            let done = done.clone();
+            let _ = std::thread::Builder::new().name("raccoon-crypto".into()).spawn(move || {
+                let a: Vec<&[u8]> = a.iter().map(|v| v.as_slice()).collect();
+                done(id, run(&op, &a));
+            });
+            id
+        })?,
+    )?;
     h.set("cryptoScript", Function::new(ctx.clone(), || -> &'static str { SCRIPT })?)?;
     h.set(
         "crypto",
@@ -228,6 +322,31 @@ mod tests {
         let p = run("P-256/public", &[&k]).unwrap();
         assert_eq!(run("P-256/verify/SHA-256", &[&p, &sig, b"sample"]), Some(vec![1]));
         assert_eq!(run("P-256/verify/SHA-256", &[&p, &sig, b"other"]), Some(vec![0]));
+    }
+
+    #[test]
+    fn rsa_keys() {
+        let r = |what: &str, a: &[&[u8]]| run(&format!("rsa/{what}"), a);
+        let k = r("new", &[&1024u32.to_be_bytes(), &[1, 0, 1]]).unwrap();
+        let p = r("public", &[&k]).unwrap();
+        let s = r("sign/SHA-256", &[&k, b"text"]).unwrap();
+        assert_eq!((s.len(), r("verify/SHA-256", &[&p, &s, b"text"]), r("verify/SHA-256", &[&p, &s, b"Text"])), (128, Some(vec![1]), Some(vec![0])));
+        let c = r("oaep-seal/SHA-1", &[&p, b"label", b"secret"]).unwrap();
+        assert_eq!(r("oaep-open/SHA-1", &[&k, b"label", &c]).unwrap(), b"secret");
+        assert_eq!(r("oaep-open/SHA-1", &[&k, b"other", &c]), None);
+        // Taken apart and put together again.
+        let all = r("parts", &[&k]).unwrap();
+        let (mut parts, mut b) = (Vec::new(), &all[..]);
+        while !b.is_empty() {
+            let (n, rest) = b.split_at(4);
+            let (v, rest) = rest.split_at(u32::from_be_bytes(n.try_into().unwrap()) as usize);
+            parts.push(v);
+            b = rest;
+        }
+        assert_eq!(parts.len(), 8);
+        assert_eq!(r("from-private", &parts[..5]).unwrap(), k);
+        assert_eq!(r("from-public", &parts[..2]).unwrap(), p);
+        assert_eq!(r("new", &[&100_000u32.to_be_bytes(), &[1, 0, 1]]), None);
     }
 
     #[test]

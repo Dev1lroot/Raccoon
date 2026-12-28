@@ -8,13 +8,16 @@ const unsupported = n => err("NotSupportedError", "Unsupported algorithm " + n);
 const HASH_BITS = { "SHA-1": 160, "SHA-256": 256, "SHA-384": 384, "SHA-512": 512 };
 const BLOCK_BITS = { "SHA-1": 512, "SHA-256": 512, "SHA-384": 1024, "SHA-512": 1024 };
 const NAMES = {};
-for (const n of ["AES-GCM", "AES-CBC", "AES-CTR", "HMAC", "PBKDF2", "HKDF", "ECDSA", "ECDH", ...Object.keys(HASH_BITS)]) NAMES[n] = n;
+for (const n of ["AES-GCM", "AES-CBC", "AES-CTR", "HMAC", "PBKDF2", "HKDF", "ECDSA", "ECDH", "RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP", ...Object.keys(HASH_BITS)]) NAMES[n.toUpperCase()] = n;
 const USES = ["encrypt", "decrypt", "sign", "verify", "deriveKey", "deriveBits", "wrapKey", "unwrapKey"];
 const ALLOWED = {
   "AES-GCM": ["encrypt", "decrypt", "wrapKey", "unwrapKey"], "AES-CBC": ["encrypt", "decrypt", "wrapKey", "unwrapKey"], "AES-CTR": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
   HMAC: ["sign", "verify"], PBKDF2: ["deriveKey", "deriveBits"], HKDF: ["deriveKey", "deriveBits"],
 };
 const EC_USES = { ECDSA: { public: ["verify"], private: ["sign"] }, ECDH: { public: [], private: ["deriveKey", "deriveBits"] } };
+const RSA_USES = { public: ["verify"], private: ["sign"] };
+const PAIR_USES = { ...EC_USES, "RSASSA-PKCS1-v1_5": RSA_USES, "RSA-PSS": RSA_USES, "RSA-OAEP": { public: ["encrypt", "wrapKey"], private: ["decrypt", "unwrapKey"] } };
+const isRsa = n => n.startsWith("RSA");
 const CURVE_SIZE = { "P-256": 32, "P-384": 48 };
 
 function algo(a) {
@@ -40,6 +43,9 @@ function run(op, args, fail = "OperationError") {
   if (!r) throw err(fail, "The operation failed for an operation-specific reason");
   return r;
 }
+const LATER = new Map();
+H.hookCrypto = (id, r) => { const f = LATER.get(id); LATER.delete(id); if (f) f(r); };
+const runLater = (op, args) => new Promise((yes, no) => LATER.set(H.cryptoLater(op, args), r => r ? yes(r) : no(err("OperationError", "The operation failed for an operation-specific reason"))));
 const random = n => new Uint8Array(H.randomBytes(n));
 const b64u = b => btoa(Array.from(b, c => String.fromCharCode(c)).join("")).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const unb64u = s => { try { return Uint8Array.from(atob(String(s).replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)); } catch (e) { throw err("DataError", "Invalid base64url in the key"); } };
@@ -66,6 +72,7 @@ const cipher = (seal, a, usage) => (key, data) => {
     return run("gcm/" + mode, [k.raw, iv, o.additionalData === undefined ? new Uint8Array() : bytes(o.additionalData, "additionalData"), data]);
   }
   if (name === "AES-CBC") return run("cbc/" + mode, [k.raw, bytes(o.iv, "iv"), data]);
+  if (name === "RSA-OAEP") return run((seal ? "rsa/oaep-seal/" : "rsa/oaep-open/") + k.algorithm.hash.name, [k.raw, o.label === undefined ? new Uint8Array() : bytes(o.label, "label"), data]);
   if (name === "AES-CTR") return run("ctr", [k.raw, bytes(o.counter, "counter"), be32(o.length), data]);
   throw unsupported(name);
 };
@@ -105,7 +112,21 @@ function secret(name, o, raw, extractable, uses, check = "DataError") {
 function ecKey(name, curve, type, raw, extractable, uses) {
   return newKey({ type, algorithm: { name, namedCurve: curve }, extractable: type === "public" || !!extractable, usages: need(usages(uses, EC_USES[name][type]), type), raw });
 }
+// n e, or n e d p q dp dq qi
+function rsaParts(raw) {
+  const b = new Uint8Array(run("rsa/parts", [raw])), v = new DataView(b.buffer), out = [];
+  for (let i = 0; i < b.length;) { const n = v.getUint32(i); out.push(b.slice(i + 4, i + 4 + n)); i += 4 + n; }
+  return out;
+}
+function rsaKey(name, hash, type, raw, extractable, uses) {
+  const [n, e] = rsaParts(raw);
+  const algorithm = { name, modulusLength: n.length * 8 - Math.clz32(n[0]) + 24, publicExponent: e, hash: { name: hash } };
+  return newKey({ type, algorithm, extractable: type === "public" || !!extractable, usages: need(usages(uses, PAIR_USES[name][type]), type), raw });
+}
+const saltOf = o => { if (typeof o.saltLength !== "number") throw new TypeError("Missing required 'saltLength' member"); return be32(o.saltLength); };
 function curveOf(o) { if (!CURVE_SIZE[o.namedCurve]) throw unsupported(o.namedCurve); return o.namedCurve; }
+
+const jwkAlg = (name, hash) => { const n = hash.replace("SHA-", ""); return name === "RSA-PSS" ? "PS" + n : name === "RSA-OAEP" ? "RSA-OAEP" + (n === "1" ? "" : "-" + n) : "RS" + n; };
 
 const M = {
   digest(a, data) {
@@ -120,6 +141,8 @@ const M = {
     data = bytes(data, "data");
     const { o, name } = algo(a), k = use(key, name, "sign");
     if (name === "HMAC") return run("hmac/" + k.algorithm.hash.name, [k.raw, data]);
+    if (name === "RSASSA-PKCS1-v1_5") return run("rsa/sign/" + k.algorithm.hash.name, [k.raw, data]);
+    if (name === "RSA-PSS") return run("rsa/pss-sign/" + k.algorithm.hash.name, [k.raw, saltOf(o), data]);
     if (name === "ECDSA") return run(k.algorithm.namedCurve + "/sign/" + hashOf(o), [k.raw, data]);
     throw unsupported(name);
   },
@@ -127,6 +150,8 @@ const M = {
     sig = bytes(sig, "signature"); data = bytes(data, "data");
     const { o, name } = algo(a), k = use(key, name, "verify");
     if (name === "HMAC") return new Uint8Array(run("hmac-verify/" + k.algorithm.hash.name, [k.raw, sig, data]))[0] === 1;
+    if (name === "RSASSA-PKCS1-v1_5") return new Uint8Array(run("rsa/verify/" + k.algorithm.hash.name, [k.raw, sig, data]))[0] === 1;
+    if (name === "RSA-PSS") return new Uint8Array(run("rsa/pss-verify/" + k.algorithm.hash.name, [k.raw, saltOf(o), sig, data]))[0] === 1;
     if (name === "ECDSA") return new Uint8Array(run(k.algorithm.namedCurve + "/verify/" + hashOf(o), [k.raw, sig, data]))[0] === 1;
     throw unsupported(name);
   },
@@ -139,6 +164,18 @@ const M = {
         publicKey: ecKey(name, c, "public", new Uint8Array(run(c + "/public", [raw])), true, u.filter(x => all.public.includes(x))),
         privateKey: ecKey(name, c, "private", raw, extractable, u.filter(x => all.private.includes(x))),
       };
+    }
+    if (isRsa(name)) {
+      const hash = hashOf(o), all = PAIR_USES[name], u = usages(uses, [...all.public, ...all.private]), mine = u.filter(x => all.private.includes(x));
+      if (o.modulusLength === undefined || !(o.publicExponent instanceof Uint8Array)) throw new TypeError("modulusLength and publicExponent are required");
+      need(mine, "private");
+      return runLater("rsa/new", [be32(o.modulusLength), o.publicExponent.slice()]).then(r => {
+        const raw = new Uint8Array(r);
+        return {
+          publicKey: rsaKey(name, hash, "public", new Uint8Array(run("rsa/public", [raw])), true, u.filter(x => all.public.includes(x))),
+          privateKey: rsaKey(name, hash, "private", raw, extractable, mine),
+        };
+      });
     }
     if (name.startsWith("AES")) {
       if (![128, 192, 256].includes(o.length)) throw err("OperationError", "AES keys have 128, 192 or 256 bits");
@@ -178,6 +215,16 @@ const M = {
       if (own.some((b, i) => b !== pub[i])) throw err("DataError", "The private key does not fit the public one");
       return ecKey(name, c, "private", d, extractable, uses);
     }
+    if (isRsa(name)) {
+      const hash = hashOf(o), take = (op, args) => new Uint8Array(run("rsa/" + op, args, "DataError"));
+      if (format === "spki") return rsaKey(name, hash, "public", take("check-public", [data]), extractable, uses);
+      if (format === "pkcs8") return rsaKey(name, hash, "private", take("check-private", [data]), extractable, uses);
+      if (format !== "jwk") throw unsupported(format);
+      if (data.kty !== "RSA" || (data.alg !== undefined && data.alg !== jwkAlg(name, hash))) throw err("DataError", "The key is of another kind");
+      if (data.d === undefined) return rsaKey(name, hash, "public", take("from-public", [unb64u(data.n), unb64u(data.e)]), extractable, uses);
+      if (data.p === undefined || data.q === undefined || data.oth !== undefined) throw err("DataError", "Private keys need their two primes");
+      return rsaKey(name, hash, "private", take("from-private", ["n", "e", "d", "p", "q"].map(k => unb64u(data[k]))), extractable, uses);
+    }
     if (HASH_BITS[name]) throw unsupported(name);
     if (format === "jwk") { if (data.kty !== "oct") throw err("DataError", "The key is of another kind"); data = unb64u(data.k); }
     else if (format !== "raw") throw unsupported(format);
@@ -187,24 +234,29 @@ const M = {
     const k = KEYS.get(key);
     if (!k) throw new TypeError("Argument is not a CryptoKey");
     if (!k.extractable) throw err("InvalidAccessError", "The key is not extractable");
-    const c = k.algorithm.namedCurve, wrong = () => err("InvalidAccessError", "The key cannot be exported like this");
+    const c = k.algorithm.namedCurve, rsa = isRsa(k.algorithm.name), wrong = () => err("InvalidAccessError", "The key cannot be exported like this");
     if (format === "jwk") {
       const j = { key_ops: [...k.usages], ext: k.extractable };
       if (c) {
         const p = k.type === "public" ? k.raw : new Uint8Array(run(c + "/public", [k.raw])), n = CURVE_SIZE[c];
         Object.assign(j, { kty: "EC", crv: c, x: b64u(p.slice(1, 1 + n)), y: b64u(p.slice(1 + n)) });
         if (k.type === "private") j.d = b64u(k.raw);
+      } else if (rsa) {
+        const names = ["n", "e", "d", "p", "q", "dp", "dq", "qi"];
+        Object.assign(j, { kty: "RSA", alg: jwkAlg(k.algorithm.name, k.algorithm.hash.name) });
+        rsaParts(k.raw).forEach((v, i) => { j[names[i]] = b64u(v); });
       } else {
         const a = k.algorithm;
         Object.assign(j, { kty: "oct", k: b64u(k.raw), alg: a.name === "HMAC" ? "HS" + a.hash.name.replace("SHA-", "") : "A" + a.length + a.name.slice(4) });
       }
       return j;
     }
-    if (format === "raw") { if (k.type === "private") throw wrong(); return k.raw.slice().buffer; }
-    if (format === "spki" && k.type === "public") return run(c + "/to-spki", [k.raw]);
-    if (format === "pkcs8" && k.type === "private") return run(c + "/to-pkcs8", [k.raw]);
+    if (format === "raw") { if (k.type === "private" || rsa) throw wrong(); return k.raw.slice().buffer; }
+    if (rsa && (format === "spki" ? k.type === "public" : format === "pkcs8" && k.type === "private")) return k.raw.slice().buffer;
+    if (format === "spki" && k.type === "public" && !rsa) return run(c + "/to-spki", [k.raw]);
+    if (format === "pkcs8" && k.type === "private" && !rsa) return run(c + "/to-pkcs8", [k.raw]);
     if (format !== "spki" && format !== "pkcs8") throw new TypeError("'" + format + "' is not a valid value for enumeration KeyFormat");
-    throw c ? wrong() : unsupported(format);
+    throw c || rsa ? wrong() : unsupported(format);
   },
   wrapKey(format, key, wrapping, a) {
     const out = M.exportKey(format, key), plain = format === "jwk" ? Uint8Array.from(unescape(encodeURIComponent(JSON.stringify(out))), c => c.charCodeAt(0)) : new Uint8Array(out);

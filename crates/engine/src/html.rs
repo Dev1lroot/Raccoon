@@ -801,7 +801,19 @@ mod tests {
 /// `context`. Returns a document whose node `result.1` holds the parsed
 /// children.
 pub fn parse_fragment(context: &str, src: &str) -> (crate::dom::Document, crate::dom::NodeId) {
+    // In these there are no tags: `a<b` in a script is just that.
+    if matches!(context, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes") {
+        let mut doc = parse("<!DOCTYPE html><html><head></head><body></body></html>");
+        let body = doc.find_element("body").unwrap_or(crate::dom::NodeId::ROOT);
+        if !src.is_empty() {
+            let t = doc.create(crate::dom::NodeData::Text(src.into()));
+            doc.append(body, t);
+        }
+        return (doc, body);
+    }
     let (pre, post, path): (&str, &str, &[&str]) = match context {
+        // Entities, but no tags. (A first line break would be dropped.)
+        "textarea" => ("<textarea>\n", "</textarea>", &["textarea"]),
         "table" => ("<table>", "</table>", &["table"]),
         "tbody" | "thead" | "tfoot" => ("<table><tbody>", "</tbody></table>", &["table", "tbody"]),
         "tr" => ("<table><tbody><tr>", "</tr></tbody></table>", &["table", "tbody", "tr"]),

@@ -1599,7 +1599,7 @@
   class HTMLInputElement extends HTMLElement {
     get value() {
       if (this.type === "file") { const f = H.files(this.__rc_id)[0]; return f ? "C:\\fakepath\\" + f[0] : ""; }
-      const v = H.formValue(this.__rc_id); return v === null ? (this.getAttribute("value") || "") : v;
+      const v = H.formValue(this.__rc_id); return v !== null ? v : this.localName === "textarea" ? this.textContent : this.getAttribute("value") || "";
     }
     set value(v) {
       if (this.type === "file") { if (String(v)) throw new DOMException("The value of a file field can only be set to an empty string.", "InvalidStateError"); H.clearFiles(this.__rc_id); return; }

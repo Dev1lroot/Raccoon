@@ -54,6 +54,9 @@ ok("confirm", confirm("sure?") === true); ok("prompt", prompt("name", "dflt") ==
   ok("supports", CSS.supports("display", "grid") && CSS.supports("(display: grid) and (not (foo: bar))") && !CSS.supports("foo", "bar") && !CSS.supports("width", "blue") && CSS.supports("selector(a:hover)")); }
 { const t = document.doctype; ok("doctype", t instanceof DocumentType && t instanceof Node && t.name === "html" && t.nodeType === 10 && t === document.doctype && document.implementation.createDocumentType("a", "b", "c").systemId === "c");
   ok("measure since navigation", performance.measure("m", "navigationStart").startTime === 0); }
+{ const s = document.createElement("script"), code = "window.ran = 0; for (var t = 3, r = 0; r<t;r++) ran += '</b>&amp;'.length;"; s.innerHTML = code; ok("script.innerHTML", s.text === code && s.childNodes.length === 1); document.head.append(s); ok("script ran", window.ran === 27);
+  const y = document.createElement("style"); y.innerHTML = "a>b{content:'<i>'}"; ok("style.innerHTML", y.textContent === "a>b{content:'<i>'}" && y.children.length === 0); s.innerHTML = ""; ok("emptied", !s.firstChild);
+  const a = document.createElement("textarea"); a.innerHTML = "\n<b>&lt;"; ok("textarea.innerHTML " + JSON.stringify(a.value), a.value === "\n<b><"); }
 // Analytics scripts listen again for each load they see before the page is done.
 { const seen = []; addEventListener("load", e => seen.push("window"), true); document.addEventListener("load", e => seen.push("document"), true);
   const i = document.createElement("img"); i.dispatchEvent(new Event("load")); document.body.append(i); i.dispatchEvent(new Event("load")); i.dispatchEvent(new Event("error", { bubbles: true })); i.remove();

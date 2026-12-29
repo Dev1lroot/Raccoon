@@ -222,8 +222,12 @@ pub struct Settings {
     pub custom_dns: String,
     /// "" (none), a key of `raccoon_net::route::PROXIES`, or "custom".
     pub proxy: String,
-    /// socks5://... or http://..., for "custom".
+    /// For "custom": socks5://..., socks4://..., http://... or "pool NAME" (see
+    /// [`crate::proxies`]), and " > " between those of a chain.
     pub custom_proxy: String,
+    /// The tabs, or the address field and its buttons, are below the page.
+    pub tabs_below: bool,
+    pub address_below: bool,
 }
 
 /// The `webgl` setting, for the pages' threads.
@@ -253,6 +257,8 @@ impl Default for Settings {
             custom_dns: String::new(),
             proxy: String::new(),
             custom_proxy: String::new(),
+            tabs_below: false,
+            address_below: false,
         }
     }
 }
@@ -291,6 +297,24 @@ fn file() -> Option<PathBuf> {
     config_dir().map(|d| d.join("settings.conf"))
 }
 
+/// Replace a file of the configuration. It may hold passwords (of proxies),
+/// so other users cannot read it.
+pub fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    // (one left behind would keep its permissions)
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(&tmp).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 impl Settings {
     pub fn load() -> Settings {
         let mut s = Settings::default();
@@ -324,6 +348,8 @@ impl Settings {
                 "dns_custom" => s.custom_dns = v.to_owned(),
                 "proxy" => s.proxy = if v == "none" { String::new() } else { v.to_owned() },
                 "proxy_custom" => s.custom_proxy = v.to_owned(),
+                "tabs" => s.tabs_below = v == "bottom",
+                "address_bar" => s.address_below = v == "bottom",
                 _ => {}
             }
         }
@@ -338,14 +364,12 @@ impl Settings {
 
     pub fn save(&self) -> Result<(), String> {
         let path = file().ok_or("no config directory")?;
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
         let text = format!(
             "# Raccoon settings (also editable at about:settings)\n\
              javascript = {}\njs_memory_mb = {}\njs_time_limit_s = {}\nfreeze_background_tabs = {}\n\
              render = {}\nprivacy = {}\nuser_agent = {}\nuser_agent_custom = {}\nappearance = {}\nsave_form_data = {}\nkeep_site_data = {}\nrestore_tabs = {}\nmemory_saver = {}\nadblock = {}\nwebgl = {}\nlocation = {}\n\
-             dns = {}\ndns_custom = {}\nproxy = {}\nproxy_custom = {}\n",
+             dns = {}\ndns_custom = {}\nproxy = {}\nproxy_custom = {}\n\
+             tabs = {}\naddress_bar = {}\n",
             self.javascript,
             self.js_memory_mb,
             self.js_time_limit_s,
@@ -365,11 +389,11 @@ impl Settings {
             if self.dns.is_empty() { "system" } else { &self.dns },
             self.custom_dns,
             if self.proxy.is_empty() { "none" } else { &self.proxy },
-            self.custom_proxy
+            self.custom_proxy,
+            if self.tabs_below { "bottom" } else { "top" },
+            if self.address_below { "bottom" } else { "top" }
         );
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        write_private(&path, &text)
     }
 
     /// Push the process-wide parts (privacy, render quality) to the
@@ -377,7 +401,9 @@ impl Settings {
     pub fn apply_global(&self) {
         raccoon_net::privacy::set_level(self.privacy);
         let pick = |choice: &str, custom: &str| if choice == "custom" { custom.to_owned() } else { choice.to_owned() };
-        if let Err(e) = raccoon_net::route::set(&pick(&self.dns, &self.custom_dns), &pick(&self.proxy, &self.custom_proxy)) {
+        let proxy = if self.proxy == "custom" { crate::proxies::get().resolve(&crate::proxies::read_way(&self.custom_proxy)) } else { Ok(self.proxy.clone()) };
+        let set = proxy.and_then(|p| raccoon_net::route::set(&pick(&self.dns, &self.custom_dns), &p)).inspect_err(|e| raccoon_net::route::block(e));
+        if let Err(e) = set {
             eprintln!("raccoon: {e}; nothing is loaded until this is changed");
         }
         raccoon_net::cache::set_memory(if total_memory_mb().is_some_and(|m| m <= SMALL_MACHINE_MB) { 6 << 20 } else { 32 << 20 });

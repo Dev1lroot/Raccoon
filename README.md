@@ -58,6 +58,14 @@ sites `prefers-color-scheme: dark` (not at the Ultra privacy level), and
 pages that declare `color-scheme: dark` get a dark canvas and form controls.
 Open pages switch at once and their `matchMedia` listeners get `change`.
 
+**Window** — Raccoon has no title bar of the system: the buttons for the
+window are in the row of the tabs. Drag a free place of the tab strip or the
+toolbar to move the window, double-click it to maximize, and drag the edges to
+change the size. The tabs and the address bar can each be at the top or the
+bottom, here or in the menu that a right click on the tab strip opens
+(`tabs = bottom` and `address_bar = bottom` in `settings.conf`). If only the
+address bar is at the top, the window's buttons are in it.
+
 **Rendering** — Potato, Low, Medium, High, Ultra. Lower levels shrink decoded
 images (256 px on Potato, which also skips images entirely), drop shadows and
 gradients, use a 4 MiB instead of 16/64 MiB glyph atlas, and cap animation at
@@ -139,6 +147,44 @@ them lets them.
 The camera and microphone are not implemented: after "Allow" a site is told
 that there is no device. The location is what you set in `settings.conf`
 (`location = 52.52, 13.40`); without it sites get no location.
+
+## Proxies
+
+The button with the two rings, left of the settings cog, opens the proxy
+panel. Click a proxy, a pool or a chain to use it for all connections; the dot
+on the button is green while it works and red when it does not.
+
+- **Proxies**: SOCKS5, SOCKS4 (as 4a) and HTTP. Type or paste one address or a
+  whole list: `socks5://user:password@host:port`, or without the scheme
+  `host:port`, `user:password@host:port`, `host:port:user:password` or
+  `user:password:host:port`, for which the kind is chosen below the field.
+  Proxies that are themselves reached by HTTPS are not supported.
+- **Pools**: with a name in the second field, the addresses go to that pool. Of
+  a pool one proxy is used for as long as it works, then the fastest other one,
+  so that sites do not see a new address all the time.
+- **Chains**: "New chain", then **+** at the proxies and pools it leads
+  through, in this order. Each hop only learns the one before and after it.
+- **Status**: while the panel is open, all are checked every minute, by asking
+  each for a connection to `example.com:443` (nothing is sent there). A check
+  goes directly to the proxy, which so sees your address, unless the proxy is
+  only used further back in chains: then it goes through the hops before it.
+
+If no proxy of a pool works, or a hop of a chain does not, pages fail to load;
+nothing is ever loaded directly instead. The lists are in `proxies.conf` in the
+configuration folder, also with the passwords, which are **not encrypted**
+(only your user can read the file):
+
+```
+socks5://10.0.0.1:1080
+[pool Home]
+http://user:password@10.0.0.2:8080
+[chain]
+socks5://10.0.0.1:1080
+pool Home
+```
+
+`proxy = custom` and `proxy_custom = socks5://10.0.0.1:1080 > pool Home` in
+`settings.conf` choose what is used.
 
 ## 3D graphics
 
@@ -308,8 +354,8 @@ html
   not answer, the page fails; Raccoon does not fall back to unencrypted DNS.
   Names of the local network (`printer`, `nas.local`) still go to the system.
 - All connections can go through Tor (it, or Tor Browser, must be running;
-  `.onion` sites then open) or another proxy (`proxy = socks5://…` or
-  `proxy = http://…`). The proxy looks up the names. Only this machine
+  `.onion` sites then open) or other proxies, see [Proxies](#proxies). The
+  proxy looks up the names. Only this machine
   (`localhost`) is reached directly. Tor hides your address, but Raccoon is
   not Tor Browser: sites can still tell it from other browsers.
 - With a profile, the open tabs are written down encrypted. Settings, Profile

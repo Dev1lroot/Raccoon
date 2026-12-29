@@ -752,7 +752,7 @@ fn enabled() -> bool {
 /// Send a request, by HTTP/2 if the server knows it. Redirects are not
 /// followed, and a status is no error.
 pub(crate) fn send(url: &Url, method: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<(Head, Body), String> {
-    let agent = route::agent(url)?;
+    let (agent, key) = route::agent(url)?;
     let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     if let Some((k, _)) = headers.iter().find(|(k, v)| k.is_empty() || !k.bytes().all(token) || v.bytes().any(|b| b < 32 && b != b'\t' || b == 127)) {
         return Err(format!("the header {k:?} is not valid"));
@@ -776,6 +776,9 @@ pub(crate) fn send(url: &Url, method: &str, headers: &[(String, String)], body: 
         }
     }
     let mut req = agent.request(method, url.as_str());
+    if let Some(k) = key {
+        req = req.set("Proxy-Authorization", &k);
+    }
     for (k, v) in headers {
         req = req.set(k, v);
     }
@@ -786,6 +789,9 @@ pub(crate) fn send(url: &Url, method: &str, headers: &[(String, String)], body: 
     match result {
         Ok(r) | Err(ureq::Error::Status(_, r)) => Ok((Head::of(&r, url), r.into_reader())),
         Err(e) => {
+            if let Some(why) = url.host_str().and_then(route::why) {
+                return Err(why);
+            }
             // Our own explanation of a bad certificate stands by itself.
             let e = e.to_string();
             Err(e.find("The connection to ").map(|i| e[i..].to_owned()).unwrap_or(e))

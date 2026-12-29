@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 url = "2"
-ureq = { version = "2", default-features = false, features = ["tls", "gzip", "brotli", "socks-proxy"] }
+ureq = { version = "2", default-features = false, features = ["tls", "gzip", "brotli"] }
 cookie_store = { version = "0.21", default-features = false, features = ["serde_json"] }
 encoding_rs = "0.8"
 base64 = "0.22"
@@ -20,3 +20,5 @@ brotli-decompressor = "4"
 flate2 = "1"
 psl = "2"
 sha2 = "0.10"
+# The password of the relay to the proxies (MIT/Apache-2.0; the app uses it too).
+getrandom = "0.2"

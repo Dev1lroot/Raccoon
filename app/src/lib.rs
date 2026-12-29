@@ -12,6 +12,7 @@ pub mod content;
 pub mod frames;
 pub mod loader;
 pub mod permissions;
+pub mod proxies;
 pub mod settings;
 pub mod profile;
 pub mod adblock;

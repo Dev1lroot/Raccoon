@@ -254,8 +254,9 @@ impl Browser {
         if self.page_fullscreen {
             return None;
         }
-        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let max = (h - self.s(super::CHROME_H) - self.s(80.0)).max(self.s(60.0));
+        let bars = self.bars();
+        let (w, h) = (self.size.0 as f32, bars.bottom);
+        let max = (h - bars.top - self.s(80.0)).max(self.s(60.0));
         let ph = (p.height * self.scale).clamp(self.s(90.0).min(max), max);
         Some(Rect::new(0.0, h - ph, w, ph))
     }
@@ -743,7 +744,7 @@ impl Browser {
     /// Dragging the panel's top edge.
     pub(super) fn devtools_drag(&mut self, y: f32) -> bool {
         let scale = self.scale;
-        let h = self.size.1 as f32;
+        let h = self.bars().bottom;
         let Some(p) = &mut self.devtools else { return false };
         let Some(off) = p.resizing else { return false };
         p.height = ((h - (y - off)) / scale).max(90.0);

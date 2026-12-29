@@ -17,7 +17,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::content::{Cmd, ContentHandle, ContextInfo, EditCmd, JsState, JsStats, Mods, PopupItem, Update};
 
@@ -36,6 +36,7 @@ enum MenuAction {
     Inspect(i64),
     /// AdBlock: remove what is at this place in the page.
     Remove(f32, f32),
+    Setting(SettingsAction),
 }
 
 /// An open `<select>` drop-down, drawn by the browser over the page.
@@ -64,6 +65,10 @@ mod devtools_ui;
 mod ads_ui;
 #[path = "browser_tools.rs"]
 mod tools;
+#[path = "browser_frame.rs"]
+mod frame_ui;
+#[path = "browser_proxies.rs"]
+mod proxies_ui;
 use tools::Tools;
 use devtools_ui::{DevHit, DevPanel, Tool};
 use crate::memory::{self, Pressure, SwapDir};
@@ -76,6 +81,8 @@ pub enum UserEvent {
     Content { tab: u64, update: Update },
     /// A download got further.
     Download(raccoon_net::download::Item),
+    /// More is known about which proxies work.
+    Proxies,
     /// The file chooser closed; `chosen` None: there is none.
     Files { tab: u64, field: tools::FileField, chosen: Option<Vec<std::path::PathBuf>> },
     /// Another app opened a link.
@@ -86,7 +93,6 @@ pub enum UserEvent {
 // Logical-pixel UI metrics.
 const TAB_H: f32 = 36.0;
 const TOOLBAR_H: f32 = 46.0;
-const CHROME_H: f32 = TAB_H + TOOLBAR_H;
 const SCROLLBAR_W: f32 = 10.0;
 const UI_FONT: f32 = 13.5;
 const SETTINGS_URL: &str = "about:settings";
@@ -275,7 +281,11 @@ enum SettingsAction {
     Identity(settings::Identity),
     Dns(&'static str),
     Proxy(&'static str),
+    OpenProxies,
     Appearance(settings::Appearance),
+    /// Below the page?
+    Tabs(bool),
+    AddressBar(bool),
     ToggleSaveForms,
     ToggleSiteData,
     ToggleRestore,
@@ -324,6 +334,13 @@ enum Hit {
     Forward,
     Reload,
     Settings,
+    /// The proxy panel's button.
+    Proxies,
+    Minimize,
+    Maximize,
+    CloseWindow,
+    /// An edge or corner of the window.
+    Edge(ResizeDirection),
     /// The shield in the address field.
     Shield,
     /// The bookmark ribbon.
@@ -442,6 +459,8 @@ pub struct Browser {
     popup: Option<SelectPopup>,
     shield: Shield,
     tools: Tools,
+    frame: frame_ui::Frame,
+    proxies: proxies_ui::ProxyPanel,
     ads: ads_ui::AdUi,
     touch: Option<(u64, f32, f32, bool)>,
     start_url: Url,
@@ -534,6 +553,8 @@ impl Browser {
             popup: None,
             shield: Shield::default(),
             tools: Tools::default(),
+            frame: Default::default(),
+            proxies: Default::default(),
             ads: ads_ui::AdUi::default(),
             touch: None,
             start_url,
@@ -558,9 +579,9 @@ impl Browser {
     }
 
     fn content_rect(&self) -> Rect {
-        let top = if self.page_fullscreen { 0.0 } else { self.s(CHROME_H).round() };
-        let bottom = self.devtools_rect().map_or(self.size.1 as f32, |r| r.y.round());
-        Rect::new(0.0, top, self.size.0 as f32, (bottom - top).max(0.0))
+        let bars = self.bars();
+        let bottom = self.devtools_rect().map_or(bars.bottom, |r| r.y.round());
+        Rect::new(0.0, bars.top, self.size.0 as f32, (bottom - bars.top).max(0.0))
     }
 
     /// Viewport size in CSS pixels.
@@ -570,40 +591,53 @@ impl Browser {
 
     fn tab_rects(&self) -> Vec<Rect> {
         let n = self.tabs.len().max(1) as f32;
-        let avail = self.size.0 as f32 - self.s(8.0 + 40.0);
-        let w = (avail / n).min(self.s(240.0)).max(self.s(60.0));
-        (0..self.tabs.len())
-            .map(|i| Rect::new(self.s(8.0) + i as f32 * w, self.s(6.0), w - self.s(4.0), self.s(TAB_H - 6.0)))
-            .collect()
+        let bars = self.bars();
+        // Some of the strip stays free, to move the window by.
+        let avail = self.bar_end(true) - self.s(8.0 + 40.0);
+        let w = (avail / n).min(self.s(240.0)).max(self.s(34.0));
+        let y = bars.tabs + if self.settings.tabs_below { 0.0 } else { self.s(6.0) };
+        // Too many: the one that is shown stays in sight.
+        let x = self.s(8.0) - ((self.active + 1) as f32 * w - avail).max(0.0);
+        (0..self.tabs.len()).map(|i| Rect::new(x + i as f32 * w, y, w - self.s(4.0), self.s(TAB_H - 6.0))).collect()
     }
 
     fn new_tab_rect(&self) -> Rect {
         let rects = self.tab_rects();
-        let x = rects.last().map_or(self.s(8.0), |r| r.right() + self.s(4.0));
-        Rect::new(x, self.s(8.0), self.s(28.0), self.s(24.0))
+        let x = rects.last().map_or(self.s(8.0), |r| r.right() + self.s(4.0)).min(self.bar_end(true) - self.s(32.0));
+        let y = self.bars().tabs + self.s(if self.settings.tabs_below { 4.0 } else { 8.0 });
+        Rect::new(x, y, self.s(28.0), self.s(24.0))
     }
 
-    fn close_rect(&self, tab: Rect) -> Rect {
+    /// Where tab `i` is closed. Narrow ones only have room for that when
+    /// they are shown.
+    fn close_rect(&self, i: usize, tab: Rect) -> Option<Rect> {
         let sz = self.s(20.0);
-        Rect::new(tab.right() - sz - self.s(6.0), tab.y + (tab.h - sz) / 2.0, sz, sz)
+        let narrow = tab.w < self.s(56.0);
+        (!narrow || i == self.active).then(|| Rect::new(tab.right() - sz - self.s(if narrow { 4.0 } else { 6.0 }), tab.y + (tab.h - sz) / 2.0, sz, sz))
     }
 
     fn button_rect(&self, i: usize) -> Rect {
         let sz = self.s(32.0);
-        Rect::new(self.s(8.0) + i as f32 * self.s(36.0), self.s(TAB_H) + (self.s(TOOLBAR_H) - sz) / 2.0, sz, sz)
+        Rect::new(self.s(8.0) + i as f32 * self.s(36.0), self.bars().bar + (self.s(TOOLBAR_H) - sz) / 2.0, sz, sz)
     }
 
     fn address_rect(&self) -> Rect {
         let x = self.s(8.0 + 3.0 * 36.0 + 6.0);
         let h = self.s(32.0);
-        Rect::new(x, self.s(TAB_H) + (self.s(TOOLBAR_H) - h) / 2.0, (self.settings_rect().x - x - self.s(6.0)).max(10.0), h)
+        Rect::new(x, self.bars().bar + (self.s(TOOLBAR_H) - h) / 2.0, (self.proxies_rect().x - x - self.s(6.0)).max(10.0), h)
     }
 
     /// The settings cog at the right end of the toolbar, mirroring the
     /// navigation buttons on the left.
     fn settings_rect(&self) -> Rect {
         let sz = self.s(32.0);
-        Rect::new(self.size.0 as f32 - self.s(8.0) - sz, self.s(TAB_H) + (self.s(TOOLBAR_H) - sz) / 2.0, sz, sz)
+        Rect::new(self.bar_end(false) - self.s(8.0) - sz, self.bars().bar + (self.s(TOOLBAR_H) - sz) / 2.0, sz, sz)
+    }
+
+    /// The button of the proxy panel, left of the cog.
+    fn proxies_rect(&self) -> Rect {
+        let r = self.settings_rect();
+        Rect::new(r.x - self.s(36.0), r.y, r.w, r.h)
     }
 
     /// Open about:settings, switching to an existing settings tab if any.
@@ -666,21 +700,30 @@ impl Browser {
     }
 
     fn hit(&self, x: f32, y: f32) -> Hit {
-        if y < self.s(TAB_H) {
+        if let Some(d) = self.edge(x, y) {
+            return Hit::Edge(d);
+        }
+        let bars = self.bars();
+        for (r, h) in self.frame_buttons() {
+            if r.contains(x, y) {
+                return h;
+            }
+        }
+        if !self.page_fullscreen && (bars.tabs..bars.tabs + self.s(TAB_H)).contains(&y) {
+            if self.new_tab_rect().contains(x, y) {
+                return Hit::NewTab;
+            }
             for (i, r) in self.tab_rects().iter().enumerate() {
                 if r.contains(x, y) {
-                    if self.close_rect(*r).contains(x, y) {
+                    if self.close_rect(i, *r).is_some_and(|c| c.contains(x, y)) {
                         return Hit::CloseTab(i);
                     }
                     return Hit::Tab(i);
                 }
             }
-            if self.new_tab_rect().contains(x, y) {
-                return Hit::NewTab;
-            }
             return Hit::None;
         }
-        if y < self.s(CHROME_H) {
+        if !self.page_fullscreen && (bars.bar..bars.bar + self.s(TOOLBAR_H)).contains(&y) {
             for (i, h) in [Hit::Back, Hit::Forward, Hit::Reload].into_iter().enumerate() {
                 if self.button_rect(i).contains(x, y) {
                     return h;
@@ -688,6 +731,9 @@ impl Browser {
             }
             if self.settings_rect().contains(x, y) {
                 return Hit::Settings;
+            }
+            if self.proxies_rect().contains(x, y) {
+                return Hit::Proxies;
             }
             if self.shield_rect().contains(x, y) {
                 return Hit::Shield;
@@ -1608,6 +1654,9 @@ impl Browser {
                 s.proxy = k.to_owned();
                 s.apply_global();
             }
+            SettingsAction::OpenProxies => return self.toggle_proxies(),
+            SettingsAction::Tabs(below) => s.tabs_below = below,
+            SettingsAction::AddressBar(below) => s.address_below = below,
             SettingsAction::ToggleSaveForms => s.save_form_data = !s.save_form_data,
             SettingsAction::ToggleSiteData => {
                 s.keep_site_data = !s.keep_site_data;
@@ -1689,6 +1738,10 @@ impl Browser {
         // Also sends the settings to every tab.
         self.apply_appearance();
         self.apply_freeze();
+        if matches!(action, SettingsAction::Tabs(_) | SettingsAction::AddressBar(_)) {
+            self.send_viewport();
+            self.update_hover();
+        }
         self.request_redraw();
     }
 
@@ -1742,7 +1795,9 @@ impl Browser {
         self.draw_tools();
         self.draw_picker();
         self.draw_popup();
+        self.draw_proxies();
         self.draw_shield();
+        self.draw_frame_border();
     }
 
     // ------------------------------------------------------------------
@@ -1837,6 +1892,12 @@ impl Browser {
             actions.push(act.unwrap_or(MenuAction::Reload));
         }
         let c = self.content_rect();
+        let ps = self.page_scale();
+        self.show_menu(tab, c.x + x * ps, c.y + y * ps, items, actions);
+    }
+
+    /// A menu at this place in the window.
+    fn show_menu(&mut self, tab: u64, mx: f32, my: f32, items: Vec<PopupItem>, actions: Vec<MenuAction>) {
         let s = self.scale;
         let font = (13.0 * s).round();
         let row_h = (font * 1.9).round();
@@ -1847,8 +1908,6 @@ impl Browser {
         }
         let h = items.len() as f32 * row_h + 2.0 * s;
         let (ww, wh) = (self.size.0 as f32, self.size.1 as f32);
-        let ps = self.page_scale();
-        let (mx, my) = (c.x + x * ps, c.y + y * ps);
         let px = if mx + w > ww { (mx - w).max(0.0) } else { mx };
         let py = if my + h > wh { (my - h).max(0.0) } else { my };
         let rows = items.len();
@@ -1896,6 +1955,7 @@ impl Browser {
                 MenuAction::Reload => self.reload(),
                 MenuAction::Inspect(n) => self.inspect(n),
                 MenuAction::Remove(x, y) => self.start_picker(Some((x, y))),
+                MenuAction::Setting(a) => self.change_setting(a),
             }
             self.request_redraw();
             return;
@@ -2223,6 +2283,25 @@ impl Browser {
         self.segmented(Rect::new(x0 + pad, y + sc(66.0), inner_w, sc(34.0)), &opts);
         y += card.h + sc(28.0);
 
+        // --- Window ----------------------------------------------------
+        y += self.heading(x0, y, "Window");
+        let card = Rect::new(x0, y, col_w, 2.0 * row_h + sc(16.0));
+        self.card(card);
+        let rows: [(&str, &str, bool, fn(bool) -> SettingsAction); 2] = [
+            ("Tabs", "The strip with the tabs.", self.settings.tabs_below, SettingsAction::Tabs),
+            ("Address bar", "The address field and its buttons.", self.settings.address_below, SettingsAction::AddressBar),
+        ];
+        let mut ry = y + pad;
+        for (i, (title, desc, below, action)) in rows.into_iter().enumerate() {
+            if i > 0 {
+                self.scene.rect(Rect::new(x0 + pad, ry - sc(8.0), inner_w, sc(1.0).max(1.0)), theme::BORDER(), 0.0);
+            }
+            self.row_text(x0 + pad, ry, inner_w - sc(200.0), title, desc);
+            self.segmented(Rect::new(right - sc(180.0), ry + sc(1.0), sc(180.0), sc(34.0)), &[("Top", action(false), !below), ("Bottom", action(true), below)]);
+            ry += row_h;
+        }
+        y += card.h + sc(28.0);
+
         // --- Rendering -------------------------------------------------
         y += self.heading(x0, y, "Rendering");
         let card = Rect::new(x0, y, col_w, sc(118.0));
@@ -2304,13 +2383,14 @@ impl Browser {
         let desc = match proxy.as_str() {
             "" => "Sites are reached directly and see your address.",
             "tor" | "tor-browser" => "Hides your address and opens .onion sites. Tor, or Tor Browser, must be running.",
-            _ => "All connections go through your proxy.",
+            _ => "All connections go through your proxies.",
         };
-        self.row_text(x0 + pad, y + sc(122.0), inner_w, "Proxy", desc);
+        self.row_text(x0 + pad, y + sc(122.0), inner_w - sc(170.0), "Proxy", desc);
+        self.button(Rect::new(right - sc(150.0), y + sc(124.0), sc(150.0), sc(34.0)), "Proxies and chains…", SettingsAction::OpenProxies, false);
         let mut opts = vec![("None", SettingsAction::Proxy(""), proxy.is_empty())];
         opts.extend(raccoon_net::route::PROXIES.iter().map(|x| (x.1, SettingsAction::Proxy(x.0), proxy == x.0)));
         if !self.settings.custom_proxy.is_empty() || proxy == "custom" {
-            opts.push(("Custom", SettingsAction::Proxy("custom"), proxy == "custom"));
+            opts.push(("Mine", SettingsAction::Proxy("custom"), proxy == "custom"));
         }
         self.segmented(Rect::new(x0 + pad, y + sc(176.0), inner_w, sc(34.0)), &opts);
         y += card.h + sc(28.0);
@@ -2665,46 +2745,63 @@ impl Browser {
         self.scene.push_clip_rect(full);
 
         // Tab strip.
-        self.scene.rect(Rect::new(0.0, 0.0, w, self.s(TAB_H)), theme::STRIP(), 0.0);
+        let bars = self.bars();
+        let (tabs_below, address_below) = (self.settings.tabs_below, self.settings.address_below);
+        self.scene.rect(Rect::new(0.0, bars.tabs, w, self.s(TAB_H)), theme::STRIP(), 0.0);
         let rects = self.tab_rects();
         for (i, r) in rects.iter().enumerate() {
             let active = i == self.active;
             if active {
-                self.scene.rect(Rect::new(r.x, r.y, r.w, r.h + self.s(2.0)), theme::TAB_ACTIVE(), self.s(8.0));
-                self.scene.rect(Rect::new(r.x, r.bottom() - self.s(6.0), r.w, self.s(8.0)), theme::TAB_ACTIVE(), 0.0);
+                // Round, but not at the side of the page.
+                self.scene.rect(*r, theme::TAB_ACTIVE(), self.s(8.0));
+                let y = if tabs_below { r.y } else { r.bottom() - self.s(8.0) };
+                self.scene.rect(Rect::new(r.x, y, r.w, self.s(8.0)), theme::TAB_ACTIVE(), 0.0);
             } else if matches!(self.hover, Hit::Tab(j) | Hit::CloseTab(j) if j == i) {
                 self.scene.rect(*r, theme::TAB_HOVER(), self.s(8.0));
             }
-            let loading = self.tabs[i].loading;
+            // Narrow ones show how their title begins.
+            let narrow = r.w < self.s(56.0);
+            let loading = self.tabs[i].loading && !narrow;
             let title = self.tabs[i].title.clone();
+            let close = self.close_rect(i, *r);
             let max = r.w - self.s(44.0);
             let face = if active { self.ui_bold } else { self.ui_face };
-            let label = self.ellipsize(face, font, &title, max);
+            let label = if narrow { title.chars().take(8).collect() } else { self.ellipsize(face, font, &title, max) };
             let m = self.fonts.line_metrics(face, font);
             let base = r.y + (r.h + m.ascent - m.descent) / 2.0;
             if loading {
                 self.scene.rect(Rect::new(r.x + self.s(9.0), base - self.s(8.0), self.s(7.0), self.s(7.0)), theme::ACCENT(), self.s(3.5));
             }
-            let tx = r.x + self.s(if loading { 22.0 } else { 12.0 });
-            self.scene.push_clip_rect(Rect::new(r.x, r.y, r.w - self.s(28.0), r.h));
+            let tx = r.x + self.s(if narrow { 6.0 } else if loading { 22.0 } else { 12.0 });
+            let end = self.s(match (narrow, close.is_some()) {
+                (false, _) => 28.0,
+                (true, true) => 24.0,
+                (true, false) => 4.0,
+            });
+            self.scene.push_clip_rect(Rect::new(r.x, r.y, (r.w - end).max(0.0), r.h));
             self.scene.text(&mut self.fonts, face, font, tx.round(), base.round(), if active { theme::TEXT() } else { theme::MUTED() }, &label);
             self.scene.pop_clip_rect();
-            let cr = self.close_rect(*r);
+            let Some(cr) = close else { continue };
             if self.hover == Hit::CloseTab(i) {
                 self.scene.rect(cr, theme::HOVER(), self.s(10.0));
             }
             self.icon(cr, "×", theme::MUTED(), self.s(16.0));
         }
         let nt = self.new_tab_rect();
+        if rects.last().is_some_and(|r| r.right() > nt.x) {
+            self.scene.rect(Rect::new(nt.x, bars.tabs, w - nt.x, self.s(TAB_H)), theme::STRIP(), 0.0);
+        }
         if self.hover == Hit::NewTab {
             self.scene.rect(nt, theme::HOVER(), self.s(6.0));
         }
         self.icon(nt, "+", theme::TEXT(), self.s(18.0));
 
         // Toolbar.
-        let tb = Rect::new(0.0, self.s(TAB_H), w, self.s(TOOLBAR_H));
+        let tb = Rect::new(0.0, bars.bar, w, self.s(TOOLBAR_H));
         self.scene.rect(tb, theme::TOOLBAR(), 0.0);
-        self.scene.rect(Rect::new(0.0, tb.bottom() - self.s(1.0).max(1.0), w, self.s(1.0).max(1.0)), theme::BORDER(), 0.0);
+        // (at the side of the page)
+        let edge = |t: f32| Rect::new(0.0, if address_below { tb.y } else { tb.bottom() - t }, w, t);
+        self.scene.rect(edge(self.s(1.0).max(1.0)), theme::BORDER(), 0.0);
         let (can_back, can_fwd, loading) = match self.tabs.get(self.active) {
             Some(t) => (t.pos > 0, t.pos + 1 < t.history.len(), t.loading),
             None => (false, false, false),
@@ -2735,6 +2832,9 @@ impl Browser {
             self.scene.rect(sr, theme::HOVER(), self.s(16.0));
         }
         self.draw_cog(sr, theme::TEXT(), if self.hover == Hit::Settings || settings_open { theme::HOVER_ON_TOOLBAR() } else { theme::TOOLBAR() });
+
+        self.draw_proxies_button();
+        self.draw_frame_buttons();
 
         // Address field.
         let ar = self.address_rect();
@@ -2786,7 +2886,8 @@ impl Browser {
             if let Some(t) = self.tabs.get(self.active) {
                 let el = t.load_started.elapsed().as_secs_f32();
                 let p = 1.0 - (-el * 1.2).exp();
-                self.scene.rect(Rect::new(0.0, tb.bottom() - self.s(2.0), w * (0.1 + 0.85 * p), self.s(2.0)), theme::ACCENT(), 0.0);
+                let line = edge(self.s(2.0));
+                self.scene.rect(Rect::new(line.x, line.y, w * (0.1 + 0.85 * p), line.h), theme::ACCENT(), 0.0);
             }
         }
 
@@ -2803,7 +2904,7 @@ impl Browser {
             let label = self.ellipsize(face, small, &text, maxw);
             let tw = self.text_width(face, small, &label);
             let bh = self.s(24.0);
-            let r = Rect::new(self.s(4.0), self.size.1 as f32 - bh - self.s(4.0), tw + self.s(16.0), bh);
+            let r = Rect::new(self.s(4.0), bars.bottom - bh - self.s(4.0), tw + self.s(16.0), bh);
             self.scene.rect(Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0), theme::BORDER(), self.s(6.0));
             self.scene.rect(r, theme::STATUS_BG(), self.s(6.0));
             let m2 = self.fonts.line_metrics(face, small);
@@ -2949,7 +3050,9 @@ impl Browser {
             CursorIcon::Text
         } else if dev.is_some() {
             CursorIcon::Pointer
-        } else if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload | Hit::Settings | Hit::Star) {
+        } else if let Hit::Edge(d) = hit {
+            d.into()
+        } else if pointer || link.is_some() || matches!(hit, Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::Back | Hit::Forward | Hit::Reload | Hit::Settings | Hit::Proxies | Hit::Star) {
             CursorIcon::Pointer
         } else if hit == Hit::Address {
             CursorIcon::Text
@@ -3000,6 +3103,10 @@ impl Browser {
                 self.focus_address();
             }
             (Hit::Settings, _) => self.open_settings_tab(),
+            (Hit::Proxies, MouseButton::Left) => self.toggle_proxies(),
+            (Hit::Minimize | Hit::Maximize, MouseButton::Left) => self.frame_click(hit),
+            // As the window system would ask for it.
+            (Hit::CloseWindow, MouseButton::Left) => event_loop.exit(),
             (Hit::Back, _) => self.go(self.active, -1),
             (Hit::Forward, _) => self.go(self.active, 1),
             (Hit::Reload, _) => {
@@ -3080,11 +3187,16 @@ impl Browser {
         self.address.focused = true;
         self.address.all_selected = !self.address.text.is_empty();
         self.address.caret = self.address.len();
+        self.show_soft_keyboard();
+        self.request_redraw();
+    }
+
+    /// Open the Android on-screen keyboard (no-op elsewhere).
+    fn show_soft_keyboard(&self) {
         #[cfg(target_os = "android")]
         if let Some(app) = &self.android_app {
             app.show_soft_input(true);
         }
-        self.request_redraw();
     }
 
     /// Close the Android on-screen keyboard (no-op elsewhere).
@@ -3372,7 +3484,11 @@ impl Browser {
         let attrs = Window::default_attributes()
             .with_title("Raccoon")
             .with_inner_size(LogicalSize::new(1280.0, 860.0))
-            .with_min_inner_size(LogicalSize::new(360.0, 240.0));
+            .with_min_inner_size(LogicalSize::new(460.0, 240.0))
+            .with_decorations(!frame_ui::OWN);
+        // The system's shadow stays.
+        #[cfg(windows)]
+        let attrs = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attrs, true);
         #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
         let attrs = {
             use winit::platform::wayland::WindowAttributesExtWayland;
@@ -3519,6 +3635,7 @@ impl ApplicationHandler<UserEvent> for Browser {
             UserEvent::Load(e) => self.on_load(e),
             UserEvent::Content { tab, update } => self.on_content(tab, update),
             UserEvent::Download(i) => self.on_download(i),
+            UserEvent::Proxies => self.request_redraw(),
             UserEvent::Files { tab, field, chosen } => self.files_chosen(tab, field, chosen),
             #[cfg(target_os = "android")]
             UserEvent::Link(url) => {
@@ -3536,13 +3653,14 @@ impl ApplicationHandler<UserEvent> for Browser {
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.mouse = (position.x as f32, position.y as f32);
         }
-        if self.popup_event(&event) || self.shield_event(&event) || self.tools_event(&event) || self.picker_event(&event) {
+        if self.frame_event(&event) || self.popup_event(&event) || self.proxies_event(&event) || self.shield_event(&event) || self.tools_event(&event) || self.picker_event(&event) {
             return;
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.size = (size.width.max(1), size.height.max(1));
+                self.frame_changed();
                 if let Some(g) = self.gpu.as_mut() {
                     g.renderer.resize(self.size.0, self.size.1);
                 }
@@ -3617,6 +3735,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                         if let Some(p) = &mut self.devtools {
                             p.input.focused = false;
                         }
+                        // Free places are only in the bars.
+                        if hit == Hit::None && button == MouseButton::Left {
+                            self.bar_press();
+                        }
+                        if button == MouseButton::Right && matches!(hit, Hit::None | Hit::Tab(_) | Hit::NewTab) {
+                            self.open_bar_menu();
+                        }
                         if hit == Hit::Content && matches!(button, MouseButton::Left | MouseButton::Middle) {
                             self.page_mouse_down(button);
                         }
@@ -3676,10 +3801,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                             if id == t.id && !moved {
                                 self.mouse = (x, y);
                                 self.update_hover();
-                                // A tap does what a mouse click does, everywhere.
+                                // A tap does what a mouse click does, everywhere
+                                // (but it does not take hold of the window).
+                                self.frame.tap = true;
                                 for state in [ElementState::Pressed, ElementState::Released] {
                                     self.window_event(event_loop, window, WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state, button: MouseButton::Left });
                                 }
+                                self.frame.tap = false;
                                 self.hover_link = None;
                             }
                         }
@@ -3733,7 +3861,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
-        if let Some(t) = self.ad_tick().into_iter().chain(self.toast_ends()).min() {
+        if let Some(t) = self.ad_tick().into_iter().chain(self.toast_ends()).chain(self.proxies_tick()).min() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(t));
         }
     }

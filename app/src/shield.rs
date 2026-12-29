@@ -430,12 +430,22 @@ impl Browser {
         self.scene.pop_clip_rect();
     }
 
-    /// Below the shield, as wide as `w` CSS px if there is room.
-    fn card_place(&self, w: f32) -> (f32, f32, f32) {
-        let a = self.address_rect();
+    /// A card at the address bar, on the side of the page: `x` if there is
+    /// room, `w` CSS px wide and as high as `h` device px, or less.
+    pub(super) fn card_place(&self, x: f32, w: f32, h: f32) -> Rect {
+        let (gap, edge) = (self.s(2.0), self.s(10.0));
         let w = self.s(w).min(self.size.0 as f32 - self.s(12.0));
-        let y = if self.page_fullscreen { self.s(12.0) } else { self.s(CHROME_H) + self.s(2.0) };
-        (a.x.min(self.size.0 as f32 - w - self.s(6.0)).max(self.s(6.0)), y, w)
+        let x = x.min(self.size.0 as f32 - w - self.s(6.0)).max(self.s(6.0));
+        let bars = self.bars();
+        let (y, h) = if self.page_fullscreen {
+            (self.s(12.0), h)
+        } else if self.settings.address_below {
+            let h = h.min(bars.bar - gap - edge);
+            (bars.bar - gap - h, h)
+        } else {
+            (bars.bar + self.s(TOOLBAR_H) + gap, h)
+        };
+        Rect::new(x, y, w, h.min(self.size.1 as f32 - y - edge).max(0.0))
     }
 
     fn draw_prompt(&mut self, i: usize) {
@@ -443,14 +453,16 @@ impl Browser {
         let shown = *self.shield.prompts[i].shown.get_or_insert(now);
         let ask = self.shield.prompts[i].ask.clone();
         let s = self.scale;
-        let (x, y, w) = self.card_place(400.0);
+        let left = self.address_rect().x;
+        let w = self.card_place(left, 400.0, 0.0).w;
         let (pad, font, small) = (16.0 * s, 14.0 * s, 12.0 * s);
         let site = ask.origin.split("://").last().unwrap_or("").to_owned();
         let head = self.wrap(font, &format!("Allow {site} to use this?"), w - 2.0 * pad);
         let parts: Vec<(&str, Vec<String>)> = ask.features.iter().map(|f| (f.label(), self.wrap(small, f.about(), w - 2.0 * pad))).collect();
         let (lh, sh) = (font * 1.4, small * 1.45);
         let h = pad * 2.0 + head.len() as f32 * lh + parts.iter().map(|p| 8.0 * s + lh + p.1.len() as f32 * sh).sum::<f32>() + 14.0 * s + 34.0 * s;
-        let r = Rect::new(x, y, w, h);
+        let r = Rect { h, ..self.card_place(left, 400.0, h) };
+        let (x, y) = (r.x, r.y);
         self.card_shadow(r);
         let (face, bold) = (self.ui_face, self.ui_bold);
         let mut ty = y + pad;
@@ -601,7 +613,8 @@ impl Browser {
     fn draw_panel(&mut self) {
         let (url, safety, rows) = self.panel_rows();
         let s = self.scale;
-        let (x, y, w) = self.card_place(420.0);
+        let left = self.address_rect().x;
+        let w = self.card_place(left, 420.0, 0.0).w;
         let (pad, font, small) = (16.0 * s, 14.0 * s, 12.0 * s);
         let (iw, lh) = (w - 2.0 * pad, small * 1.55);
         let col = 96.0 * s;
@@ -630,7 +643,8 @@ impl Browser {
         }
         let head = 52.0 * s;
         let body: f32 = laid.iter().map(|l| l.2).sum::<f32>() + pad;
-        let h = (head + body).min(self.size.1 as f32 - y - 10.0 * s).max(head);
+        let r = self.card_place(left, 420.0, head + body);
+        let (x, y, h) = (r.x, r.y, r.h.max(head));
         self.shield.over = (head + body - h).max(0.0);
         self.shield.scroll = self.shield.scroll.min(self.shield.over);
         let r = Rect::new(x, y, w, h);
@@ -720,7 +734,7 @@ impl Browser {
         let s = self.scale;
         let (font, small, pad) = (13.0 * s, 12.0 * s, 12.0 * s);
         let w = (320.0 * s).min(self.size.0 as f32 - 20.0 * s);
-        let mut bottom = self.size.1 as f32 - 12.0 * s;
+        let mut bottom = self.bars().bottom - 12.0 * s;
         let (face, bold) = (self.ui_face, self.ui_bold);
         let toasts: Vec<(String, String)> = self.shield.toasts.iter().rev().map(|t| (t.title.clone(), t.body.clone())).collect();
         for (title, body) in toasts {

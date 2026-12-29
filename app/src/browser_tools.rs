@@ -82,6 +82,27 @@ pub(super) struct Tools {
     pub(super) stale: bool,
 }
 
+/// Text, place of the caret in it, whether all is selected, and focus.
+pub(super) type FieldLook = (String, usize, bool, bool);
+
+impl TextField {
+    pub(super) fn look(&self) -> FieldLook {
+        (self.text.clone(), self.byte_at(self.caret), self.all_selected, self.focused)
+    }
+
+    pub(super) fn go(&mut self, k: NamedKey) {
+        let n = self.len();
+        self.caret = match k {
+            NamedKey::ArrowLeft if self.all_selected => 0,
+            NamedKey::ArrowLeft => self.caret.saturating_sub(1),
+            NamedKey::ArrowRight if !self.all_selected => (self.caret + 1).min(n),
+            NamedKey::Home => 0,
+            _ => n,
+        };
+        self.all_selected = false;
+    }
+}
+
 /// Title, history and position in it of a tab.
 type SavedTab = (String, Vec<HistEntry>, usize);
 
@@ -760,16 +781,9 @@ impl Browser {
     }
 
     fn move_caret(&mut self, boxed: Option<usize>, k: NamedKey) {
-        let Some(f) = self.field(boxed) else { return };
-        let n = f.len();
-        f.caret = match k {
-            NamedKey::ArrowLeft if f.all_selected => 0,
-            NamedKey::ArrowLeft => f.caret.saturating_sub(1),
-            NamedKey::ArrowRight if !f.all_selected => (f.caret + 1).min(n),
-            NamedKey::Home => 0,
-            _ => n,
-        };
-        f.all_selected = false;
+        if let Some(f) = self.field(boxed) {
+            f.go(k);
+        }
     }
 
     // --- drawing -------------------------------------------------------------
@@ -819,9 +833,14 @@ impl Browser {
     }
 
     fn draw_field(&mut self, r: Rect, boxed: Option<usize>) {
-        let s = self.scale;
         let Some(f) = self.field(boxed) else { return };
-        let (text, caret, all, focused) = (f.text.clone(), f.byte_at(f.caret), f.all_selected, f.focused);
+        let look = f.look();
+        self.draw_text_field(r, look, "");
+    }
+
+    /// `hint` is shown while the field is empty.
+    pub(super) fn draw_text_field(&mut self, r: Rect, (text, caret, all, focused): FieldLook, hint: &str) {
+        let s = self.scale;
         let (face, font) = (self.ui_face, UI_FONT * s);
         if focused {
             self.scene.rect(Rect::new(r.x - s, r.y - s, r.w + 2.0 * s, r.h + 2.0 * s), theme::ACCENT(), 7.0 * s);
@@ -841,6 +860,9 @@ impl Browser {
             self.scene.rect(Rect::new(tx, base - m.ascent, w, line), theme::SELECTION(), 2.0 * s);
         }
         self.scene.text(&mut self.fonts, face, font, tx, base, theme::TEXT(), &text);
+        if text.is_empty() && !focused {
+            self.scene.text(&mut self.fonts, face, font, inner.x, base, theme::MUTED(), hint);
+        }
         if focused && !all {
             self.scene.rect(Rect::new((tx + cx).round(), base - m.ascent, (1.5 * s).max(1.0), line), theme::TEXT(), 0.0);
         }
